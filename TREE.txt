@@ -1,0 +1,47 @@
+fabsbp-codex-project
+├── .agents
+│   └── skills
+│       ├── controller-ux-ui
+│       │   ├── references
+│       │   │   └── operator-interface.md
+│       │   └── SKILL.md
+│       ├── fabsbp-architecture
+│       │   ├── references
+│       │   │   └── state-boundaries.md
+│       │   └── SKILL.md
+│       ├── github-upstream-workflow
+│       │   └── SKILL.md
+│       ├── job-execution-engine
+│       │   ├── references
+│       │   │   └── job-state-machine.md
+│       │   └── SKILL.md
+│       ├── job-time-estimation
+│       │   ├── references
+│       │   │   └── eta-model.md
+│       │   └── SKILL.md
+│       ├── machine-safety-validation
+│       │   ├── references
+│       │   │   └── preflight-checklist.md
+│       │   └── SKILL.md
+│       ├── project-documentation
+│       │   ├── assets
+│       │   │   └── ADR-TEMPLATE.md
+│       │   └── SKILL.md
+│       ├── recovery-journal
+│       │   ├── references
+│       │   │   └── recovery-safety.md
+│       │   └── SKILL.md
+│       ├── sbp-interpreter
+│       │   ├── references
+│       │   │   └── execution-event-model.md
+│       │   └── SKILL.md
+│       ├── v2xx-controller-driver
+│       │   ├── references
+│       │   │   └── driver-state-model.md
+│       │   └── SKILL.md
+│       └── v2xx-protocol-research
+│           ├── references
+│           │   └── research-checklist.md
+│           └── SKILL.md
+├── FABSBP_MASTER_PROMPT.md
+└── README.md
