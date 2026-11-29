@@ -2,7 +2,7 @@
 id: R-006
 titre: "M5 — Lecture OpenSBP et plan d’exécution"
 resume: "Transformer hors ligne des fichiers OpenSBP représentatifs en plans d’exécution déterministes et inspectables."
-statut: specifiee
+statut: a-tester
 jalon: M5
 cree: 2026-11-29
 maj: 2026-11-29

@@ -1,0 +1,22 @@
+' Fixture synthétique M5 #1 : contournage métrique avec variables, arc CG, broche et pause
+VD, , , 1            ' Unités en millimètres (3e paramètre officiel OpenSBP)
+SA                   ' Coordonnées absolues
+&SAFEZ = 20.0
+&CUTZ = -6.0
+MS, 40.0, 15.0       ' Avances 2400 mm/min XY, 900 mm/min Z
+JS, 100.0, 30.0      ' Rapides 6000 mm/min XY, 1800 mm/min Z
+TR, 16000            ' Consigne broche VFD 16000 tr/min
+C6                   ' Intention démarrage broche
+JZ, &SAFEZ
+J2, 0, 0
+M3, 0, 0, &CUTZ
+M2, 100, 0
+M2, 100, 50
+CG, , 50, 50, -25, 0, -1
+M2, 0, 50
+M2, 0, 0
+JZ, &SAFEZ
+PAUSE "Vérifier serrage et copeaux"
+C7                   ' Intention arrêt broche
+JH
+END

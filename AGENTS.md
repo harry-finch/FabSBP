@@ -59,6 +59,8 @@ cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p fabsbp-cli -- info
+cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml
+cargo run -p fabsbp-cli -- sbp inspect tests/fixtures/sbp/synthetic/01-contour-metrique.sbp
 ```
 
 Pour les contrôles d’illustration, suivre les commandes de la skill `hairline-create` depuis `branding/illustrations/`.

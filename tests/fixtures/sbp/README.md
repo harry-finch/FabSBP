@@ -1,8 +1,15 @@
-# Corpus de fichiers OpenSBP (`.sbp`) de l’atelier
+# Corpus de fichiers OpenSBP (`.sbp`)
 
-Ce dossier accueille les fichiers `.sbp` réels (nettoyés de toute donnée personnelle) collectés lors de `M1` ([R-002](../../../roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)) pour alimenter la validation de l’interpréteur OpenSBP en `M5` ([R-006](../../../roadmap/items/R-006-m5-lecture-opensbp-et-plan-d-execution.md)).
+## 1. Jeux synthétiques de référence (`synthetic/`)
 
-## Fichiers attendus (au moins 3)
+Créés pour les tests déterministes hors ligne de `M5` ([R-006](../../../roadmap/items/R-006-m5-lecture-opensbp-et-plan-d-execution.md)) ; ils ne remplacent pas le corpus réel de l’atelier.
+
+| Fichier | Couverture |
+| --- | --- |
+| [synthetic/01-contour-metrique.sbp](synthetic/01-contour-metrique.sbp) | Unités mm (`VD`), absolu (`SA`), variables `&var`, `MS`/`JS`, broche (`TR`, `C6`, `C7`), arc (`CG`), `PAUSE` message, `JH`, `END` |
+| [synthetic/02-poche-pouces-relatif.sbp](synthetic/02-poche-pouces-relatif.sbp) | Unités pouces (`VD`), mode relatif (`SR`), appels structurés `C3`/`C2`, sorties numériques `SO` |
+
+## 2. Corpus réel de l’atelier (en attente de `M1` / `A-005`)
 
 | Fichier | Origine / Post-processeur | Particularités couvertes | État |
 | --- | --- | --- | --- |

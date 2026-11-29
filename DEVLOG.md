@@ -52,3 +52,27 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Relevés physiques armoire/machine, exécution des scripts sur le PC Windows SB3 et le Mac devant le contrôleur, collecte du corpus `.sbp` réel (en attente de l’utilisateur via `A-005`).
 - Aucun commit ni push effectué sans accord explicite post-`M0`.
+
+## 2026-11-29 — Avancement hors ligne : `M3.1` (`R-022`), `M7A` (`R-009`) et `M5` (`R-006`)
+
+### Entrées
+
+- Accord utilisateur pour avancer au maximum hors ligne sur les éléments `specifiee` indépendants des captures protocole.
+
+### Choix
+
+- **`R-022` (`M3.1`)** : initialisation du workspace Cargo de 7 crates (`fabsbp-core`, `fabsbp-protocol`, `fabsbp-sbp`, `fabsbp-profile`, `fabsbp-journal`, `fabsbp-daemon`, `fabsbp-cli`) avec `unsafe_code = "forbid"`, séparation des 5 états, `tracing` et rédaction de [ADR-0001](docs/adr/ADR-0001-isolation-demon-et-ipc.md) (isolation processus démon ↔ UI sur socket Unix / Named Pipe NDJSON).
+- **`R-009` (`M7A`)** : modèle TOML versionné `MachineProfile` avec type `MeasuredValue<T>` (`confirmed` vs `placeholder`), référencement par axe (`X=true, Y=true, Z=false`), platine Z, broche VFD, asservissement d’aspiration, `JobSetupRequirements` / `JobSetupOverride` non mutant, règles déterministes d’invalidation (`apply_invalidation`), profil témoin [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml) et commande `fabsbp profile validate`.
+- **`R-006` (`M5`)** : parseur/interpréteur OpenSBP déterministe (`SA`/`SR`, `VD` 3e paramètre officiel vérifié, `&var` + expressions arithmétiques, `MS`/`JS`/`VS`, `M2`/`M3`/`MX`/`MY`/`MZ`, `J2`/`J3`/`JX`/`JY`/`JZ`, `MH`/`JH`, `CG`, `TR`, `SO`, `PAUSE`, traduction structurée `C2`/`C3`/`C6`/`C7`, rejet explicite `GOTO`/`ON INP`/inconnues), empreintes SHA-256 source et plan, reconstruction `ProgramState` à tout indice d’événement, 2 fixtures synthétiques et commande `fabsbp sbp inspect`.
+
+### Vérification
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` et `cargo test --workspace` (17/17 tests verts).
+- `cargo tree --workspace --depth 1` : zéro dépendance graphique dans le cœur et le démon.
+- Exécution réussie de `fabsbp info`, `fabsbp profile validate profiles/shopbot-prs-atelier.toml` et `fabsbp sbp inspect` sur les 2 fixtures synthétiques.
+- `fabboard roadmap lint` : conforme ; actions `A-006`, `A-007`, `A-008` créées.
+
+### Non fait
+
+- Aucun jalon dépendant du protocole filaire V2xx (`R-004`, `R-005`, `R-007`, `R-008`, `R-010`, `R-027`…) n’a été implémenté (tous attendent `M1`–`M4.2` ou leur spécification).
+- Aucun `git push` effectué sans accord explicite.

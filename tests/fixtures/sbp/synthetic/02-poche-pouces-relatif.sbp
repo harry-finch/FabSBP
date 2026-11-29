@@ -1,0 +1,19 @@
+' Fixture synthétique M5 #2 : unités pouces, mode relatif SR, sorties SO et appels C3/C2
+VD, , , 0            ' Unités en pouces (3e paramètre officiel OpenSBP)
+SA
+C3                   ' Intention référencement XY
+C2                   ' Intention palpage Z sur platine
+&STEP = 1.0
+MS, 1.5, 0.5
+JS, 4.0, 1.5
+SO, 2, 1             ' Intention sortie auxiliaire (ex. aspiration)
+JZ, 0.5
+J2, 0, 0
+MZ, -0.25
+SR                   ' Mode relatif (incrémental)
+M2, &STEP, 0
+M2, &STEP, 1.0       ' Arrive à X = 2.0 in (50.8 mm), Y = 1.0 in (25.4 mm)
+SA
+JZ, 0.5
+SO, 2, 0
+END

@@ -1,25 +1,27 @@
 # État du projet
 
-**Jalon : M1 — Recherche statique, matériel et corpus OpenSBP atelier ([R-002](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)), en cours (volet hors ligne terminé, en attente des relevés atelier `A-005`, 29/11/2026).** `M0` (`R-001`) livré. Suite : voir [ROADMAP.md](ROADMAP.md).
+**Jalons en cours : `M1` ([R-002](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md), attente relevés atelier `A-005`) + fondations Rust hors ligne prêtes à valider (`R-022`, `R-009`, `R-006` en `a-tester`, 29/11/2026).** `M0` (`R-001`) livré. Suite : voir [ROADMAP.md](ROADMAP.md).
 
 | Élément | État |
 | --- | --- |
-| Sources | Licences `MIT OR Apache-2.0`, documentation socle, recherche publique V2xx ([docs/protocol/V2XX_RESEARCH.md](docs/protocol/V2XX_RESEARCH.md)), gabarit matériel ([docs/hardware/SHOPBOT_2011.md](docs/hardware/SHOPBOT_2011.md)) et kit de collecte atelier ([docs/hardware/collecte-m1/](docs/hardware/collecte-m1/README.md)) prêts ; aucun code applicatif, `Cargo.toml` ou `package.json`. |
-| Feuille de route | 1 livré sur 26 (`R-001` / `M0`, 4 %). `R-002` (`M1`) est `en-cours` (en attente de `A-005`) ; 6 éléments de la Vague 1 sont `specifiee` (`R-003`, `R-022`, `R-023`, `R-006`, `R-009`, `R-027`), 18 en `idee`. |
-| Architecture | Frontières conceptuelles documentées dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ; essais initiaux prévus depuis macOS avec PC Windows SB3 dédié conservé intact. |
-| Git | Dépôt public `https://github.com/harry-finch/FabSBP` (`origin`) ; branche active `research/v2xx-protocol` (modifications M1 hors ligne prêtes localement, en attente d’accord pour commit/push). |
-| Version à essayer | Aucune application, compilation ou adresse locale disponible. |
+| Sources | Workspace Rust de 7 crates (`Cargo.toml`, `unsafe_code = "forbid"`, zéro dépendance UI) : 5 domaines d’état (`fabsbp-core`), contrat démon/IPC (`fabsbp-daemon`, [ADR-0001](docs/adr/ADR-0001-isolation-demon-et-ipc.md)), `MachineProfile` TOML & `JobSetupState` (`fabsbp-profile`, [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml)), compilateur OpenSBP (`fabsbp-sbp`), CLI (`fabsbp-cli`) ; recherche publique V2xx et kit de collecte atelier [docs/hardware/collecte-m1/](docs/hardware/collecte-m1/README.md). |
+| Feuille de route | 1 livré sur 26 (`R-001` / `M0`, 4 %). 1 `en-cours` (`R-002` / `M1`), 3 `a-tester` (`R-022` / `M3.1`, `R-009` / `M7A`, `R-006` / `M5`), 3 `specifiee` (`R-003`, `R-023`, `R-027`), 18 `idee`. |
+| Architecture | Séparation stricte des 5 états et isolation processus démon ↔ UI (`ADR-0001` proposée) ; aucun couplage graphique vérifié par `cargo tree`. |
+| Git | Dépôt public `https://github.com/harry-finch/FabSBP` (`origin`) ; branche active `research/v2xx-protocol` avec commits locaux prêts (non poussés, en attente d’accord). |
+| Version à essayer | CLI Rust locale (`cargo run -p fabsbp-cli -- info`, `profile validate …`, `sbp inspect …`) ; aucune interface graphique (`ui/`) pour l’instant. |
 | Identité FabBoard | Figure `gantry` validée (`A-001`), couleur `#38BDF8`, agent principal `agy`, double licence `MIT OR Apache-2.0`. |
-| Tests | Contrôles documentaires et syntaxe script macOS (`fabboard roadmap lint`, `bash -n collecte-macos-usb.sh`) verts ; aucun test applicatif exécutable. |
-| Vérifié | `M0` validé (`A-003`, `A-004`), recherche documentaire publique V2xx/OpenSBP/FabMo, kit de collecte lecture seule vérifié et conformité FabBoard le 29 novembre 2026. |
-| Non vérifié | Relevés physiques ShopBot PRS (~2011), identifiants `VID`/`PID` exacts, pilote Windows réel, énumération USB passive macOS, corpus `.sbp` atelier, protocole filaire V2xx, mouvements, broche et reprise. Aucun essai machine réalisé. |
+| Tests | `cargo test --workspace` : 17 verts (`3 core`, `2 daemon`, `6 profile`, `1 protocol`, `5 sbp`) ; `cargo clippy --workspace --all-targets -- -D warnings` et `cargo fmt --all -- --check` : 0 erreur ; `fabboard roadmap lint` : conforme. |
+| Vérifié | Compilation, formatage, clippy pedantic, tests unitaires déterministes (aller-retour TOML, invalidation confiance, compilation OpenSBP mm/pouces + rejet `GOTO`/`ON INP`), exécution CLI locale et syntaxe `collecte-macos-usb.sh` le 29 novembre 2026. |
+| Non vérifié | Relevés physiques ShopBot PRS (~2011), identifiants `VID`/`PID`, énumération USB macOS, fichiers `.sbp` réels de l’atelier, protocole filaire V2xx, mouvements, broche VFD, palpage Z et reprise. Aucun essai machine réalisé. |
 | Autorité matérielle | `LEVEL 0 — OFFLINE / PASSIVE ONLY` (voir [docs/SAFETY.md](docs/SAFETY.md)) : aucune commande envoyée au contrôleur. |
 
 ## Points ouverts
 
-- Action [A-005](roadmap/actions/A-005-fournir-les-releves-atelier-m1-shopbot-windows.md) en attente : collecte passive atelier (photos, PC Windows SB3, énumération USB macOS, 3–5 fichiers `.sbp` réels).
-- Les 3 chantiers hors ligne déjà `specifiee` (`R-022` socle Rust, `R-009` `MachineProfile`, `R-006` OpenSBP) peuvent avancer sur Mac en parallèle de l’attente atelier si souhaité.
+- Les données physiques de [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml) portent 15 champs `placeholder` explicites en attente de la collecte atelier `M1` (`A-005`).
+- Le compilateur `fabsbp-sbp` est éprouvé sur 2 fixtures synthétiques et devra être vérifié sur les fichiers `.sbp` réels de l’atelier dès `A-005` / `A-008`.
+- Les commits locaux sur `research/v2xx-protocol` ne sont pas encore poussés vers `origin` (règle post-`M0`).
 
 ## À suivre
 
-- Élément en cours : [R-002 — M1](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md). Action en attente : `A-005` dans [roadmap/actions/](roadmap/actions/).
+- En cours : [R-002 — M1](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md) (`A-005`).
+- À tester / valider : [R-022](roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md) (`A-006`), [R-009](roadmap/items/R-009-m7a-profils-machine-et-contrats-de-preparation.md) (`A-007`), [R-006](roadmap/items/R-006-m5-lecture-opensbp-et-plan-d-execution.md) (`A-008`).

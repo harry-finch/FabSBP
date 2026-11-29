@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use fabsbp_daemon::MachineDaemon;
 use fabsbp_profile::{parse_profile_toml, validate_profile};
+use fabsbp_sbp::compile_sbp;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -33,6 +34,11 @@ enum Command {
         #[command(subcommand)]
         action: ProfileCommand,
     },
+    /// Analyse et compile un fichier OpenSBP (`.sbp`) hors ligne (`M5`).
+    Sbp {
+        #[command(subcommand)]
+        action: SbpCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -44,6 +50,18 @@ enum ProfileCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum SbpCommand {
+    /// Compile un `.sbp` en `ExecutionPlan` et affiche son résumé, ses bornes XYZ et diagnostics.
+    Inspect {
+        /// Chemin vers le fichier `.sbp`.
+        path: PathBuf,
+        /// Sortie complète du plan au format JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -51,6 +69,124 @@ fn init_tracing() {
         .with_target(true)
         .with_writer(std::io::stderr)
         .init();
+}
+
+fn run_profile_validate(path: &PathBuf) -> ExitCode {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("Impossible de lire {} : {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let profile = match parse_profile_toml(&content) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Profil TOML invalide ({}) : {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = validate_profile(&profile);
+    println!(
+        "Profil      : {} ({}, rev {})",
+        profile.name, profile.id, profile.revision
+    );
+    println!("Cycle       : {:?}", profile.lifecycle);
+    println!(
+        "Fins de course : X={} Y={} Z={}",
+        profile.workshop.homing.x_has_switch,
+        profile.workshop.homing.y_has_switch,
+        profile.workshop.homing.z_has_switch
+    );
+    println!(
+        "Champs provisoires (placeholder) : {}",
+        report.placeholder_fields.len()
+    );
+    for field in &report.placeholder_fields {
+        println!("  - [placeholder] {field}");
+    }
+    if report.is_valid() {
+        println!("Validation  : OK");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("Validation  : ÉCHEC ({} erreur(s))", report.errors.len());
+        for diag in &report.errors {
+            eprintln!("  - [{}] {} : {}", diag.code, diag.field, diag.message);
+        }
+        ExitCode::FAILURE
+    }
+}
+
+fn run_sbp_inspect(path: &PathBuf, json: bool) -> ExitCode {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("Impossible de lire {} : {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("job.sbp");
+
+    match compile_sbp(display_name, &content) {
+        Ok(plan) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan).expect("plan JSON serialization")
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("Fichier        : {}", plan.source_file);
+            println!("Compilateur    : {}", plan.compiler_version);
+            println!("SHA-256 source : {}", plan.source_sha256);
+            println!("SHA-256 plan   : {}", plan.plan_sha256);
+            println!(
+                "Événements     : {} (linéaires={}, rapides={}, arcs={}, broche={}, sorties={}, pauses={}, hooks C*={})",
+                plan.summary.total_events,
+                plan.summary.linear_moves,
+                plan.summary.rapid_moves,
+                plan.summary.arc_moves,
+                plan.summary.spindle_intents,
+                plan.summary.output_intents,
+                plan.summary.pauses,
+                plan.summary.setup_hooks,
+            );
+            if let Some(bounds) = plan.bounds_mm {
+                println!(
+                    "Bornes XYZ (mm): X=[{:.2}, {:.2}]  Y=[{:.2}, {:.2}]  Z=[{:.2}, {:.2}]",
+                    bounds.min.x,
+                    bounds.max.x,
+                    bounds.min.y,
+                    bounds.max.y,
+                    bounds.min.z,
+                    bounds.max.z
+                );
+            } else {
+                println!("Bornes XYZ (mm): aucun mouvement");
+            }
+            if !plan.warnings.is_empty() {
+                println!("Avertissements : {}", plan.warnings.len());
+                for w in &plan.warnings {
+                    println!("  - [{}] ligne {} : {}", w.code, w.line, w.message);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!(
+                "Compilation refusée pour {} ({} erreur(s)) :",
+                path.display(),
+                failure.errors.len()
+            );
+            for err in &failure.errors {
+                eprintln!("  - {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -80,50 +216,9 @@ fn main() -> ExitCode {
         }
         Command::Profile {
             action: ProfileCommand::Validate { path },
-        } => {
-            let content = match fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) => {
-                    eprintln!("Impossible de lire {} : {err}", path.display());
-                    return ExitCode::FAILURE;
-                }
-            };
-            let profile = match parse_profile_toml(&content) {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("Profil TOML invalide ({}) : {err}", path.display());
-                    return ExitCode::FAILURE;
-                }
-            };
-            let report = validate_profile(&profile);
-            println!(
-                "Profil      : {} ({}, rev {})",
-                profile.name, profile.id, profile.revision
-            );
-            println!("Cycle       : {:?}", profile.lifecycle);
-            println!(
-                "Fins de course : X={} Y={} Z={}",
-                profile.workshop.homing.x_has_switch,
-                profile.workshop.homing.y_has_switch,
-                profile.workshop.homing.z_has_switch
-            );
-            println!(
-                "Champs provisoires (placeholder) : {}",
-                report.placeholder_fields.len()
-            );
-            for field in &report.placeholder_fields {
-                println!("  - [placeholder] {field}");
-            }
-            if report.is_valid() {
-                println!("Validation  : OK");
-                ExitCode::SUCCESS
-            } else {
-                eprintln!("Validation  : ÉCHEC ({} erreur(s))", report.errors.len());
-                for diag in &report.errors {
-                    eprintln!("  - [{}] {} : {}", diag.code, diag.field, diag.message);
-                }
-                ExitCode::FAILURE
-            }
-        }
+        } => run_profile_validate(&path),
+        Command::Sbp {
+            action: SbpCommand::Inspect { path, json },
+        } => run_sbp_inspect(&path, json),
     }
 }
