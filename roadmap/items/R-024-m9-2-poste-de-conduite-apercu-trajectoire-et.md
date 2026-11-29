@@ -10,9 +10,9 @@ livree:
 ---
 ## Cadrage et prérequis
 
-- Construire dans la coquille `R-011` la vue principale de conduite : coordonnées machine et travail avec indicateurs de confiance, aperçu trajectoire (position outil simulée/lue, marqueurs origine machine et origine travail, trajet exécuté vs restant), temps écoulé/restant et progression.
-- Intégrer sur faux matériel les panneaux de pause programmée, d’intervention manuelle, de variation d’avance, de simulation de reprise et les panneaux experts/diagnostics à divulgation progressive avec info-bulles métier.
-- Aucune commande de mouvement réel ; revue dédiée de hiérarchie visuelle, vocabulaire, accessibilité et cohérence. Dépend de `R-011`.
+- Construire dans la coquille `R-011` un poste de conduite clair, calme et agréable (`controller-ux-ui`, `fab-design-system`, `ux-modern-expert`, `web-design-guidelines`) : coordonnées machine et travail (`tabular-nums`) avec indicateurs explicites de confiance par axe, aperçu trajectoire (distinction franche *position mesurée vs estimée*, marqueurs origine machine XY et origine travail, trajet exécuté vs restant), temps écoulé/restant et progression, ainsi qu’un état vide soigné avant chargement d’un `.sbp` (`fab-illustration-system`).
+- Intégrer sur faux matériel les panneaux de pause programmée, d’intervention manuelle, de variation d’avance, de simulation de reprise et les panneaux experts/diagnostics à divulgation progressive avec infobulles métier explicites.
+- Aucune commande de mouvement réel ; revue dédiée de frictions cognitives, hiérarchie visuelle, accessibilité WCAG AA / compilateur Svelte et sécurité clavier. Dépend de `R-011`.
 
 ## Source et état
 

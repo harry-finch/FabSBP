@@ -18,8 +18,7 @@ FabSBP est un projet d’application autonome de pilotage ShopBot V2xx et d’ex
 - `job-time-estimation` : progression et temps issus du plan.
 - `interactive-runtime-control` : pause, intervention manuelle, avance et télémétrie.
 - `machine-safety-validation` : protocoles d’essai et passage des niveaux d’autorité matérielle.
-- `professional-workshop-ui` avec `controller-ux-ui` : toute création ou modification d’interface opérateur.
-- `fab-illustration-system` avec `hairline-create` ou `hairline-adopt` : figure de la carte et futures illustrations ; ne jamais modifier le moteur Hairline.
+- `controller-ux-ui`, `fab-design-system` (`professional-workshop-ui`), `ux-modern-expert`, `fab-technical-diagram`, `fab-illustration-system` (`hairline-create` / `hairline-adopt`, sans jamais modifier le moteur Hairline), `svelte-core-bestpractices`, `tauri-v2` et `web-design-guidelines` : pile complète pour toute conception ou revue d’interface opérateur. En cas de tension entre règles UX génériques et pilotage CNC, respecter strictement l’ordre de préséance défini dans `controller-ux-ui` : **1. sécurité et vérité machine (`controller-ux-ui`) > 2. jetons et densité d’atelier (`fab-design-system`) > 3. clarté cognitive, assistants et schémas (`ux-modern-expert`, `fab-technical-diagram`) > 4. finition technique (`svelte-core-bestpractices`, `tauri-v2`, `web-design-guidelines`)**.
 
 ## Feuille de route
 

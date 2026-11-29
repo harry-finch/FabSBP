@@ -35,7 +35,7 @@ Poser un socle documentaire, architectural et Git propre, doublement licencié e
 
 - Le dépôt public `FabSBP` existe sur GitHub avec les branches `main` et `research/v2xx-protocol` poussées et un arbre de travail local propre.
 - `LICENSE-MIT`, `LICENSE-APACHE`, `DEVLOG.md`, `docs/ARCHITECTURE.md`, `docs/SAFETY.md`, `docs/TESTING.md` et `docs/protocol/RESEARCH_PLAN.md` sont présents, cohérents entre eux et sans doublon de `STATUS.md` ni `ROADMAP.md` sous `docs/`.
-- Les skills locales sous `.agents/skills/` (dont `professional-workshop-ui` et `controller-ux-ui`) sont présentes et non altérées.
+- Les skills locales sous `.agents/skills/` (dont `controller-ux-ui`, `fab-design-system`, `ux-modern-expert`, `fab-technical-diagram`, `svelte-core-bestpractices`, `tauri-v2` et `web-design-guidelines`) ainsi que `skills-lock.json` sont présentes et cohérentes.
 - `STATUS.md` atteste le niveau d’autorité matérielle 0 et l’absence totale de trafic envoyé au contrôleur.
 - `fabboard roadmap lint` et `fabboard doctor .` ne signalent aucune erreur.
 

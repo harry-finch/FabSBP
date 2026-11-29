@@ -8,15 +8,12 @@ cree: 2026-11-29
 maj: 2026-11-29
 livree:
 ---
-## Cadrage repris du prompt
+## Cadrage et prérequis
 
-- Modéliser référencement, origine XY, référence Z, outil, bridage, confirmations, dégagement et stationnement avec leur autorité requise.
-- Prévoir un éditeur visuel et une interface guidée cohérente ; les étapes satisfaites dépendent de la confiance réelle des états.
-- Journaliser les transitions ; garder les scripts OpenSBP avancés désactivés et inexécutables.
-- Aucune écriture de sortie ou commande de mouvement réel.
+- Modéliser et exécuter sur faux matériel les étapes structurées de préparation et de fin de tâche issues du profil : référencement XY, origine travail XY, référence Z, vérifications outil/bridage/aspiration, confirmations opérateur, dégagement et stationnement, avec leur niveau d’autorité requis.
+- Accompagner les étapes spatialement critiques de schémas explicites (`fab-technical-diagram` en mode `comparison` / `process` : origine XY coin vs butée fixe, référence Z dessus brut vs martyr, mise en place de la platine Z) et d’une ergonomie pas-à-pas fluide (`ux-modern-expert`, `controller-ux-ui`).
+- Prévoir un éditeur visuel de séquences cohérent ; les étapes marquées satisfaites dépendent toujours de la confiance réelle dans `MachineState`. Journaliser les transitions ; garder les scripts OpenSBP avancés désactivés et inexécutables. Aucune écriture de sortie ni mouvement réel.
 
 ## Source et état
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M9A.
-
-Reprise du périmètre approuvée le 29 novembre 2026. Cet élément reste une idée : sa spécification détaillée et ses vérifications utilisateur seront validées avant développement. Aucun essai ni livraison n’est attesté.
+Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M9A. Élément en statut `idee`.

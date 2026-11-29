@@ -36,8 +36,8 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Exécuter depuis macOS, via le harnais CLI supervisé, uniquement les interactions sans mouvement dont le protocole et la sécurité sont établis.
 14. **[R-015 M11 — Premier mouvement d’axe contraint via CLI supervisé](roadmap/items/R-015-m11-premier-mouvement-d-axe-contraint.md)** · Idée · jalon M11
    Réaliser depuis macOS le premier mouvement FabSBP minime et lent sur un axe, selon un protocole approuvé et supervisé.
-15. **[R-011 M9.1 — Socle Tauri/Svelte, démon isolé et jetons d’atelier](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Idée · jalon M9
-   Poser l’application Tauri/Svelte reliée au démon isolé et implanter le socle visuel partagé professional-workshop-ui sans commande réelle.
+15. **[R-011 M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Idée · jalon M9
+   Poser l’application Tauri v2 / Svelte 5 reliée au démon isolé sur la base de fab-design-system et des règles de sécurité ergonomique controller-ux-ui.
 16. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · Idée · jalon M9
    Afficher coordonnées, confiance, aperçu outil/origines, progression et panneaux pause/reprise/avance sur faux matériel.
 17. **[R-025 M9.3 — Assistant initial et inspecteur de profil machine](roadmap/items/R-025-m9-3-assistant-initial-et-inspecteur-de-profil.md)** · Idée · jalon M9

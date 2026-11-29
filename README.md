@@ -59,12 +59,14 @@ fabboard doctor .
 - `interactive-runtime-control`
 - `machine-safety-validation`
 - `controller-ux-ui`
+- `fab-design-system` and `professional-workshop-ui`
+- `ux-modern-expert` and `web-design-guidelines`
+- `fab-technical-diagram`
+- `fab-illustration-system`, `hairline-create` and `hairline-adopt`
+- `svelte-core-bestpractices` and `tauri-v2`
 - `github-upstream-workflow`
 - `project-documentation`
-- `professional-workshop-ui`
 - `fab-roadmap`
-- `fab-illustration-system`
-- `hairline-create` and `hairline-adopt`
 
 The master prompt is in:
 

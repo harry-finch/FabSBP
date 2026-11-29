@@ -4,7 +4,7 @@
 
 | Élément | État |
 | --- | --- |
-| Sources | Prompts et skills présents ; aucun code applicatif, `Cargo.toml` ou `package.json` dans l’inventaire local. |
+| Sources | Prompts et pile complète de skills (métier, protocole, sécurité et UX/UI Svelte 5 / Tauri v2) présents ; aucun code applicatif, `Cargo.toml` ou `package.json` dans l’inventaire local. |
 | Feuille de route | 25 éléments actifs (`R-013` écarté) sur 20 jalons (`M0` à `M17`, avec `M10`–`M11` placés avant `M9`–`M9A`, porte V2xx en `M4.2` et découpage de `M3`, `M9` et `M12`). **7 éléments `specifiee`** (Vague 1 : `R-001`, `R-002`, `R-003`, `R-022`, `R-023`, `R-006`, `R-009`), 18 en `idee`. |
 | Architecture | Intentions décrites par le prompt ; essais initiaux prévus depuis macOS avec PC Windows SB3 dédié conservé comme référence intacte ; matériel atelier déclaré (broche VFD, fins de course XY uniquement, platine Z, futur asservissement d’aspiration). |
 | Git | Dépôt local sur la branche `fabboard/mise-d-equerre` ; intégration à `main` et création du dépôt GitHub public `FabSBP` prévues en [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md). |
