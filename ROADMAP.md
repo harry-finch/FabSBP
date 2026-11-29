@@ -62,7 +62,6 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 ## Actions à faire
 
 - [ ] [A-005](roadmap/actions/A-005-fournir-les-releves-atelier-m1-shopbot-windows.md) Fournir les relevés atelier M1 (ShopBot, Windows SB3, USB macOS et fichiers .sbp) (fournir, R-002)
-- [ ] [A-006](roadmap/actions/A-006-valider-le-decoupage-des-crates-cargo-et-adr.md) Valider le découpage des crates Cargo et ADR-0001 (isolation démon/UI) (valider, R-022)
 - [ ] [A-007](roadmap/actions/A-007-relire-le-profil-temoin-shopbot-prs-atelier-toml.md) Relire le profil témoin shopbot-prs-atelier.toml et les règles d'invalidation (valider, R-009)
 - [ ] [A-008](roadmap/actions/A-008-tester-fabsbp-sbp-inspect-sur-des-fichiers-sbp.md) Tester fabsbp sbp inspect sur des fichiers .sbp réels de l'atelier (tester, R-006)
 
