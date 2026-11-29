@@ -8,7 +8,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Restant à faire
 
-1. **[R-002 M1 — Recherche statique, matériel et corpus OpenSBP atelier](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)** · Spécifiée · jalon M1
+1. **[R-002 M1 — Recherche statique, matériel et corpus OpenSBP atelier](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)** · En cours · jalon M1
    Identifier le contrôleur, le poste Windows SB3 et l’énumération USB macOS, et collecter un corpus réel de fichiers .sbp et configurations sans envoyer de commande.
 2. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · Spécifiée · jalon M2
    Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
@@ -58,6 +58,10 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
 25. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Actions à faire
+
+- [ ] [A-005](roadmap/actions/A-005-fournir-les-releves-atelier-m1-shopbot-windows.md) Fournir les relevés atelier M1 (ShopBot, Windows SB3, USB macOS et fichiers .sbp) (fournir, R-002)
 
 ## Livré
 

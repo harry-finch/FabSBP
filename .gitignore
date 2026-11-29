@@ -12,3 +12,5 @@ branding/illustrations/*-source.txt
 *.pcap
 *.pcapng
 captures/raw/
+docs/hardware/collecte-m1/resultat-*
+docs/hardware/collecte-m1/photos/

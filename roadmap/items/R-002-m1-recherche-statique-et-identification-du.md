@@ -2,7 +2,7 @@
 id: R-002
 titre: "M1 — Recherche statique, matériel et corpus OpenSBP atelier"
 resume: "Identifier le contrôleur, le poste Windows SB3 et l’énumération USB macOS, et collecter un corpus réel de fichiers .sbp et configurations sans envoyer de commande."
-statut: specifiee
+statut: en-cours
 jalon: M1
 cree: 2026-11-29
 maj: 2026-11-29

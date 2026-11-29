@@ -27,3 +27,28 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun code Rust ou TypeScript, aucun `Cargo.toml` ni `package.json` (prévus en `R-022` / `M3.1` et `R-027` / `M7B`).
 - Aucune inspection du PC Windows SB3, aucune énumération USB macOS ni capture de trames (prévues en `M1` / `R-002` et `M2` / `R-003`).
+
+## 2026-11-29 — M1 (volet hors ligne) : recherche publique V2xx et kit de collecte atelier
+
+### Entrées
+
+- Validation utilisateur des actions `A-003` et `A-004` (`R-001` / `M0` passé à `livree`), démarrage de `M1` ([R-002](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)).
+- Recherche documentaire publique sur les cartes ShopBot V2xx, les pilotes FTDI (`VID_0403` / `ShopBotControllerV201`), la structure Windows `C:\SbParts\`, les conventions OpenSBP (`C2`/`C3`/`C6`/`C7`) et la séparation d’architecture V2xx/SB3 vs FabMo/g2core.
+
+### Choix
+
+- Rédaction de [docs/protocol/V2XX_RESEARCH.md](docs/protocol/V2XX_RESEARCH.md) (avec classement strict `CONFIRMED` / `STRONGLY_INFERRED` / `HYPOTHESIS` / `UNKNOWN` et séparation des questions `M1` vs `M2`) et du gabarit [docs/hardware/SHOPBOT_2011.md](docs/hardware/SHOPBOT_2011.md) sans aucune valeur inventée.
+- Préparation d’un kit autonome de collecte lecture seule dans [docs/hardware/collecte-m1/](docs/hardware/collecte-m1/README.md) (`README.md`, `FICHE_RELEVE_ATELIER.md`, script PowerShell `collecte-windows-sb3.ps1` compatible Windows 7/10/11 sans copie de binaires propriétaires, script macOS `collecte-macos-usb.sh` strictement passif) et du répertoire [tests/fixtures/sbp/](tests/fixtures/sbp/README.md).
+- Exclusion préventive de `docs/hardware/collecte-m1/resultat-*` et `docs/hardware/collecte-m1/photos/` dans [.gitignore](.gitignore) pour éviter toute fuite involontaire de données brutes vers GitHub.
+- Création de l’action FabBoard `fournir` (`A-005`) rattachée à `R-002`.
+
+### Vérification
+
+- `bash -n docs/hardware/collecte-m1/collecte-macos-usb.sh` : syntaxe valide.
+- `fabboard roadmap lint` : conforme.
+- Autorité matérielle maintenue à `LEVEL 0 — OFFLINE / PASSIVE ONLY`.
+
+### Non fait
+
+- Relevés physiques armoire/machine, exécution des scripts sur le PC Windows SB3 et le Mac devant le contrôleur, collecte du corpus `.sbp` réel (en attente de l’utilisateur via `A-005`).
+- Aucun commit ni push effectué sans accord explicite post-`M0`.
