@@ -2,7 +2,7 @@
 
 > Ce fichier est repris dans CLAUDE.md.
 
-FabSBP est un projet d’application de pilotage ShopBot V2xx et d’exécution OpenSBP, autonome par rapport à FabCAM. Rust est le langage prévu ; Tauri et Svelte/TypeScript restent des candidats à valider. Lire [README.md](README.md), [STATUS.md](STATUS.md) et [FABSBP_MASTER_PROMPT_v1.2.md](FABSBP_MASTER_PROMPT_v1.2.md) avant de modifier le projet.
+FabSBP est un projet d’application autonome de pilotage ShopBot V2xx et d’exécution directe de fichiers OpenSBP (`.sbp`), hors édition FAO. Rust est le langage prévu ; Tauri et Svelte/TypeScript restent des candidats à valider. Lire [README.md](README.md), [STATUS.md](STATUS.md) et [FABSBP_MASTER_PROMPT_v1.2.md](FABSBP_MASTER_PROMPT_v1.2.md) avant de modifier le projet.
 
 ## Skills à utiliser (`.agents/skills/`)
 
@@ -31,7 +31,7 @@ La feuille de route est dans `roadmap/`, lue par FabBoard. `ROADMAP.md` est gén
 - Une session de mise d’équerre organise le projet ; elle ne lance pas le « Start now » du prompt, ne livre pas M0 et ne publie rien. Les travaux d’un jalon commencent après validation de sa spécification ; chaque passage au suivant attend l’accord explicite prévu par le prompt.
 - Respecter le niveau d’autorité matérielle explicitement accordé pour le jalon. Ne jamais l’élargir à partir d’un test logiciel réussi, d’un acquittement ou d’une case cochée. Ne revendiquer un essai matériel que si un opérateur l’a réalisé.
 - Distinguer `ProgramState`, `ControllerState`, `MachineState`, `JobSetupState` et `ExecutionState`. Une position logique connue ne prouve pas une position physique fiable.
-- FabCAM décrit les besoins ; FabSBP établit l’état machine et exécute. Un fichier `.sbp` ordinaire doit rester utilisable sans FabCAM. Origine XY et référence Z sont distinctes.
+- FabSBP établit l’état machine et exécute directement des fichiers `.sbp` standard sans dépendre d’aucun logiciel de FAO particulier (les mentions d’interopérabilité FAO du prompt v1.2 ont été retirées). Origine XY et référence Z sont distinctes.
 - La progression vient du plan d’exécution, jamais du nombre de lignes. Une reprise produit un plan réconcilié avec la confiance physique, jamais un simple saut à la dernière ligne.
 - Distinguer événement envoyé, acquitté et confirmé uniquement si les preuves du protocole le permettent. Ne pas assimiler acquittement et exécution physique, ni présenter une position calculée comme une mesure.
 - Pour toute affirmation sur le protocole, le matériel ou la reprise, conserver sa source et son classement : confirmé, fortement inféré, hypothèse ou inconnu. Une implémentation ne transforme pas une hypothèse en preuve.

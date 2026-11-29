@@ -17,7 +17,7 @@ Poser un socle documentaire, architectural et Git propre, doublement licencié e
 - Double licence open-source `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) et mise à jour de la section Licence dans `README.md`.
 - Intégration propre de la branche locale `fabboard/mise-d-equerre` dans `main`, création ou rattachement du dépôt GitHub public `FabSBP` (`origin`), puis création et publication de `main` et de la branche de travail `research/v2xx-protocol`.
 - Création du journal chronologique `DEVLOG.md` à la racine, en conservant `ROADMAP.md` et `STATUS.md` uniquement à la racine (sans doublon sous `docs/`).
-- Rédaction de `docs/ARCHITECTURE.md` posant les frontières conceptuelles : séparation démon/interface, 5 états (`ProgramState`, `ControllerState`, `MachineState`, `JobSetupState`, `ExecutionState`), `MachineProfile`, responsabilité FabCAM vs FabSBP et distinction origine XY / référence Z.
+- Rédaction de `docs/ARCHITECTURE.md` posant les frontières conceptuelles : séparation démon/interface, 5 états (`ProgramState`, `ControllerState`, `MachineState`, `JobSetupState`, `ExecutionState`), `MachineProfile`, périmètre strict de pilotage machine (exécution directe de fichiers `.sbp` standard, hors FAO) et distinction origine XY / référence Z.
 - Rédaction de `docs/SAFETY.md` (autorité matérielle `LEVEL 0 — OFFLINE ONLY`, coexistence non destructive avec le PC Windows SB3, portes de passage aux niveaux 1 à 8) et de `docs/TESTING.md` (stratégie de validation hors ligne, sur faux contrôleur, puis supervisée depuis macOS).
 - Rédaction du plan et de la grille d’inventaire dans `docs/protocol/RESEARCH_PLAN.md` et mise en place des répertoires d’accueil (`docs/hardware/`, `docs/adr/`, `docs/recovery/`).
 
@@ -25,7 +25,7 @@ Poser un socle documentaire, architectural et Git propre, doublement licencié e
 
 - Tout code applicatif Rust ou TypeScript, manifeste `Cargo.toml` ou `package.json` (prévus en `R-022` pour Rust et `R-011` pour l’interface).
 - Toute inspection du PC Windows SB3, branchement USB au contrôleur ShopBot ou capture de communication (`R-002` et `R-003`).
-- Tout figeage prématuré des formats détaillés de `MachineProfile`, du journal de reprise ou des métadonnées FabCAM.
+- Tout figeage prématuré des formats détaillés de `MachineProfile` ou du journal de reprise.
 
 ## Dépendances
 

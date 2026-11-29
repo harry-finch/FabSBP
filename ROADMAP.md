@@ -1,10 +1,10 @@
 <!-- Généré par FabBoard depuis roadmap/ : ne pas modifier à la main. -->
 
-Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 novembre 2026 et affiné dans `roadmap/` en **26 éléments répartis sur les 21 jalons** (`M0` à `M17`, avec dé-risquage matériel supervisé `M10`–`M11` depuis macOS avant la construction de l’interface complète `M9`–`M9B`, porte d’arbitrage V2xx explicite en `M4.2`, et séparation de sécurité entre zéros manuels et palpage Z motorisé en `M12`).
+Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 novembre 2026 et affiné dans `roadmap/` en **25 éléments actifs sur 20 jalons** (`M0` à `M17`, avec dé-risquage matériel supervisé `M10`–`M11` depuis macOS avant la construction de l’interface complète `M9`–`M9A`, porte d’arbitrage V2xx explicite en `M4.2`, séparation de sécurité entre zéros manuels et palpage Z motorisé en `M12`, et retrait de l’interopérabilité FAO externe).
 
 Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
 
-**Avancement : 0 livrés sur 26** (0 %)
+**Avancement : 0 livrés sur 25** (0 %)
 
 ## Restant à faire
 
@@ -44,19 +44,22 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Guider la création initiale d’un MachineProfile et fournir son inspecteur compact ainsi que le résumé de préparation.
 18. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Idée · jalon M9A
    Exécuter sur faux matériel les actions structurées de préparation et de fin de tâche issues du profil.
-19. **[R-013 M9B — Contrat facultatif d’interopérabilité FabCAM](roadmap/items/R-013-m9b-contrat-facultatif-d-interoperabilite-fabcam.md)** · Idée · jalon M9B
-   Consommer des métadonnées de préparation versionnées tout en restant autonome pour les fichiers .sbp ordinaires.
-20. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
+19. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
    Ajouter le jogging manuel borné en vitesse, l’arrêt contrôlé et l’établissement explicite manuel de l’origine XY et de la référence Z.
-21. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12
+20. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12
    Qualifier séparément les fins de course et la platine Z, puis implémenter le référencement et le palpage Z supervisés.
-22. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Idée · jalon M13
+21. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Idée · jalon M13
    Exécuter un petit plan validé sans broche ni coupe, avec profil et préparation contrôlés.
-23. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Idée · jalon M14
+22. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Idée · jalon M14
    Éprouver reprise rapide et récupération guidée par des interruptions maîtrisées sans coupe.
-24. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Idée · jalon M15
+23. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Idée · jalon M15
    Intégrer les sorties dangereuses après validation de l’exécution des mouvements et sous supervision.
-25. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Idée · jalon M16
+24. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Idée · jalon M16
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
-26. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
+25. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Écarté
+
+- [R-013 Contrat facultatif de métadonnées FAO externe](roadmap/items/R-013-contrat-de-metadonnees-fao-externe.md)
+  Écarté : interopérabilité dédiée avec un logiciel de FAO maison retirée ; FabSBP consomme directement les fichiers OpenSBP (.sbp) standard.

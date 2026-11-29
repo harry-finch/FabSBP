@@ -12,7 +12,7 @@ livree:
 
 - Couvrir tâches longues, pauses, outils, reconnexions, redémarrages, perte d’alimentation, fichiers malformés, commandes non prises en charge et alarmes.
 - Vérifier profils et révisions, préparation guidée, invalidation XY/Z, séquences avant et après tâche et rétention des journaux.
-- Tester usage autonome .sbp, métadonnées présentes ou absentes et incompatibles, sauvegarde et restauration des profils.
+- Tester des fichiers `.sbp` issus des post-processeurs habituels de l’atelier ainsi que la sauvegarde et la restauration des profils.
 
 ## Source et état
 

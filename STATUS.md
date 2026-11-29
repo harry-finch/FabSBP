@@ -5,19 +5,19 @@
 | Élément | État |
 | --- | --- |
 | Sources | Prompts et skills présents ; aucun code applicatif, `Cargo.toml` ou `package.json` dans l’inventaire local. |
-| Feuille de route | 26 éléments (`R-001` à `R-026`) sur 21 jalons (`M0` à `M17`, avec `M10`–`M11` placés avant `M9`–`M9B`, porte V2xx en `M4.2` et découpage de `M3`, `M9` et `M12`). **7 éléments `specifiee`** (Vague 1 : `R-001`, `R-002`, `R-003`, `R-022`, `R-023`, `R-006`, `R-009`), 19 en `idee`. |
+| Feuille de route | 25 éléments actifs (`R-013` écarté) sur 20 jalons (`M0` à `M17`, avec `M10`–`M11` placés avant `M9`–`M9A`, porte V2xx en `M4.2` et découpage de `M3`, `M9` et `M12`). **7 éléments `specifiee`** (Vague 1 : `R-001`, `R-002`, `R-003`, `R-022`, `R-023`, `R-006`, `R-009`), 18 en `idee`. |
 | Architecture | Intentions décrites par le prompt ; essais initiaux prévus depuis macOS avec PC Windows SB3 dédié conservé comme référence intacte ; matériel atelier déclaré (broche VFD, fins de course XY uniquement, platine Z, futur asservissement d’aspiration). |
 | Git | Dépôt local sur la branche `fabboard/mise-d-equerre` ; intégration à `main` et création du dépôt GitHub public `FabSBP` prévues en [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md). |
 | Version à essayer | Aucune application, compilation ou adresse locale disponible. |
 | Identité FabBoard | Figure `gantry` validée (`A-001`), couleur `#38BDF8` (cyan atelier), agent principal `agy`, double licence retenue `MIT OR Apache-2.0`. |
 | Tests | Aucun test applicatif exécutable en l’absence de code ; contrôle documentaire par `fabboard roadmap lint`. |
-| Vérifié | Inventaire local, mise d’équerre validée (`A-001`, `A-002`), restructuration à 26 éléments et validation des 7 spécifications de la Vague 1 contrôlées par FabBoard le 29 novembre 2026. |
+| Vérifié | Inventaire local, mise d’équerre validée (`A-001`, `A-002`), restructuration à 25 éléments actifs et validation des 7 spécifications de la Vague 1 contrôlées par FabBoard le 29 novembre 2026. |
 | Non vérifié | Protocole V2xx, énumération USB macOS, cotes et câblage exacts du matériel, compatibilité réelle, mouvements, broche, reprise et performances. Aucun essai machine réalisé. |
 | Autorité matérielle | Niveau 0 : travail documentaire hors ligne uniquement ; aucune commande au contrôleur. |
 
 ## Points ouverts
 
-- Les 19 éléments des vagues suivantes (`M3.2`, `M4.1`, `M6`, `M7`, `M8`, `M10`, `M11`, `M9`–`M9B`, `M12`–`M17`) restent au statut `idee` pour être spécifiés sur preuves réelles (notamment après `M2` et `M4.2`).
+- Les 18 éléments actifs des vagues suivantes (`M3.2`, `M4.1`, `M6`, `M7`, `M8`, `M10`, `M11`, `M9`–`M9A`, `M12`–`M17`) restent au statut `idee` pour être spécifiés sur preuves réelles (notamment après `M2` et `M4.2`).
 - Tauri et Svelte/TypeScript restent à valider vis-à-vis de l’isolation démon/UI (`R-022` et `R-011`).
 
 ## À suivre

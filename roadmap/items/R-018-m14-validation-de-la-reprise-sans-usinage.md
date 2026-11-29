@@ -11,7 +11,7 @@ livree:
 ## Cadrage repris du prompt
 
 - Couvrir redémarrages, interruption USB, reconnexion, journal périmé, source modifiée et position fiable ou non.
-- Tester pause avec ou sans déplacement manuel, revalidation des zéros, perte de référencement, changement de profil et métadonnées incohérentes.
+- Tester pause avec ou sans déplacement manuel, revalidation des zéros, perte de référencement et changement de profil.
 - Vérifier maintien ou réinitialisation de l’avance ; ne pas promettre une reprise exacte sans preuve du protocole.
 
 ## Source et état

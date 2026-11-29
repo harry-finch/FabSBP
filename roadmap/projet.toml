@@ -64,10 +64,6 @@ id = "M9A"
 titre = "Préparation guidée et séquences avant et après tâche"
 
 [[jalons]]
-id = "M9B"
-titre = "Contrat facultatif d’interopérabilité FabCAM"
-
-[[jalons]]
 id = "M12"
 titre = "Déplacements manuels, zéros et référencement"
 
@@ -90,3 +86,4 @@ titre = "Premier usinage sur matériau sacrifiable"
 [[jalons]]
 id = "M17"
 titre = "Campagne de validation pour l’atelier"
+

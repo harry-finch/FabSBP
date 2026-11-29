@@ -14,7 +14,7 @@ Fournir hors ligne un format TOML versionné de `MachineProfile` et les contrats
 
 ## Inclus
 
-- Schéma TOML versionné de `MachineProfile` distinguant : (1) le sous-ensemble portable des capacités exportable en JSON vers FabCAM (enveloppe XYZ, plafonds d’avance, capacités broche VFD), (2) la configuration d’atelier propre à FabSBP (référencement **par axe** modélisant des fins de course présents sur `X` et `Y` uniquement et absents sur `Z`, platine de palpage Z avec épaisseur et entrée dédiée, électrobroche VFD, asservissement d’aspiration copeaux sur entrée/sortie contrôleur configurable et désactivable tant qu’il n’est pas câblé, position de stationnement), et (3) la politique de préparation guidée et d’actions structurées avant/après tâche.
+- Schéma TOML versionné de `MachineProfile` distinguant : (1) les capacités physiques et limites de la machine (enveloppe XYZ, plafonds d’avance, capacités broche VFD), (2) la configuration d’atelier propre à FabSBP (référencement **par axe** modélisant des fins de course présents sur `X` et `Y` uniquement et absents sur `Z`, platine de palpage Z avec épaisseur et entrée dédiée, électrobroche VFD, asservissement d’aspiration copeaux sur entrée/sortie contrôleur configurable et désactivable tant qu’il n’est pas câblé, position de stationnement), et (3) la politique de préparation guidée et d’actions structurées avant/après tâche.
 - Cycle de vie du profil (`Draft`, `Configured`, `SoftwareValidated`, `PhysicallyValidated`) interdisant tout passage à `SoftwareValidated` ou `PhysicallyValidated` tant qu’un champ requis porte un marqueur provisoire (`placeholder`) ou qu’aucun essai matériel supervisé n’est référencé.
 - Modèles `JobSetupRequirements` et `JobSetupState` évaluant séparément la confiance du référencement XY, de l’origine travail XY, de la référence Z (surface brut vs martyr, pose manuelle vs platine Z) et des vérifications outil/bridage/aspiration à partir de `MachineState`.
 - Règles déterministes d’invalidation de la confiance (perte USB, arrêt d’urgence, coupure d’alimentation, déplacement non maîtrisé, changement d’outil ou révision du profil) et modèle de dérogation ponctuelle par tâche ne modifiant jamais le fichier TOML du profil de base.
@@ -24,7 +24,7 @@ Fournir hors ligne un format TOML versionné de `MachineProfile` et les contrats
 
 - Toute commande réelle ou simulée de référencement XY, de palpage Z, d’électrobroche VFD ou d’aspiration (`M8`, `M12.2`, `M15`).
 - L’assistant graphique de création et l’éditeur visuel de séquences (`R-025` en `M9.3` et `R-012` en `M9A`).
-- Le format de fichier ou d’enveloppe des métadonnées produites par FabCAM (`R-013` en `M9B`).
+- Toute fonction de FAO ou d’import de projet FAO propriétaire (FabSBP consomme directement des fichiers `.sbp` standard).
 
 ## Dépendances
 
@@ -32,7 +32,7 @@ Fournir hors ligne un format TOML versionné de `MachineProfile` et les contrats
 
 ## Critères d'acceptation
 
-- La sérialisation/désérialisation TOML d’un `MachineProfile` et l’export JSON de son sous-ensemble portable sont déterministes de bout en bout (`cargo test`).
+- La sérialisation et la désérialisation TOML d’un `MachineProfile` sont déterministes de bout en bout (`cargo test`).
 - Toute incohérence (limites invalides, exigence d’un référencement capteur sur `Z` alors que le profil déclare des fins de course sur `XY` uniquement, palpage Z requis sans platine configurée, ou promotion d’un profil contenant encore des `placeholder`) est rejetée avec un diagnostic précis.
 - `JobSetupState` refuse l’état « prêt » tant que les preuves correspondantes dans `MachineState` manquent ou ont été invalidées, et une dérogation par tâche laisse le profil sur disque inchangé.
 
