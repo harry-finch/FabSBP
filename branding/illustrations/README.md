@@ -18,4 +18,6 @@ Les planches PNG de contrôle restent locales et ignorées par Git. Le moteur et
 
 Contrôle du 29 novembre 2026 : validateur accepté ; huit vues dans le cadre ; lecture au repos et au survol correcte ; console sans erreur ; stabilisation en moins de 1,8 seconde. Les planches de mouvement, les miniatures à 240 px et les deux thèmes ont été examinés. La silhouette reste identifiable par les rails, le pont et la broche ; les pièces restent opaques, les déplacements bornés, les arêtes arrondies, et seule la broche porte l’accent. Les critères propres à une absence de contenu ou à une source SVG ne s’appliquent pas à cette figure du métier. Le parcours reste à juger par l’utilisateur dans la page autonome.
 
-L’intégration dans la future application est un travail distinct, à ajouter à la feuille de route si l’utilisateur la souhaite.
+La ligne de commande FabBoard reconnaît `gantry` comme figure du projet. La fenêtre FabBoard accessible pendant la session ne présentait pas FabSBP après actualisation ; le rendu sur la carte réelle reste à confirmer dans A-001.
+
+L’utilisateur a choisi le 29 novembre 2026 de réserver la figure à la carte FabBoard, sans ajouter d’intégration dans la future application à la feuille de route.

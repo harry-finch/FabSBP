@@ -50,3 +50,8 @@ Les 21 étapes sont reprises dans leur ordre d’origine. Aucun jalon n’est d�
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
 21. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Actions à faire
+
+- [ ] [A-001](roadmap/actions/A-001-examiner-le-portique-de-la-carte-fabsbp.md) Examiner le portique de la carte FabSBP (tester)
+- [ ] [A-002](roadmap/actions/A-002-valider-la-mise-d-equerre-de-fabsbp.md) Valider la mise d’équerre de FabSBP (valider)
