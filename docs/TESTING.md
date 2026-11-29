@@ -1,6 +1,6 @@
 # Stratégie de test et de validation
 
-> **État actuel (`M0`)** : aucun code applicatif, manifeste `Cargo.toml` ou `package.json` n’existe encore. Les seuls contrôles exécutables aujourd’hui sont les contrôles documentaires et FabBoard.
+> **État actuel (`M3.1` / `R-022`)** : le workspace Rust multi-crates (`Cargo.toml`) compile et exécute ses tests unitaires hors ligne (`LEVEL 0 — OFFLINE ONLY`). Aucune interface graphique (`package.json`) ni aucun essai matériel n’existe encore.
 
 ## 1. Pyramide de vérification
 

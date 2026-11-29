@@ -10,10 +10,10 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 1. **[R-002 M1 — Recherche statique, matériel et corpus OpenSBP atelier](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)** · En cours · jalon M1
    Identifier le contrôleur, le poste Windows SB3 et l’énumération USB macOS, et collecter un corpus réel de fichiers .sbp et configurations sans envoyer de commande.
-2. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · Spécifiée · jalon M2
-   Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
-3. **[R-022 M3.1 — Socle du workspace Rust et isolation cœur/démon](roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md)** · Spécifiée · jalon M3
+2. **[R-022 M3.1 — Socle du workspace Rust et isolation cœur/démon](roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md)** · À tester · jalon M3
    Initialiser l’espace de travail Cargo multi-crates sans couplage UI et trancher l’isolation processus démon/interface.
+3. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · Spécifiée · jalon M2
+   Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
 4. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
    Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
 5. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
@@ -62,6 +62,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 ## Actions à faire
 
 - [ ] [A-005](roadmap/actions/A-005-fournir-les-releves-atelier-m1-shopbot-windows.md) Fournir les relevés atelier M1 (ShopBot, Windows SB3, USB macOS et fichiers .sbp) (fournir, R-002)
+- [ ] [A-006](roadmap/actions/A-006-valider-le-decoupage-des-crates-cargo-et-adr.md) Valider le découpage des crates Cargo et ADR-0001 (isolation démon/UI) (valider, R-022)
 
 ## Livré
 

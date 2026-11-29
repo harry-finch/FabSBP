@@ -11,6 +11,6 @@ Une décision d’architecture structurante par fichier, numérotée sur quatre 
 
 | Numéro | Sujet prévu | Jalon / Élément | Statut |
 | --- | --- | --- | --- |
-| `ADR-0001` | Isolation processus démon ↔ interface et canal IPC local | `M3.1` ([R-022](../../roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md)) | À rédiger |
+| `ADR-0001` | [Isolation processus démon ↔ interface et canal IPC local](ADR-0001-isolation-demon-et-ipc.md) | `M3.1` ([R-022](../../roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md)) | Proposée |
 | `ADR-0002` | Stratégie contrôleur V2xx et porte de viabilité (`A/B/C/D`) | `M4.2` ([R-023](../../roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)) | À rédiger |
 | `ADR-0003` | Persistance durable du journal et des points de reprise | `M6` ([R-007](../../roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)) | À rédiger |

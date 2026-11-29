@@ -2,7 +2,7 @@
 id: R-022
 titre: "M3.1 — Socle du workspace Rust et isolation cœur/démon"
 resume: "Initialiser l’espace de travail Cargo multi-crates sans couplage UI et trancher l’isolation processus démon/interface."
-statut: specifiee
+statut: a-tester
 jalon: M3
 cree: 2026-11-29
 maj: 2026-11-29

@@ -2,7 +2,7 @@
 
 Repo-local Codex skills and a master project prompt for **FabSBP**, a modern open-source ShopBot controller application written primarily in Rust.
 
-**Status:** project definition only; no application code, build or runnable version exists yet. See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 26 active roadmap items across the 21 planned milestones.
+**Status:** offline Rust workspace and `M1` static research in progress (`LEVEL 0 — OFFLINE / PASSIVE ONLY`, no UI or hardware driver yet). See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 26 active roadmap items across the 21 planned milestones.
 
 ## Purpose
 
@@ -22,9 +22,19 @@ The project MUST begin with protocol and hardware research. No motion implementa
 
 ## Run and develop
 
-There is no application to install or launch yet. Rust is the intended implementation language; Tauri with Svelte/TypeScript is a candidate UI stack, to be validated during architecture work. No `Cargo.toml`, `package.json`, application test command or local server exists.
+Requires Rust `1.80+` (`rustc` / `cargo` / `clippy` / `rustfmt`) and FabBoard for roadmap checks. There is no desktop UI (`package.json`) or live V2xx hardware connection yet (`LEVEL 0 — OFFLINE / PASSIVE ONLY`).
 
-The skills are already installed under `.agents/skills/`. Before contributing, read [AGENTS.md](AGENTS.md) and the reference prompt below. Current documentation checks, from the project root:
+From the project root:
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p fabsbp-cli -- info
+```
+
+Documentation and roadmap checks:
 
 ```sh
 fabboard show . --json
@@ -33,7 +43,7 @@ fabboard roadmap lint
 fabboard doctor .
 ```
 
-`fabboard roadmap render` regenerates `ROADMAP.md` after manual edits to `roadmap/`. FabBoard is required for these commands; no compiler or UI development server is needed for the present document-only state.
+`fabboard roadmap render` regenerates `ROADMAP.md` after manual edits to `roadmap/`.
 
 ## Project documents
 

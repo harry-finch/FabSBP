@@ -1,0 +1,24 @@
+[package]
+name = "fabsbp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fabsbp"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+fabsbp-core = { path = "../fabsbp-core" }
+fabsbp-daemon = { path = "../fabsbp-daemon" }
+fabsbp-profile = { path = "../fabsbp-profile" }
+fabsbp-sbp = { path = "../fabsbp-sbp" }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

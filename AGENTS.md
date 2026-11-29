@@ -51,4 +51,14 @@ fabboard doctor .
 git status --short
 ```
 
-Aucune commande de compilation, de test applicatif ou de lancement n’est définie tant que le code et ses manifestes n’existent pas. Pour les contrôles d’illustration, suivre les commandes de la skill `hairline-create` depuis `branding/illustrations/`.
+Contrôles Rust du workspace (depuis la racine du projet) :
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p fabsbp-cli -- info
+```
+
+Pour les contrôles d’illustration, suivre les commandes de la skill `hairline-create` depuis `branding/illustrations/`.
