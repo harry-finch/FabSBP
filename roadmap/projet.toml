@@ -44,6 +44,10 @@ id = "M7A"
 titre = "Profils machine et contrats de préparation"
 
 [[jalons]]
+id = "M7B"
+titre = "Maquette interactive UX/UI et validation des parcours"
+
+[[jalons]]
 id = "M8"
 titre = "Moteur d’exécution sur faux matériel"
 
