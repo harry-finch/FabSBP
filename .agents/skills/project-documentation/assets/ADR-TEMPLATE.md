@@ -1,18 +1,24 @@
-# ADR-XXXX: Title
+# ADR-XXXX : Titre
 
-Status: Proposed
-Date: YYYY-MM-DD
+Statut : Proposée
+Date : AAAA-MM-JJ
 
-## Context
+## Contexte
 
-## Decision
+Le problème, les contraintes, l'architecture existante qui compte.
 
-## Alternatives considered
+## Décision
 
-## Consequences
+L'approche retenue, énoncée précisément.
 
-## Safety / recovery impact
+## Alternatives envisagées
+
+Les alternatives sérieuses, et pourquoi elles n'ont pas été retenues.
+
+## Conséquences
+
+Ce que la décision apporte, ce qu'elle coûte, l'effet sur la compatibilité et la migration.
 
 ## Validation
 
-## Revisit criteria
+Comment la décision sera vérifiée, et quelle preuve la remettrait en cause.
