@@ -61,10 +61,6 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 26. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
 
-## Actions à faire
-
-- [ ] [A-004](roadmap/actions/A-004-valider-architecture-md-safety-md-et-research.md) Valider ARCHITECTURE.md, SAFETY.md et RESEARCH_PLAN.md avant M1 (valider, R-001)
-
 ## Écarté
 
 - [R-013 Contrat facultatif de métadonnées FAO externe](roadmap/items/R-013-contrat-de-metadonnees-fao-externe.md)
