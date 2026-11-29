@@ -1,6 +1,8 @@
-# FabSBP Codex Project Pack
+# FabSBP
 
 Repo-local Codex skills and a master project prompt for **FabSBP**, a modern open-source ShopBot controller application written primarily in Rust.
+
+**Status:** project definition only; no application code, build or runnable version exists yet. See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 21 planned milestones.
 
 ## Purpose
 
@@ -18,9 +20,32 @@ Its goals are to:
 
 The project MUST begin with protocol and hardware research. No motion implementation should occur until explicitly unlocked by a later milestone.
 
-## Install the skills
+## Run and develop
 
-Copy `.agents/` into the root of the FabSBP repository.
+There is no application to install or launch yet. Rust is the intended implementation language; Tauri with Svelte/TypeScript is a candidate UI stack, to be validated during architecture work. No `Cargo.toml`, `package.json`, application test command or local server exists.
+
+The skills are already installed under `.agents/skills/`. Before contributing, read [AGENTS.md](AGENTS.md) and the reference prompt below. Current documentation checks, from the project root:
+
+```sh
+fabboard show . --json
+fabboard action list
+fabboard roadmap lint
+fabboard doctor .
+```
+
+`fabboard roadmap render` regenerates `ROADMAP.md` after manual edits to `roadmap/`. FabBoard is required for these commands; no compiler or UI development server is needed for the present document-only state.
+
+## Project documents
+
+| Path | Role |
+| --- | --- |
+| `FABSBP_MASTER_PROMPT_v1.2.md` | Adopted product scope and hardware-authority milestones |
+| `FABSBP_MASTER_PROMPT.md` | Earlier project prompt, retained as a historical reference |
+| `AGENTS.md`, `CLAUDE.md` | Shared agent instructions and Claude entry point |
+| `STATUS.md` | Current verified state |
+| `roadmap/`, `ROADMAP.md` | FabBoard records and generated roadmap |
+| `.agents/skills/` | Local project skills |
+| `TREE.txt` | Historical inventory of the original project pack |
 
 ## Included skills
 
@@ -36,7 +61,15 @@ Copy `.agents/` into the root of the FabSBP repository.
 - `controller-ux-ui`
 - `github-upstream-workflow`
 - `project-documentation`
+- `professional-workshop-ui`
+- `fab-roadmap`
+- `fab-illustration-system`
+- `hairline-create` and `hairline-adopt`
 
 The master prompt is in:
 
-`FABSBP_MASTER_PROMPT.md`
+[`FABSBP_MASTER_PROMPT_v1.2.md`](FABSBP_MASTER_PROMPT_v1.2.md), adopted on 2026-11-29. Its final “Start now” section describes a future M0 session; it does not start that milestone during documentation maintenance. The earlier prompt remains available without taking precedence over v1.2.
+
+## License
+
+The project is intended to be open source. Its license has not yet been selected or recorded in a `LICENSE` file. The bundled Hairline tooling is MIT-licensed (© Lucas Marques).
