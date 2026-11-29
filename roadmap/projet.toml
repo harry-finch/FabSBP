@@ -1,0 +1,88 @@
+format = 1
+nom = "FabSBP"
+resume = "Pilotage ShopBot, exécution OpenSBP et reprise après interruption"
+type = "logiciel"
+
+[[jalons]]
+id = "M0"
+titre = "Socle du dépôt et plan de recherche"
+
+[[jalons]]
+id = "M1"
+titre = "Recherche statique et identification du matériel"
+
+[[jalons]]
+id = "M2"
+titre = "Observation passive des communications"
+
+[[jalons]]
+id = "M3"
+titre = "Rejeu du protocole et faux contrôleur"
+
+[[jalons]]
+id = "M4"
+titre = "Connexion réelle en lecture seule"
+
+[[jalons]]
+id = "M5"
+titre = "Lecture OpenSBP et plan d’exécution"
+
+[[jalons]]
+id = "M6"
+titre = "Journal durable et modèle de reprise"
+
+[[jalons]]
+id = "M7"
+titre = "Estimation du temps et chronologie"
+
+[[jalons]]
+id = "M7A"
+titre = "Profils machine et contrats de préparation"
+
+[[jalons]]
+id = "M8"
+titre = "Moteur d’exécution sur faux matériel"
+
+[[jalons]]
+id = "M9"
+titre = "Fondations de l’interface opérateur"
+
+[[jalons]]
+id = "M9A"
+titre = "Préparation guidée et séquences avant et après tâche"
+
+[[jalons]]
+id = "M9B"
+titre = "Contrat facultatif d’interopérabilité FabCAM"
+
+[[jalons]]
+id = "M10"
+titre = "Premiers essais réels sans mouvement"
+
+[[jalons]]
+id = "M11"
+titre = "Premier mouvement d’axe contraint"
+
+[[jalons]]
+id = "M12"
+titre = "Déplacements manuels et fondations des zéros"
+
+[[jalons]]
+id = "M13"
+titre = "Exécution automatique sans usinage"
+
+[[jalons]]
+id = "M14"
+titre = "Validation de la reprise sans usinage"
+
+[[jalons]]
+id = "M15"
+titre = "Intégration de la broche et des sorties"
+
+[[jalons]]
+id = "M16"
+titre = "Premier usinage sur matériau sacrifiable"
+
+[[jalons]]
+id = "M17"
+titre = "Campagne de validation pour l’atelier"
