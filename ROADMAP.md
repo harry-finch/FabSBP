@@ -53,5 +53,4 @@ Les 21 étapes sont reprises dans leur ordre d’origine. Aucun jalon n’est d�
 
 ## Actions à faire
 
-- [ ] [A-001](roadmap/actions/A-001-examiner-le-portique-de-la-carte-fabsbp.md) Examiner le portique de la carte FabSBP (tester)
 - [ ] [A-002](roadmap/actions/A-002-valider-la-mise-d-equerre-de-fabsbp.md) Valider la mise d’équerre de FabSBP (valider)
