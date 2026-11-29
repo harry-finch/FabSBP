@@ -12,22 +12,22 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Identifier le contrôleur, le poste Windows SB3 et l’énumération USB macOS, et collecter un corpus réel de fichiers .sbp et configurations sans envoyer de commande.
 2. **[R-022 M3.1 — Socle du workspace Rust et isolation cœur/démon](roadmap/items/R-022-m3-1-socle-du-workspace-rust-et-isolation-coeur.md)** · À tester · jalon M3
    Initialiser l’espace de travail Cargo multi-crates sans couplage UI et trancher l’isolation processus démon/interface.
-3. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · Spécifiée · jalon M2
-   Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
-4. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
-   Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
-5. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
-   Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
-6. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
-   Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
-7. **[R-006 M5 — Lecture OpenSBP et plan d’exécution](roadmap/items/R-006-m5-lecture-opensbp-et-plan-d-execution.md)** · Spécifiée · jalon M5
-   Transformer hors ligne des fichiers OpenSBP représentatifs en plans d’exécution déterministes et inspectables.
-8. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · Idée · jalon M6
-   Construire hors ligne le journal, les points de reprise et la reconstruction de l’état logique avant toute exécution de mouvement.
-9. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · Idée · jalon M7
-   Calculer hors ligne les durées et la progression à partir du plan d’exécution.
-10. **[R-009 M7A — Profils machine et contrats de préparation](roadmap/items/R-009-m7a-profils-machine-et-contrats-de-preparation.md)** · Spécifiée · jalon M7A
+3. **[R-009 M7A — Profils machine et contrats de préparation](roadmap/items/R-009-m7a-profils-machine-et-contrats-de-preparation.md)** · À tester · jalon M7A
    Définir hors ligne MachineProfile et les exigences de préparation, avec séparation des origines XY et de la référence Z.
+4. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · Spécifiée · jalon M2
+   Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
+5. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
+   Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
+6. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
+   Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
+7. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
+   Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
+8. **[R-006 M5 — Lecture OpenSBP et plan d’exécution](roadmap/items/R-006-m5-lecture-opensbp-et-plan-d-execution.md)** · Spécifiée · jalon M5
+   Transformer hors ligne des fichiers OpenSBP représentatifs en plans d’exécution déterministes et inspectables.
+9. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · Idée · jalon M6
+   Construire hors ligne le journal, les points de reprise et la reconstruction de l’état logique avant toute exécution de mouvement.
+10. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · Idée · jalon M7
+   Calculer hors ligne les durées et la progression à partir du plan d’exécution.
 11. **[R-027 M7B — Maquette interactive UX/UI et validation des parcours](roadmap/items/R-027-m7b-maquette-interactive-ux-ui-et-validation-des.md)** · Spécifiée · jalon M7B
    Choisir la disposition parmi 2 variantes puis valider dans le navigateur une maquette Svelte 5 interactive des parcours clés avant de coder M8 et M9.
 12. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Idée · jalon M8
@@ -63,6 +63,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 - [ ] [A-005](roadmap/actions/A-005-fournir-les-releves-atelier-m1-shopbot-windows.md) Fournir les relevés atelier M1 (ShopBot, Windows SB3, USB macOS et fichiers .sbp) (fournir, R-002)
 - [ ] [A-006](roadmap/actions/A-006-valider-le-decoupage-des-crates-cargo-et-adr.md) Valider le découpage des crates Cargo et ADR-0001 (isolation démon/UI) (valider, R-022)
+- [ ] [A-007](roadmap/actions/A-007-relire-le-profil-temoin-shopbot-prs-atelier-toml.md) Relire le profil témoin shopbot-prs-atelier.toml et les règles d'invalidation (valider, R-009)
 
 ## Livré
 

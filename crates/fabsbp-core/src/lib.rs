@@ -193,6 +193,7 @@ pub enum TrustLevel {
 
 /// Method used to establish the vertical Z reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ZReferenceSurface {
     StockTop,
     Spoilboard,
@@ -200,6 +201,7 @@ pub enum ZReferenceSurface {
 
 /// Method used to establish the Z zero physically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ZEstablishmentMethod {
     ManualShimOrPaper,
     MotorizedZPlate,
