@@ -63,7 +63,6 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Actions à faire
 
-- [ ] [A-003](roadmap/actions/A-003-examiner-le-depot-github-public-fabsbp-ses.md) Examiner le dépôt GitHub public FabSBP, ses branches et sa double licence (valider, R-001)
 - [ ] [A-004](roadmap/actions/A-004-valider-architecture-md-safety-md-et-research.md) Valider ARCHITECTURE.md, SAFETY.md et RESEARCH_PLAN.md avant M1 (valider, R-001)
 
 ## Écarté
