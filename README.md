@@ -43,7 +43,13 @@ fabboard doctor .
 | `FABSBP_MASTER_PROMPT.md` | Earlier project prompt, retained as a historical reference |
 | `AGENTS.md`, `CLAUDE.md` | Shared agent instructions and Claude entry point |
 | `STATUS.md` | Current verified state |
+| `DEVLOG.md` | Chronological session and milestone log |
 | `roadmap/`, `ROADMAP.md` | FabBoard records and generated roadmap |
+| `docs/ARCHITECTURE.md` | Conceptual subsystem boundaries, 5 state domains, and workflow model |
+| `docs/SAFETY.md` | Hardware authority scale (currently `LEVEL 0 — OFFLINE ONLY`) and workshop safety gates |
+| `docs/TESTING.md` | Graduated validation strategy and evidence classification |
+| `docs/protocol/RESEARCH_PLAN.md` | `M1`–`M2` hardware/protocol inventory checklist and 6 critical V2xx questions |
+| `docs/hardware/`, `docs/adr/`, `docs/recovery/` | Reference directories for upcoming hardware notes, ADRs, and recovery design |
 | `.agents/skills/` | Local project skills |
 | `TREE.txt` | Historical inventory of the original project pack |
 
@@ -74,4 +80,4 @@ The master prompt is in:
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0` (selected on 2026-11-29; `LICENSE-MIT` and `LICENSE-APACHE` files to be added in `M0` / [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md)). The bundled Hairline tooling is MIT-licensed (© Lucas Marques).
+Dual-licensed under `MIT OR Apache-2.0`: see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). The bundled Hairline tooling is MIT-licensed (© Lucas Marques).

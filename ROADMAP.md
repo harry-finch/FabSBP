@@ -8,7 +8,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Restant à faire
 
-1. **[R-001 M0 — Socle du dépôt et plan de recherche](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md)** · Spécifiée · jalon M0
+1. **[R-001 M0 — Socle du dépôt et plan de recherche](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md)** · À tester · jalon M0
    Préparer le dépôt, la documentation, les frontières d’architecture et le plan de recherche, exclusivement hors ligne.
 2. **[R-002 M1 — Recherche statique, matériel et corpus OpenSBP atelier](roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)** · Spécifiée · jalon M1
    Identifier le contrôleur, le poste Windows SB3 et l’énumération USB macOS, et collecter un corpus réel de fichiers .sbp et configurations sans envoyer de commande.
@@ -60,6 +60,11 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
 26. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Actions à faire
+
+- [ ] [A-003](roadmap/actions/A-003-examiner-le-depot-github-public-fabsbp-ses.md) Examiner le dépôt GitHub public FabSBP, ses branches et sa double licence (valider, R-001)
+- [ ] [A-004](roadmap/actions/A-004-valider-architecture-md-safety-md-et-research.md) Valider ARCHITECTURE.md, SAFETY.md et RESEARCH_PLAN.md avant M1 (valider, R-001)
 
 ## Écarté
 

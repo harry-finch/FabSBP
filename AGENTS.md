@@ -2,7 +2,7 @@
 
 > Ce fichier est repris dans CLAUDE.md.
 
-FabSBP est un projet d’application autonome de pilotage ShopBot V2xx et d’exécution directe de fichiers OpenSBP (`.sbp`), hors édition FAO. Rust est le langage prévu ; Tauri et Svelte/TypeScript restent des candidats à valider. Lire [README.md](README.md), [STATUS.md](STATUS.md) et [FABSBP_MASTER_PROMPT_v1.2.md](FABSBP_MASTER_PROMPT_v1.2.md) avant de modifier le projet.
+FabSBP est un projet d’application autonome de pilotage ShopBot V2xx et d’exécution directe de fichiers OpenSBP (`.sbp`), hors édition FAO. Rust est le langage prévu ; Tauri et Svelte/TypeScript restent des candidats à valider. Lire [README.md](README.md), [STATUS.md](STATUS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SAFETY.md](docs/SAFETY.md) et [FABSBP_MASTER_PROMPT_v1.2.md](FABSBP_MASTER_PROMPT_v1.2.md) avant de modifier le projet.
 
 ## Skills à utiliser (`.agents/skills/`)
 

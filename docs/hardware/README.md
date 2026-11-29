@@ -1,0 +1,7 @@
+# Documentation matérielle
+
+Ce dossier accueille les relevés matériels vérifiés de la machine cible (hors ligne / passif).
+
+- `SHOPBOT_2011.md` *(à produire en `M1` / [R-002](../../roadmap/items/R-002-m1-recherche-statique-et-identification-du.md))* : identification exacte de la carte contrôleur V2xx, câblage des fins de course XY, platine de palpage Z, commande de l’électrobroche VFD, asservissement d’aspiration, poste Windows SB3 de référence et énumération USB passive sur macOS.
+
+Aucune cote, entrée/sortie ni comportement matériel ne doit être inventé avant les relevés de `M1`.

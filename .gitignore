@@ -1,5 +1,14 @@
 .DS_Store
 target/
 node_modules/
+dist/
 branding/illustrations/*.png
 branding/illustrations/*-source.txt
+
+# Prevent accidental publication of proprietary host binaries or raw captures
+*.exe
+*.dll
+*.sys
+*.pcap
+*.pcapng
+captures/raw/

@@ -2,7 +2,7 @@
 id: R-001
 titre: "M0 — Socle du dépôt et plan de recherche"
 resume: "Préparer le dépôt, la documentation, les frontières d’architecture et le plan de recherche, exclusivement hors ligne."
-statut: specifiee
+statut: a-tester
 jalon: M0
 cree: 2026-11-29
 maj: 2026-11-29
