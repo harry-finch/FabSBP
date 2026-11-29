@@ -8,14 +8,12 @@ cree: 2026-11-29
 maj: 2026-11-29
 livree:
 ---
-## Cadrage repris du prompt
+## Cadrage et prérequis
 
-- Documenter un premier modèle approximatif et les durées par événement et opération.
-- Exposer durée totale, chronologie, progression selon l’événement confirmé et durée restante planifiée.
-- Aucun mouvement matériel.
+- Calculer hors ligne les durées par événement et par opération, la durée totale, la chronologie et la durée restante à partir de `ExecutionPlan` (jamais du numéro de ligne).
+- Exposer la fonction de progression indexée sur le dernier événement confirmé/acquitté selon les capacités établies en `R-023`.
+- Dépend de `R-006` (`M5`). Aucun mouvement matériel.
 
 ## Source et état
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M7.
-
-Reprise du périmètre approuvée le 29 novembre 2026. Cet élément reste une idée : sa spécification détaillée et ses vérifications utilisateur seront validées avant développement. Aucun essai ni livraison n’est attesté.
+Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M7. Élément en statut `idee`.

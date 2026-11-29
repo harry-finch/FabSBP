@@ -5,22 +5,21 @@
 | Élément | État |
 | --- | --- |
 | Sources | Prompts et skills présents ; aucun code applicatif, `Cargo.toml` ou `package.json` dans l’inventaire local. |
-| Feuille de route | R-001 à R-021 : 21 idées issues de la v1.2, dans leur ordre d’origine, sans développement lancé. |
-| Architecture | Intentions décrites par le prompt ; aucun choix d’implémentation ni schéma détaillé validé. |
-| Git | Dépôt local initialisé pour la mise d’équerre, branche `fabboard/mise-d-equerre` ; aucun dépôt distant configuré. |
+| Feuille de route | 26 éléments (`R-001` à `R-026`) sur 21 jalons (`M0` à `M17`, avec `M10`–`M11` placés avant `M9`–`M9B`, porte V2xx en `M4.2` et découpage de `M3`, `M9` et `M12`). **7 éléments `specifiee`** (Vague 1 : `R-001`, `R-002`, `R-003`, `R-022`, `R-023`, `R-006`, `R-009`), 19 en `idee`. |
+| Architecture | Intentions décrites par le prompt ; essais initiaux prévus depuis macOS avec PC Windows SB3 dédié conservé comme référence intacte ; matériel atelier déclaré (broche VFD, fins de course XY uniquement, platine Z, futur asservissement d’aspiration). |
+| Git | Dépôt local sur la branche `fabboard/mise-d-equerre` ; intégration à `main` et création du dépôt GitHub public `FabSBP` prévues en [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md). |
 | Version à essayer | Aucune application, compilation ou adresse locale disponible. |
-| Figure de la carte | `gantry` reconnue par FabBoard ; page autonome et planches contrôlées. Rendu sur la carte réelle et appréciation du parcours attendus dans A-001. |
+| Identité FabBoard | Figure `gantry` validée (`A-001`), couleur `#38BDF8` (cyan atelier), agent principal `agy`, double licence retenue `MIT OR Apache-2.0`. |
 | Tests | Aucun test applicatif exécutable en l’absence de code ; contrôle documentaire par `fabboard roadmap lint`. |
-| Vérifié | Inventaire local, 21 éléments en statut `idee`, ordre et format contrôlés par FabBoard le 29 novembre 2026. |
-| Non vérifié | Protocole V2xx, matériel, compatibilité réelle, mouvements, broche, reprise et performances. Aucun essai machine réalisé dans cette session. |
+| Vérifié | Inventaire local, mise d’équerre validée (`A-001`, `A-002`), restructuration à 26 éléments et validation des 7 spécifications de la Vague 1 contrôlées par FabBoard le 29 novembre 2026. |
+| Non vérifié | Protocole V2xx, énumération USB macOS, cotes et câblage exacts du matériel, compatibilité réelle, mouvements, broche, reprise et performances. Aucun essai machine réalisé. |
 | Autorité matérielle | Niveau 0 : travail documentaire hors ligne uniquement ; aucune commande au contrôleur. |
 
 ## Points ouverts
 
-- La mise d’équerre ne constitue pas la livraison de M0 ; dépôt GitHub, architecture détaillée et plan de recherche restent dans [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md).
-- Licence du projet, couleur d’identité, logo et agent principal non renseignés ; aucune échéance fournie.
-- Tauri et Svelte/TypeScript sont proposés par le prompt, sans validation technique à ce stade.
+- Les 19 éléments des vagues suivantes (`M3.2`, `M4.1`, `M6`, `M7`, `M8`, `M10`, `M11`, `M9`–`M9B`, `M12`–`M17`) restent au statut `idee` pour être spécifiés sur preuves réelles (notamment après `M2` et `M4.2`).
+- Tauri et Svelte/TypeScript restent à valider vis-à-vis de l’isolation démon/UI (`R-022` et `R-011`).
 
 ## À suivre
 
-Premier élément : [R-001 — M0](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md). Actions en attente : A-001 (figure) et A-002 (validation finale de la mise d’équerre), dans [roadmap/actions/](roadmap/actions/).
+Prêt à démarrer le jalon `M0` ([R-001 — Socle du dépôt et plan de recherche](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md)). Aucune action utilisateur en attente.

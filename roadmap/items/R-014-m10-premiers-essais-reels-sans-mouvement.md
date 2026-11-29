@@ -1,20 +1,19 @@
 ---
 id: R-014
-titre: "M10 — Premiers essais réels sans mouvement"
-resume: "Essayer uniquement les interactions sans mouvement dont le protocole et la sécurité ont été établis."
+titre: "M10 — Premiers essais réels sans mouvement via CLI supervisé"
+resume: "Exécuter depuis macOS, via le harnais CLI supervisé, uniquement les interactions sans mouvement dont le protocole et la sécurité sont établis."
 statut: idee
 jalon: M10
 cree: 2026-11-29
 maj: 2026-11-29
 livree:
 ---
-## Cadrage repris du prompt
+## Cadrage et prérequis
 
-- Autoriser et superviser chaque interaction séparément ; niveau 3, écritures contrôlées sans mouvement.
-- Ne déplacer aucun axe et ne commander la broche qu’avec une autorisation explicite propre à cette action.
+- Dé-risquer le contrôle réel avant la construction de l’interface graphique complète : exécuter depuis le Mac, via le harnais CLI supervisé issu de `R-010`, uniquement des interactions sans mouvement individuellement approuvées et prouvées sûres.
+- Vérifier acquittements, tenue du lien USB macOS, prévention de mise en veille et retour propre vers le PC Windows SB3 en fin de séance.
+- Niveau 3 (écritures contrôlées sans mouvement) : aucun déplacement d’axe, aucune commande de broche sans autorisation dédiée. Dépend de `R-023` et `R-010`.
 
 ## Source et état
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M10.
-
-Reprise du périmètre approuvée le 29 novembre 2026. Cet élément reste une idée : sa spécification détaillée et ses vérifications utilisateur seront validées avant développement. Aucun essai ni livraison n’est attesté.
+Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M10 (ordonné avant `M9` le 29 novembre 2026). Élément en statut `idee`, à spécifier d’après les preuves protocole.

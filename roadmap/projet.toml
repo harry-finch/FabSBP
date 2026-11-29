@@ -1,9 +1,11 @@
 format = 1
 nom = "FabSBP"
 resume = "Pilotage ShopBot, exécution OpenSBP et reprise après interruption"
+identite = "#38BDF8"
 type = "logiciel"
 figure = "gantry"
 equerre = "2026-11-29"
+agent = "agy"
 
 [[jalons]]
 id = "M0"
@@ -19,11 +21,11 @@ titre = "Observation passive des communications"
 
 [[jalons]]
 id = "M3"
-titre = "Rejeu du protocole et faux contrôleur"
+titre = "Socle Rust, rejeu du protocole et faux contrôleur"
 
 [[jalons]]
 id = "M4"
-titre = "Connexion réelle en lecture seule"
+titre = "Connexion en lecture seule et porte de viabilité V2xx"
 
 [[jalons]]
 id = "M5"
@@ -46,6 +48,14 @@ id = "M8"
 titre = "Moteur d’exécution sur faux matériel"
 
 [[jalons]]
+id = "M10"
+titre = "Premiers essais réels sans mouvement"
+
+[[jalons]]
+id = "M11"
+titre = "Premier mouvement d’axe contraint"
+
+[[jalons]]
 id = "M9"
 titre = "Fondations de l’interface opérateur"
 
@@ -58,16 +68,8 @@ id = "M9B"
 titre = "Contrat facultatif d’interopérabilité FabCAM"
 
 [[jalons]]
-id = "M10"
-titre = "Premiers essais réels sans mouvement"
-
-[[jalons]]
-id = "M11"
-titre = "Premier mouvement d’axe contraint"
-
-[[jalons]]
 id = "M12"
-titre = "Déplacements manuels et fondations des zéros"
+titre = "Déplacements manuels, zéros et référencement"
 
 [[jalons]]
 id = "M13"

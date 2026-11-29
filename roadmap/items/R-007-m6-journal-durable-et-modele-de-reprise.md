@@ -8,14 +8,12 @@ cree: 2026-11-29
 maj: 2026-11-29
 livree:
 ---
-## Cadrage repris du prompt
+## Cadrage et prérequis
 
-- Conserver identités et empreintes du fichier et du plan, versions, cycle des événements et instantanés de ProgramState.
-- Définir les classes d’incident et RecoveryPlan ; choisir la persistance par une décision d’architecture.
-- Sur interruption synthétique, reconstruire l’état et proposer une reprise inspectable sans l’envoyer.
+- Persister hors ligne les identités et empreintes (`source`, `ExecutionPlan`, `MachineProfile`, versions), le cycle de vie des événements réellement distinguables selon `R-023` et les instantanés de `ProgramState`.
+- Définir les classes d’incident, le modèle de confiance (`MachineState` / `JobSetupState`) et la structure `RecoveryPlan` ; trancher le moteur de persistance (ex. SQLite WAL) par ADR sans bloquer le flux temps réel.
+- Reconstruire l’état sur interruption synthétique et produire une proposition de reprise inspectable, sans l’envoyer. Dépend de `R-006` (`M5`) et des conclusions protocole de `R-023` (`M4.2`).
 
 ## Source et état
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M6.
-
-Reprise du périmètre approuvée le 29 novembre 2026. Cet élément reste une idée : sa spécification détaillée et ses vérifications utilisateur seront validées avant développement. Aucun essai ni livraison n’est attesté.
+Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M6. Élément en statut `idee`.

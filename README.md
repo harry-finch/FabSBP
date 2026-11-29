@@ -2,7 +2,7 @@
 
 Repo-local Codex skills and a master project prompt for **FabSBP**, a modern open-source ShopBot controller application written primarily in Rust.
 
-**Status:** project definition only; no application code, build or runnable version exists yet. See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 21 planned milestones.
+**Status:** project definition only; no application code, build or runnable version exists yet. See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 26 roadmap items across the 21 planned milestones.
 
 ## Purpose
 
@@ -72,4 +72,4 @@ The master prompt is in:
 
 ## License
 
-The project is intended to be open source. Its license has not yet been selected or recorded in a `LICENSE` file. The bundled Hairline tooling is MIT-licensed (© Lucas Marques).
+Dual-licensed under `MIT OR Apache-2.0` (selected on 2026-11-29; `LICENSE-MIT` and `LICENSE-APACHE` files to be added in `M0` / [R-001](roadmap/items/R-001-m0-socle-du-depot-et-plan-de-recherche.md)). The bundled Hairline tooling is MIT-licensed (© Lucas Marques).

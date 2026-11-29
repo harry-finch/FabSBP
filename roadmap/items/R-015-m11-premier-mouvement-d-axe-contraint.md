@@ -1,21 +1,19 @@
 ---
 id: R-015
-titre: "M11 — Premier mouvement d’axe contraint"
-resume: "Réaliser le premier mouvement FabSBP minime et lent, selon un protocole approuvé et supervisé."
+titre: "M11 — Premier mouvement d’axe contraint via CLI supervisé"
+resume: "Réaliser depuis macOS le premier mouvement FabSBP minime et lent sur un axe, selon un protocole approuvé et supervisé."
 statut: idee
 jalon: M11
 cree: 2026-11-29
 maj: 2026-11-29
 livree:
 ---
-## Cadrage repris du prompt
+## Cadrage et prérequis
 
-- Définir après la recherche le test exact : un axe, faible distance et vitesse, sans broche.
-- Vérifier sens, distance, arrêt, acquittements, état du contrôleur et journal.
-- Niveau 4 uniquement ; la valeur de 1 mm du prompt est un exemple, pas une consigne déjà autorisée.
+- Réaliser depuis le Mac, via le harnais CLI supervisé et un protocole d’essai humain explicite (arrêt d’urgence sous la main, zone dégagée, broche coupée), le tout premier mouvement généré par FabSBP sur un seul axe, à distance infime et basse vitesse.
+- Valider sens, distance physique réelle, comportement d’arrêt, acquittements/exécution réelle, état du contrôleur et inscriptions au journal avant d’engager les travaux d’interface `M9`.
+- Niveau 4 (mouvement contraint) ; les paramètres exacts (ex. 1 mm) ne seront fixés et autorisés qu’après validation de `R-023` et `R-014`.
 
 ## Source et état
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M11.
-
-Reprise du périmètre approuvée le 29 novembre 2026. Cet élément reste une idée : sa spécification détaillée et ses vérifications utilisateur seront validées avant développement. Aucun essai ni livraison n’est attesté.
+Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M11 (ordonné avant `M9` le 29 novembre 2026). Élément en statut `idee`, à spécifier après `M10`.
