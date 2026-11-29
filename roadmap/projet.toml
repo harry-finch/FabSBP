@@ -3,6 +3,7 @@ nom = "FabSBP"
 resume = "Pilotage ShopBot, exécution OpenSBP et reprise après interruption"
 type = "logiciel"
 figure = "gantry"
+equerre = "2026-11-29"
 
 [[jalons]]
 id = "M0"

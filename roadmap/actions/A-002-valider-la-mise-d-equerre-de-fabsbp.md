@@ -2,10 +2,10 @@
 id: A-002
 type: valider
 titre: "Valider la mise d’équerre de FabSBP"
-statut: a-faire
+statut: fait
 cree: 2026-11-29
 par: agent
-fait:
+fait: 2026-11-29
 motif: equerre
 ---
 
