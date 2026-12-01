@@ -2,11 +2,11 @@
 id: R-009
 titre: "M7A — Profils machine et contrats de préparation"
 resume: "Définir hors ligne MachineProfile et les exigences de préparation, avec séparation des origines XY et de la référence Z."
-statut: a-tester
+statut: livree
 jalon: M7A
 cree: 2026-11-29
-maj: 2026-11-29
-livree:
+maj: 2026-12-01
+livree: 2026-12-01
 ---
 ## But
 
