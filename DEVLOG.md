@@ -220,3 +220,37 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun pilote USB réel (`rusb`/`nusb`) ajouté dans `M3.2` (réservé à `M4.1` / `R-005` en `LEVEL 2` lecture seule).
 - Aucun `git push` effectué pour le commit `M3.2` sans accord explicite.
+
+
+## 2026-12-01 — Avancement hors ligne `M6` (`R-007`) + `M7` (`R-008`) et préparation `M4.1` (`R-005`, sonde macOS lecture seule)
+
+### Entrées
+
+- Validation utilisateur de `M3.2` (`R-004` passé à `livree`, `research/v2xx-protocol` poussée sur `origin` à `3146c49`) et consigne : avancer hors ligne sur `M6` + `M7`, puis préparer la sonde réelle lecture seule macOS (`M4.1` / `LEVEL 2`) pour l’essai atelier de demain matin.
+
+### Choix
+
+- **`M6` (`R-007` — Journal durable et reprise sûre, `a-tester` / `A-015`)** :
+  - Implémentation dans `crates/fabsbp-journal` de `AppendJournal` (NDJSON append-only avec `sync_data` sur jalons, tolérant à une ligne finale tronquée après coupure) et de `plan_recovery` / `verify_job_identity` (`src/store.rs`, `src/recovery.rs`) : vérification SHA-256 source/plan/profil, dégradation selon les 6 classes d’incident (`FailureClass`), filtrage des hooks non rejouables (`C2`/`C3`/`C9`, pauses), séquence explicite de ré-entrée (`SafeZ` → XY → broche → plongée) et distinction stricte `FastResumePossible` (crash UI seul) vs `GuidedRecoveryRequired`.
+  - Documentation complète dans [docs/recovery/RECOVERY_MODEL.md](docs/recovery/RECOVERY_MODEL.md).
+- **`M7` (`R-008` — Estimation du temps, ETA et chronologie, `a-tester` / `A-016`)** :
+  - Implémentation dans `crates/fabsbp-sbp/src/timing.rs` de `estimate_plan_timeline`, `compute_runtime_eta`, `TimingAssumptions`, `JobTimeline` et `RuntimeEtaSnapshot` : progression calculée depuis le plan d’exécution (jamais depuis les lignes `.sbp`), durée prévue séparée de l’ETA ajustée, surcharge d’avance appliquée uniquement aux segments de coupe restants (jamais aux rapides ni aux pauses).
+  - Intégration directe dans `fabsbp sbp inspect` (`contour-1.sbp` = `04:26`, `tr9.sbp` = `05:34`, `trophee.sbp` = `01:58`).
+- **`M4.1` (`R-005` — Préparation sonde lecture seule macOS `LEVEL 2`, `en-cours` / `A-017`)** :
+  - Spécification complète de [R-005](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md) et implémentation sans `unsafe` sur `nusb 0.2` (IOKit natif macOS sans pilote noyau) dans `crates/fabsbp-protocol/src/live_readonly.rs` : énumération passive `LEVEL 0` (`list_shopbot_usb_devices` classant `SHOPBOTCONTROLLER…` vs `SPINDLECONTROL…`), sonde `LEVEL 2` incapable par construction d’émettre une écriture (uniquement `0x80 40`, `0xE0`, et Modbus `FC 0x03 reg 0x0023`), fermeture propre `IFC_ENABLE = 0` sur `Drop`, anti-veille macOS RAII via `caffeinate -i -w <pid>`.
+  - Ajout en CLI de `fabsbp probe list` (`LEVEL 0`) et `fabsbp probe read-only --live-read-only [--polls N] [--interval-ms MS] [--include-spindle]` (`LEVEL 2`).
+  - Rédaction de la fiche d’essai atelier pas-à-pas [docs/protocol/TEST_PROTOCOL_M4_1.md](docs/protocol/TEST_PROTOCOL_M4_1.md).
+
+### Vérification
+
+- `cargo fmt --all -- --check` : conforme.
+- `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **28/28 verts** (incluant 3 tests `fabsbp-journal`, 2 nouveaux tests timing `fabsbp-sbp`, et les tests de garde `LEVEL 0` + classification série `M4.1`).
+- `cargo run -p fabsbp-cli -- probe list` : OK hors machine (`0` périphérique `0x10C4:0x83C4`, zéro ouverture USB).
+- `cargo run -p fabsbp-cli -- probe read-only` (sans `--live-read-only`) : refus fermé `AuthorityDenied` confirmé.
+- `fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conforme.
+
+### Non fait
+
+- Aucun essai réel sur le contrôleur V2xx ou `SpindleControl` exécuté par l’agent (`R-005` reste `en-cours` en attente de la manipulation opérateur demain matin via `A-017`).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

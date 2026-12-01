@@ -1,11 +1,9 @@
 //! Transport, ShopBot V2xx (`COM6`, fw `222`) wire codec, `SpindleControl` (`COM7`)
-//! Modbus RTU codec, offline `USBPcap` replay verifier, and deterministic fake
-//! controller (`M3.2` / `R-004`).
-//!
-//! Strictly `LEVEL 0 — OFFLINE ONLY` in this crate until `M4.1` (`R-005`) adds
-//! an explicitly gated read-only live transport.
+//! Modbus RTU codec, offline `USBPcap` replay verifier, deterministic fake controller
+//! (`M3.2` / `R-004`), and explicitly gated read-only live USB probe (`M4.1` / `R-005`).
 
 pub mod fake;
+pub mod live_readonly;
 pub mod pcap;
 pub mod spindle_modbus;
 pub mod v2xx;
@@ -125,6 +123,47 @@ mod tests {
             HardwareAuthorityLevel::Level2ReadOnlyLive,
         );
         assert!(matches!(result, Err(ProtocolError::AuthorityDenied { .. })));
+
+        // Both live read-only probes must fail closed at LEVEL 0 before touching USB.
+        let v2xx_res = crate::live_readonly::probe_v2xx_read_only(
+            HardwareAuthorityLevel::Level0OfflineOnly,
+            crate::live_readonly::V2xxReadOnlyProbeConfig::default(),
+            |_| {},
+        );
+        assert!(matches!(
+            v2xx_res,
+            Err(ProtocolError::AuthorityDenied { .. })
+        ));
+
+        let spindle_res = crate::live_readonly::probe_spindle_read_only(
+            HardwareAuthorityLevel::Level0OfflineOnly,
+        );
+        assert!(matches!(
+            spindle_res,
+            Err(ProtocolError::AuthorityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn classifies_shopbot_cp210x_serials_unambiguously() {
+        use crate::live_readonly::{classify_shopbot_serial, ShopBotUsbRole};
+
+        assert_eq!(
+            classify_shopbot_serial(Some("SHOPBOTCONTROLLER00001")),
+            ShopBotUsbRole::V2xxController
+        );
+        assert_eq!(
+            classify_shopbot_serial(Some("SPINDLECONTROL000000")),
+            ShopBotUsbRole::SpindleControl
+        );
+        assert_eq!(
+            classify_shopbot_serial(Some("OTHER_CP210X_1234")),
+            ShopBotUsbRole::UnknownShopBotCp210x
+        );
+        assert_eq!(
+            classify_shopbot_serial(None),
+            ShopBotUsbRole::UnknownShopBotCp210x
+        );
     }
 
     fn assert_spindle_modbus_sample(sample: &serde_json::Value) {

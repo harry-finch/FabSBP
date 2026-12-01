@@ -1,14 +1,44 @@
-//! Durable execution journal and recovery plan boundary.
-//!
-//! Full persistence format (`ADR-0003`), checkpointing, and recovery planning
-//! are implemented in `M6` (`R-007`) after `M4.2` clarifies V2xx execution
-//! visibility.
+//! Durable execution journal, crash-tolerant replay, and safe recovery planner (`M6` / `R-007`).
+
+pub mod recovery;
+pub mod store;
+
+pub use recovery::{
+    plan_recovery, verify_job_identity, RecoveryCheckItem, RecoveryPlan, RecoveryPointSafety,
+    ReentryStep,
+};
+pub use store::{
+    load_journal, AppendJournal, ExecutionCheckpoint, JournalEntry, JournalReplaySummary,
+};
 
 use fabsbp_core::{EventId, HardwareAuthorityLevel};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-/// High-level recovery strategy produced by the future `RecoveryPlanner`.
+/// Errors returned by the durable journal and recovery planner.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum JournalError {
+    #[error("erreur d'entrée/sortie du journal : {0}")]
+    Io(String),
+    #[error("erreur de sérialisation du journal : {0}")]
+    Serde(String),
+    #[error("journal corrompu à la ligne {line} : {detail}")]
+    CorruptJournal { line: usize, detail: String },
+    #[error("en-tête JobLoaded (identité du job) absent du journal")]
+    MissingJobIdentity,
+    #[error("identité incompatible pour reprise automatique : {0}")]
+    IdentityMismatch(String),
+    #[error("le job est déjà terminé dans le journal")]
+    JobAlreadyCompleted,
+    #[error("le plan d'exécution est vide")]
+    EmptyPlan,
+    #[error("aucun événement reprenable restant après filtrage des hooks non rejouables")]
+    NoResumableEventRemaining,
+}
+
+/// High-level recovery strategy produced by the `RecoveryPlanner`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecoveryStrategy {
     /// Physical trust intact; resume after verifying pose and modal state.
     FastResume,
@@ -16,29 +46,200 @@ pub enum RecoveryStrategy {
     GuidedRecovery,
 }
 
-/// Minimal structural header for a durable job session record.
+/// Failure classes determining which physical states remain trustworthy (`recovery-safety.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    UiCrashOnly,
+    DaemonCrash,
+    HostUsbDisconnect,
+    ControllerPowerLoss,
+    EmergencyStopOrIntervention,
+    StockOrToolMoved,
+}
+
+/// Durable identity header binding a journal strictly to one source, compiled plan, and profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobIdentity {
     pub job_id: String,
     pub source_sha256: String,
     pub plan_sha256: String,
+    pub compiler_version: String,
     pub profile_id: String,
     pub profile_revision: u32,
     pub authority_at_start: HardwareAuthorityLevel,
 }
 
-/// Semantic journal event stages (only emit stages the controller actually distinguishes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Semantic journal event stages distinguishing controller buffering (`ACK6`) from physical
+/// execution confirmation (`ST50`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JournalRecordKind {
-    JobLoaded,
-    EventQueued(EventId),
-    EventSent(EventId),
-    EventAcknowledged(EventId),
+    JobLoaded(JobIdentity),
+    EventBuffered(EventId),
     EventConfirmed(EventId),
+    Checkpoint(ExecutionCheckpoint),
     PauseRequested,
     PauseConfirmed,
+    ManualInterventionDuringPause,
+    FeedOverrideChanged(u16),
     Resumed,
     Aborted,
     ControllerLost,
     JobCompleted,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabsbp_core::{MachineState, TrustLevel, ZReferenceSurface};
+    use fabsbp_sbp::compile_sbp;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_journal_path(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("fabsbp-journal-{name}-{nanos}.ndjson"))
+    }
+
+    fn sample_plan() -> fabsbp_sbp::ExecutionPlan {
+        let src = "SA\nVD,,,1\n&PWZorigin = Material Surface\n&PWSafeZ = 10\nC6\nTR,14000\nMS,30,10\nJZ,10\nM3,20,0,-2\nM3,20,40,-2\nJZ,10\nEND\n";
+        compile_sbp("sample.sbp", src).expect("sample compiles")
+    }
+
+    fn identity_for(plan: &fabsbp_sbp::ExecutionPlan) -> JobIdentity {
+        JobIdentity {
+            job_id: "job-001".to_owned(),
+            source_sha256: plan.source_sha256.clone(),
+            plan_sha256: plan.plan_sha256.clone(),
+            compiler_version: plan.compiler_version.clone(),
+            profile_id: "shopbot-prs-atelier".to_owned(),
+            profile_revision: 3,
+            authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
+        }
+    }
+
+    #[test]
+    fn journal_survives_truncated_trailing_line_and_plans_guided_recovery() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("crash");
+
+        let mut journal = AppendJournal::create(&path, &identity, 1000).unwrap();
+        let confirmed_ev = plan.events[3].id;
+        let buffered_ev = plan.events[5].id;
+        journal
+            .append(1100, JournalRecordKind::EventBuffered(confirmed_ev), false)
+            .unwrap();
+        journal
+            .append(1200, JournalRecordKind::EventConfirmed(confirmed_ev), true)
+            .unwrap();
+        journal
+            .append(1250, JournalRecordKind::EventBuffered(buffered_ev), false)
+            .unwrap();
+        drop(journal);
+
+        // Simulate abrupt power loss mid-JSON write on the final line.
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        raw.write_all(b"{\"seq\":5,\"timestamp_ms\":1300,\"kind\":")
+            .unwrap();
+        drop(raw);
+
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(replay.truncated_trailing_line);
+        assert_eq!(replay.last_confirmed_event, Some(confirmed_ev));
+        assert_eq!(replay.last_buffered_event, Some(buffered_ev));
+
+        let machine_state = MachineState::default(); // untrusted after power loss
+        let rec = plan_recovery(
+            &plan,
+            &identity,
+            &replay,
+            FailureClass::ControllerPowerLoss,
+            &machine_state,
+            5.0,
+        )
+        .unwrap();
+
+        assert_eq!(rec.strategy, RecoveryStrategy::GuidedRecovery);
+        assert!(rec
+            .required_operator_checks
+            .iter()
+            .any(|c| c.code == "REHOME_XY"));
+        assert!(rec
+            .required_operator_checks
+            .iter()
+            .any(|c| c.code == "VERIFY_Z_REF"));
+        assert!(rec.warnings.len() >= 2);
+    }
+
+    #[test]
+    fn refuses_recovery_when_source_or_profile_identity_changed() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("mismatch");
+        let _journal = AppendJournal::create(&path, &identity, 1000).unwrap();
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut drifted = identity;
+        drifted.profile_revision = 4;
+        let err = plan_recovery(
+            &plan,
+            &drifted,
+            &replay,
+            FailureClass::UiCrashOnly,
+            &MachineState::default(),
+            0.0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, JournalError::IdentityMismatch(_)));
+    }
+
+    #[test]
+    fn allows_fast_resume_only_for_ui_crash_with_intact_physical_trust() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("fast");
+        let mut journal = AppendJournal::create(&path, &identity, 1000).unwrap();
+        journal
+            .append(
+                1100,
+                JournalRecordKind::EventConfirmed(plan.events[2].id),
+                true,
+            )
+            .unwrap();
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut trusted = MachineState::default();
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::X, TrustLevel::Trusted);
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::Y, TrustLevel::Trusted);
+        trusted.xy_work_origin_trust = TrustLevel::Trusted;
+        trusted.z_reference_trust = TrustLevel::Trusted;
+        trusted.z_reference_surface = Some(ZReferenceSurface::StockTop);
+
+        let rec = plan_recovery(
+            &plan,
+            &identity,
+            &replay,
+            FailureClass::UiCrashOnly,
+            &trusted,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(rec.strategy, RecoveryStrategy::FastResume);
+        assert_eq!(rec.required_operator_checks.len(), 1);
+    }
 }

@@ -8,14 +8,14 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Restant à faire
 
-1. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
+1. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · En cours · jalon M4
    Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
-2. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
+2. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · À tester · jalon M6
+   Mettre en place le journal d’exécution durable, les jalons, la gestion de la confiance physique et la génération d’un plan de reprise sûr.
+3. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · À tester · jalon M7
+   Calculer la progression à partir du plan d’exécution, la durée prévue, le temps restant et la chronologie exploitable par l’interface.
+4. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
    Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
-3. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · Idée · jalon M6
-   Construire hors ligne le journal, les points de reprise et la reconstruction de l’état logique avant toute exécution de mouvement.
-4. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · Idée · jalon M7
-   Calculer hors ligne les durées et la progression à partir du plan d’exécution.
 5. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Idée · jalon M8
    Tester le cycle complet d’exécution et le harnais CLI supervisé sur le contrôleur simulé en consommant les contrats de profil et de préparation.
 6. **[R-014 M10 — Premiers essais réels sans mouvement via CLI supervisé](roadmap/items/R-014-m10-premiers-essais-reels-sans-mouvement.md)** · Idée · jalon M10
@@ -44,6 +44,12 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
 18. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Actions à faire
+
+- [ ] [A-015](roadmap/actions/A-015-tester-le-journal-durable-et-le-planificateur.md) Tester le journal durable et le planificateur de reprise sûre (M6) (tester, R-007)
+- [ ] [A-016](roadmap/actions/A-016-tester-l-estimation-de-duree-et-chronologie.md) Tester l'estimation de durée et chronologie sur les .sbp réels (M7) (tester, R-008)
+- [ ] [A-017](roadmap/actions/A-017-executer-l-essai-atelier-m4-1-connexion-macos.md) Exécuter l'essai atelier M4.1 (connexion macOS lecture seule LEVEL 2) (tester, R-005)
 
 ## Livré
 

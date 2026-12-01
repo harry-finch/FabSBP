@@ -2,6 +2,7 @@
 
 pub mod expr;
 pub mod plan;
+pub mod timing;
 
 use fabsbp_core::{
     DistanceMode, EventId, LengthUnit, Point3Mm, ProgramState, SourceSpan, ZReferenceSurface,
@@ -13,6 +14,10 @@ use crate::expr::{eval_expr, ExprError};
 pub use crate::plan::{
     BoundingBox3Mm, CompileWarning, ExecutionEvent, ExecutionEventKind, ExecutionPlan,
     JobMetadataHints, PlanSummary, SetupHookKind, SpindleIntent, SBP_COMPILER_VERSION,
+};
+pub use crate::timing::{
+    compute_runtime_eta, estimate_plan_timeline, format_duration_hms, JobTimeline,
+    RuntimeEtaSnapshot, TimelineEntry, TimelineSegmentClass, TimingAssumptions,
 };
 
 /// Initial empty program state helper for offline tooling.
@@ -1033,5 +1038,43 @@ mod tests {
         assert_eq!(err.errors[1].line, 3);
         assert_eq!(err.errors[2].code, "SBP-202");
         assert_eq!(err.errors[2].line, 4);
+    }
+
+    #[test]
+    fn timeline_and_runtime_eta_scale_cutting_only_and_use_plan_not_lines() {
+        // 100 mm linear cut at 10 mm/s (10 s) + 1000 mm cut at 10 mm/s (100 s) + PAUSE 5 s
+        let src = "SA\nVD,,,1\nMS,10,10\nM2,100,0\nM2,1100,0\nPAUSE 5\nEND\n";
+        let plan = compile_sbp("eta.sbp", src).expect("compiles");
+        let assumptions = TimingAssumptions {
+            segment_overhead_s: 0.0,
+            ..TimingAssumptions::default()
+        };
+        let tl = estimate_plan_timeline(&plan, assumptions);
+        assert!((tl.total_cutting_s - 110.0).abs() < 1e-6);
+        assert!((tl.total_dwell_s - 5.0).abs() < 1e-6);
+        assert!((tl.total_planned_s - 115.0).abs() < 1e-6);
+
+        // After first move (event idx 3): 10s / 115s = 8.69%, NOT 4/7 lines (57%)!
+        let first_move_idx = plan
+            .events
+            .iter()
+            .position(|e| matches!(e.kind, ExecutionEventKind::LinearMove { .. }))
+            .unwrap();
+        let eta_50 = compute_runtime_eta(&tl, Some(first_move_idx), 10.0, 12.0, 50, None);
+        assert!((eta_50.progress_pct - (10.0 / 115.0) * 100.0).abs() < 1e-4);
+        // Remaining = 100 s cutting scaled at 50% -> 200 s, plus 5 s unscaled dwell = 205 s.
+        assert!((eta_50.planned_total_s - 115.0).abs() < 1e-6);
+        assert!((eta_50.remaining_planned_s - 105.0).abs() < 1e-6);
+        assert!((eta_50.remaining_adjusted_s - 205.0).abs() < 1e-6);
+        assert!((eta_50.paused_s - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_workshop_files_produce_realistic_positive_timelines() {
+        let tr9 = compile_sbp("tr9.sbp", REAL_TR9).expect("tr9 compiles");
+        let tl = estimate_plan_timeline(&tr9, TimingAssumptions::default());
+        assert!(tl.total_planned_s > 60.0, "tr9 must take > 1 min");
+        assert!(tl.cutting_distance_mm > 5_000.0, "tr9 cuts > 5 m");
+        assert!((tl.entries.last().unwrap().cumulative_progress_pct - 100.0).abs() < 1e-6);
     }
 }

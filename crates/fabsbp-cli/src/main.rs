@@ -5,10 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use fabsbp_core::HardwareAuthorityLevel;
 use fabsbp_daemon::MachineDaemon;
 use fabsbp_profile::{parse_profile_toml, validate_profile};
+use fabsbp_protocol::live_readonly::{
+    list_shopbot_usb_devices, probe_spindle_read_only, probe_v2xx_read_only,
+    V2xxReadOnlyProbeConfig,
+};
 use fabsbp_protocol::pcap::replay_capture_file;
-use fabsbp_sbp::compile_sbp;
+use fabsbp_sbp::{compile_sbp, estimate_plan_timeline, format_duration_hms, TimingAssumptions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -44,6 +49,39 @@ enum Command {
     Protocol {
         #[command(subcommand)]
         action: ProtocolCommand,
+    },
+    /// Détection USB passive (`LEVEL 0`) et sonde réelle en lecture seule (`M4.1`, `LEVEL 2`).
+    Probe {
+        #[command(subcommand)]
+        action: ProbeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProbeCommand {
+    /// Énumère passivement les interfaces USB ShopBot CP210x (`0x10C4:0x83C4`) sans les ouvrir (`LEVEL 0`).
+    List {
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exécute la sonde réelle strictement en lecture seule (`0x80 40`, `0xE0`, optionnellement Modbus `FC 0x03`).
+    ReadOnly {
+        /// Déverrouille explicitement l'autorité `LEVEL 2 — READ-ONLY LIVE` (après contrôle atelier `TEST_PROTOCOL_M4_1.md`).
+        #[arg(long)]
+        live_read_only: bool,
+        /// Nombre de sondages d'état `0xE0` à réaliser (ex. 20 pour tester les entrées IN1/IN5).
+        #[arg(long, default_value_t = 10)]
+        polls: usize,
+        /// Intervalle entre deux sondages `0xE0` en millisecondes.
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        /// Interroge aussi `SpindleControl` (Modbus RTU `FC 0x03`, reg `0x0023`) si relié au Mac.
+        #[arg(long)]
+        include_spindle: bool,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -197,6 +235,17 @@ fn run_sbp_inspect(path: &PathBuf, json: bool) -> ExitCode {
             } else {
                 println!("Bornes XYZ (mm): aucun mouvement");
             }
+            let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+            println!(
+                "Durée estimée  : {} ({:.1} s — coupe {:.1} s / {:.0} mm, rapides {:.1} s / {:.0} mm, pauses {:.1} s)",
+                format_duration_hms(timeline.total_planned_s),
+                timeline.total_planned_s,
+                timeline.total_cutting_s,
+                timeline.cutting_distance_mm,
+                timeline.total_rapid_s,
+                timeline.rapid_distance_mm,
+                timeline.total_dwell_s,
+            );
             if !plan.warnings.is_empty() {
                 println!("Avertissements : {}", plan.warnings.len());
                 for w in &plan.warnings {
@@ -270,6 +319,180 @@ fn run_protocol_replay(path: &Path, json: bool) -> ExitCode {
     }
 }
 
+fn run_probe_list(json: bool) -> ExitCode {
+    match list_shopbot_usb_devices() {
+        Ok(devices) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&devices).expect("usb device list JSON")
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "Énumération USB passive (LEVEL 0) — périphériques ShopBot 0x10C4:0x83C4 : {}",
+                devices.len()
+            );
+            if devices.is_empty() {
+                println!("  Aucun contrôleur ShopBot V2xx ni SpindleControl branché sur ce Mac.");
+            }
+            for dev in &devices {
+                println!(
+                    "  - {:?} | serial={} | produit={} | bus={} addr={}",
+                    dev.role,
+                    dev.serial_number.as_deref().unwrap_or("<absent>"),
+                    dev.product.as_deref().unwrap_or("<inconnu>"),
+                    dev.bus_id,
+                    dev.device_address
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Échec de l'énumération USB : {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_probe_read_only(
+    live_read_only: bool,
+    polls: usize,
+    interval_ms: u64,
+    include_spindle: bool,
+    json: bool,
+) -> ExitCode {
+    let authority = if live_read_only {
+        HardwareAuthorityLevel::Level2ReadOnlyLive
+    } else {
+        HardwareAuthorityLevel::Level0OfflineOnly
+    };
+    let config = V2xxReadOnlyProbeConfig {
+        poll_count: polls,
+        poll_interval_ms: interval_ms,
+    };
+
+    if !json && live_read_only {
+        println!(
+            "Sonde M4.1 (LEVEL 2 — LECTURE SEULE) : ouverture V2xx (0x80 40 + {polls}x 0xE0)..."
+        );
+    }
+
+    let report = match probe_v2xx_read_only(authority, config, |sample| {
+        if !json {
+            let st = &sample.status;
+            let mark = if sample.inputs_changed_since_prev {
+                " <<< BASCULEMENT ENTRÉE"
+            } else {
+                ""
+            };
+            println!(
+                "  #{:02} (+{:4} ms) | fw={} | IN_lo=0x{:02X} (IN1={} IN2={} IN3={} IN4={}) IN_hi=0x{:02X} | XYZ=({}, {}, {}) pas | OUT=0x{:02X}{mark}",
+                sample.poll_index,
+                sample.elapsed_ms,
+                st.firmware_version,
+                st.inputs_low,
+                u8::from(st.in1_z_plate_high()),
+                u8::from(st.in2_x_prox_triggered()),
+                u8::from(st.in3_y_prox_triggered()),
+                u8::from(st.in4_stop_triggered()),
+                st.inputs_high,
+                st.axis_steps[0],
+                st.axis_steps[1],
+                st.axis_steps[2],
+                st.outputs_low,
+            );
+        }
+    }) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Sonde V2xx interrompue : {err}");
+            if !live_read_only {
+                eprintln!(
+                    "Astuce : ajoutez --live-read-only uniquement après vérification de docs/protocol/TEST_PROTOCOL_M4_1.md."
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let spindle_report = if include_spindle {
+        match probe_spindle_read_only(authority) {
+            Ok(sp) => Some(sp),
+            Err(err) => {
+                eprintln!("Sonde SpindleControl (COM7) échouée : {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "v2xx": report,
+            "spindle": spindle_report,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("probe report JSON")
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    print_probe_summary(&report, spindle_report.as_ref());
+    ExitCode::SUCCESS
+}
+
+fn print_probe_summary(
+    report: &fabsbp_protocol::live_readonly::V2xxReadOnlyProbeReport,
+    spindle_report: Option<&fabsbp_protocol::live_readonly::SpindleReadOnlyProbeReport>,
+) {
+    println!("--- Bilan M4.1 (lecture seule) ---");
+    println!(
+        "Périphérique      : {} (bus {}, addr {})",
+        report
+            .device
+            .serial_number
+            .as_deref()
+            .unwrap_or("<inconnu>"),
+        report.device.bus_id,
+        report.device.device_address
+    );
+    println!(
+        "Anti-veille macOS : {}",
+        if report.sleep_inhibitor_active {
+            "actif (caffeinate)"
+        } else {
+            "inactif"
+        }
+    );
+    println!("Identité 64 B     : {}", report.identity_ascii);
+    println!("Firmware == 222   : {}", report.firmware_matches_222);
+    println!("Sorties == 0x00   : {}", report.outputs_remained_zero);
+    println!(
+        "Positions stables : {}",
+        report.positions_remained_stationary
+    );
+    if let Some(last) = report.samples.last() {
+        let [x, y, z] = last.status.axis_steps;
+        println!(
+            "Position lue (mm) : X={:.2}  Y={:.2}  Z={:.2}",
+            f64::from(x) / 72.183_661,
+            f64::from(y) / 72.183_661,
+            f64::from(z) / 90.229_567
+        );
+    }
+    if let Some(sp) = spindle_report {
+        println!(
+            "SpindleControl    : {} | esclave 0x{:02X} | RPM lu (reg 0x0023) = {} tr/min",
+            sp.device.serial_number.as_deref().unwrap_or("<inconnu>"),
+            sp.slave_address,
+            sp.reported_rpm
+        );
+    }
+}
+
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
@@ -304,5 +527,15 @@ fn main() -> ExitCode {
         Command::Protocol {
             action: ProtocolCommand::Replay { path, json },
         } => run_protocol_replay(&path, json),
+        Command::Probe { action } => match action {
+            ProbeCommand::List { json } => run_probe_list(json),
+            ProbeCommand::ReadOnly {
+                live_read_only,
+                polls,
+                interval_ms,
+                include_spindle,
+                json,
+            } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
+        },
     }
 }
