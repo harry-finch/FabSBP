@@ -66,6 +66,15 @@
       "description": "Continuous timer transition from 0xeff3 (8-byte form) to 0x600b = 0xf00b (2-byte short form)",
       "confidence": "CONFIRMED",
       "stream_slice_hex": "400100000000eff302600b02602202603802"
+    },
+    {
+      "id": "bytecode_stop_on_input_in1_in2_in3",
+      "description": "8-byte 0x40 command encoding hardware stop-on-input expected/mask for IN1 (Z-plate 0x10/0x10), IN2 (X prox 0x00/0x20), IN3 (Y prox 0x00/0x40)",
+      "confidence": "CONFIRMED",
+      "z_probe_in1_hex": "400000100010e05e",
+      "x_home_in2_hex": "400000000020d93e",
+      "y_home_in3_hex": "400000000040d93e",
+      "st50_byte1_bits": { "IN1_z_plate": "0x10", "IN2_x_prox": "0x20", "IN3_y_prox": "0x40", "IN4_stop": "0x80" }
     }
   ]
 }

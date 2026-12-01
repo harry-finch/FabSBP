@@ -19,6 +19,7 @@ Outil de capture : `[X] USBPcap 1.5.4.0 (USBPcapCMD)` / `[ ] Wireshark 3.6.24 + 
 | 04 — `test-air-m2.sbp` nominal en l’air | `04-sbp-air-nominal.pcapng` | `61,2 s` · `~2 000 pkts` | Zéro en l’air (`0x81` → `0,0,0`), carré `40×40 mm` + arc `CG` (`106 × 192 B`, `16 534 pas` décodés à `±0 pas`), `PAUSE 2`, retour `0,0,20`. |
 | 05 — `test-air-m2.sbp` + Pause / Resume / Abandon | `05-pause-reprise-abandon.pcapng` | `94,7 s` · `~2 500 pkts` | Pause 1 à `(40,00, 30,15, 10,00)` + relevage Z `25,40` + reprise + Pause 2 à `(0,00, 6,84, 10,00)` + relevage + abandon propre (`c0`, `fb`, `f0 00`). |
 | 06 — Broche (`TR 10000 / C6 / TR 12000 / C7`) | `06-spindle-com7.pcapng` | `25,6 s` · `1 836 pkts` | `OUT4` (`0x08`) + `OUT1` (`0x09`) activés sur `COM6` pendant ~10 s ; **zéro octet envoyé sur `COM7` (`SpindleControl`)** ; l’opérateur confirme que la vitesse broche ne variait pas. |
+| 07 — Ouverture SB3, `C3` (X/Y0) & fermeture propre | `07-xy0.pcapng` | `46,1 s` · `1 175 bulk` | **Cartographie exacte `IN2` (`0x20`, X prox) et `IN3` (`0x40`, Y prox)**, arrêt matériel `0x40` (`exp`/`mask`), décalages capteur (`X=-94 pas / -1,30 mm`, `Y=-72 pas / -1,00 mm`, répétabilité `0,04 mm`), `130/130` checksums exacts, fermeture propre SB3 (`c0`, `fb`, `f0 00`, `IFC_ENABLE=0`). |
 
 ## 3. Contrôle de remise en état
 

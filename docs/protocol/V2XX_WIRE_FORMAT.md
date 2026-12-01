@@ -2,7 +2,7 @@
 
 > **Statut : établi sur preuves réelles `M2` ([R-003](../../roadmap/items/R-003-m2-observation-passive-des-communications.md)) le 1er décembre 2026.**
 > **Autorité matérielle pendant la collecte : `LEVEL 1 — PASSIVE OBSERVATION`** (captures `USBPcap` passives sur Windows 7 Pro 64-bit / SB3 `3.8.42` ; zéro octet émis par FabSBP ; retour nominal SB3 confirmé).
-> **Captures brutes** : conservées localement hors Git dans `docs/protocol/collecte-m2/captures/*.pcapng` (6 fichiers, 3,2 Mo, bloqués par `.gitignore`). Échantillons annotés pour `M3.2` : [samples/m2-annotated-samples.json](samples/m2-annotated-samples.json).
+> **Captures brutes** : conservées localement hors Git dans `docs/protocol/collecte-m2/captures/*.pcapng` (7 fichiers, 3,5 Mo, bloqués par `.gitignore`, incluant `07-xy0.pcapng` pour le référencement XY `C3` et l’arrêt propre SB3). Échantillons annotés pour `M3.2` : [samples/m2-annotated-samples.json](samples/m2-annotated-samples.json).
 
 ---
 
@@ -10,9 +10,9 @@
 
 | # | Critère critique (`R-003` / `M4.2`) | Constat empirique sur le contrôleur V2xx (fw `222`) | Confiance |
 | --- | --- | --- | --- |
-| 1 | **Transport et cadrage** | Pont **Silicon Labs CP210x (`VID_10C4` / `PID_83C4`)** à **`921 600 bps`, `8N1`**, `BULK OUT ep 0x01` / `BULK IN ep 0x81`, protocole binaire non chiffré : commandes de contrôle `6 octets` → statut `50 octets` ; blocs de flux de pas `128 / 192 / 1024 octets` terminés par somme de contrôle `SUM mod 256` (vérifiée **377/377 = 100 %**). | `CONFIRMED` |
+| 1 | **Transport et cadrage** | Pont **Silicon Labs CP210x (`VID_10C4` / `PID_83C4`)** à **`921 600 bps`, `8N1`**, `BULK OUT ep 0x01` / `BULK IN ep 0x81`, protocole binaire non chiffré : commandes de contrôle `6 octets` → statut `50 octets` ; blocs de flux de pas `128 / 192 / 1024 octets` terminés par somme de contrôle `SUM mod 256` (vérifiée **507/507 = 100 %** sur les 7 captures). | `CONFIRMED` |
 | 2 | **Acquittement vs exécution physique** | **Distinction nette et fiable :** les retours `6 octets` (`ACK6`) durant le flux confirment la **réception dans la file tampon circulaire (8 emplacements)** (`ack[0]` = emplacements libres `7..1`, `ack[1]` = numéro de bloc), et **non** l’exécution physique ; l’**exécution physique réelle** est confirmée indépendamment par les **compteurs matériels 32 bits `X, Y, Z` et le compteur cumulé `tot`** dans la trame de statut `50 octets` (`ST50`), exacts au pas près (`±0 pas`). | `CONFIRMED` |
-| 3 | **Télémétrie de position et E/S** | Chaque `ST50` (~10 Hz au repos, ~1 ms de latence) renvoie les **positions matérielles `X, Y, Z` en pas signés 32 bits big-endian** (`bytes[18..29]`), le miroir des sorties (`byte[49]`, `OUT1=0x01`, `OUT4=0x08`) et les entrées numériques (`bytes[1..2]`, également reflétées dans `ACK6[2..3]` pendant le mouvement). | `CONFIRMED` (XYZ, `OUT1`/`OUT4`, `IN1`) / `UNKNOWN` (brochage complet des 12 entrées) |
+| 3 | **Télémétrie de position et E/S** | Chaque `ST50` (~10 Hz au repos, ~1 ms de latence) renvoie les **positions matérielles `X, Y, Z` en pas signés 32 bits big-endian** (`bytes[18..29]`), le miroir des sorties (`byte[49]`, `OUT1=0x01`, `OUT4=0x08`) et la **carte exacte des entrées `IN1`–`IN4`** dans `ST50[1]` / `ACK6[2]` (`bit 4 = IN1` platine Z, `bit 5 = IN2` prox X, `bit 6 = IN3` prox Y, `bit 7 = IN4` Stop). | `CONFIRMED` (`XYZ`, `OUT1`/`OUT4`, `IN1`–`IN4`) / `UNKNOWN` (`IN5`–`IN12`) |
 | 4 | **Comportement du tampon en pause (`Hold`)** | En usinage (`192 octets` ≈ `176 ms`/bloc à `15 mm/s`), la pause est pilotée par l’hôte qui génère une **rampe de décélération propre** dans le bloc suivant clos par `0x78` ; les quelques blocs déjà en file se vident en `< 1 s`, `ST50` confirme la position physique exacte d’arrêt (`±0 pas`), puis SB3 relève Z et coupe les sorties. | `CONFIRMED` |
 | 5 | **Preuve d’immobilité** | À la fin du flux (arrêt normal, pause ou contact sonde `IN1`), la carte répond par `ST50` avec `bytes[3..5]` indiquant l’achèvement puis retombant à `00 00 00` au sondage suivant, et des compteurs `XYZ` / `tot` strictement stationnaires. | `CONFIRMED` (en fin de flux) / `STRONGLY_INFERRED` (sémantique fine de `byte[3..4]`) |
 | 6 | **Surcharge d’avance (`Feed override`) & broche (`COM7`)** | **Avance live** : comme l’hôte génère lui-même les périodes de pas par blocs de `192 octets`, **FabSBP peut moduler l’avance en direct** sans aucune fonction firmware spécifique (latence = profondeur tampon active). **Broche** : `OUT1` (`COM6`) commande Marche/Arrêt (`CONFIRMED`), mais `COM7` (`SpindleControl`) n’a reçu **aucun octet de vitesse** lors de `TR, 10000` / `TR, 12000` (`CONFIRMED`, cohérent avec l’observation opérateur que la vitesse broche ne variait jamais sous SB3). | `STRONGLY_INFERRED` (override hôte) / `CONFIRMED` (`OUT1` + silence `COM7`) |
@@ -63,7 +63,7 @@ Analyse exhaustive sur **2 786 trames `ST50`** issues des 6 captures :
 | Octets | Type | Valeurs observées | Signification | Confiance |
 | --- | --- | --- | --- | --- |
 | `[0]` | `u8` | `0xDE` (`222`) constant | **Version firmware contrôleur** (`222`) | `CONFIRMED` |
-| `[1]` | `u8` | `0x0F`, `0x1F` | **Entrées numériques (banque basse)** : bit 4 (`0x10`) bascule de `1 → 0` au contact platine Z (`IN1`) et au retrait dans `02` | `CONFIRMED` (présence entrées) / `HYPOTHESIS` (affectation bit-à-borne complète) |
+| `[1]` | `u8` | `0x0F`, `0x1F`, `0x2F`, `0x4F`, `0x8F` | **Entrées numériques `IN1`–`IN4`** (`0x0F` = repos) : **`bit 4 (0x10)` = `IN1` (platine Z)**, **`bit 5 (0x20)` = `IN2` (prox X NC)**, **`bit 6 (0x40)` = `IN3` (prox Y NC)**, **`bit 7 (0x80)` = `IN4` (Stop/Pause)** — confirmé sur `02`, `05` et `07` | `CONFIRMED` |
 | `[2]` | `u8` | `0x0F` | **Entrées numériques (banque haute)** | `STRONGLY_INFERRED` |
 | `[3..5]` | `3 × u8` | `00 00 00` au repos ; non nul sur le 1er `ST50` après un flux (ex. `3c 07 07` après 7 blocs, `59 04 05` après 5 blocs, `7b 04 23` après 35 blocs, `00 00 53` après arrêt sur sonde à 83 blocs) | **Compte-rendu de fin de flux** : `byte[5]` = nombre de blocs reçus (`mod 256`), `byte[4]` = état/blocs consommés, `byte[3]` = diagnostic/résidu ; remis à `00 00 00` au sondage suivant | `CONFIRMED` (`byte[5]`) / `STRONGLY_INFERRED` (`byte[3..4]`) |
 | `[8..9]`, `[10..11]` | `2 × u16 BE` | `0x0818..0x081B` (`2072..2075`), `0x02F5..0x02F9` (`757..761`) | Mesures analogiques / tensions internes légèrement fluctuantes | `HYPOTHESIS` |
@@ -85,7 +85,8 @@ Analyse exhaustive sur **2 786 trames `ST50`** issues des 6 captures :
   - **`1024 octets`** (`1023` octets utiles + `1` octet checksum) : jogs et rapides (`03`, `04`).
   - **`192 octets`** (`191` octets utiles + `1` octet checksum) : mouvements d’usinage (`04`, `05`).
   - **`128 octets`** (`127` octets utiles + `1` octet checksum) : descentes de palpage Z (`02`).
-- **Somme de contrôle (dernier octet du bloc)** : `checksum = sum(payload[0..N-1]) & 0xFF`. Vérifiée sur **377 / 377 blocs (100 %)** toutes captures confondues (`CONFIRMED`).
+- **Somme de contrôle (dernier octet du bloc)** : `checksum = sum(payload[0..N-1]) & 0xFF`. Vérifiée sur **507 / 507 blocs (100 %)** sur les 7 captures (`CONFIRMED`).
+- **Purge pré-flux** : SB3 émet une requête CP210x `PURGE` (`bReq = 0x12, wVal = 0x0008`) juste avant chaque lancement de flux de mouvement (`CONFIRMED`, `07-xy0.pcapng`).
 
 ### 5.2 Contrôle de flux par paquets `ACK6` (`BULK IN`, 6 octets)
 
@@ -110,7 +111,7 @@ Le flux concaténé (en retirant le dernier octet de checksum de chaque bloc) es
 | --- | --- | --- | --- |
 | `74 00` | 2 B | En-tête de début de flux / début de segment interpolé | `CONFIRMED` |
 | `78` (+ bourrage `00…`) | 1 B | Marqueur de fin de flux (suivi de zéros jusqu’à la fin du bloc) | `CONFIRMED` |
-| `40 <dir> 00 00 00 00 <t_hi> <t_lo>` | 8 B | **Direction + rechargement timer 16 bits (`t_hi ∈ 0x80..0xEF`)** : `<dir>` bit 0 = `+X`, bit 1 = `+Y`, bit 2 = `+Z` (`1`=positif, `0`=négatif) | `CONFIRMED` |
+| `40 <dir> <exp_hi> <exp_lo> <mask_hi> <mask_lo> <t_hi> <t_lo>` | 8 B | **Direction + arrêt matériel sur entrée + rechargement timer 16 bits (`t_hi ∈ 0x80..0xEF`)** : `<dir>` bit 0 = `+X`, bit 1 = `+Y`, bit 2 = `+Z`. **Arrêt matériel immédiat dès `(ST50[1] ^ exp_lo) & mask_lo != 0`** : vérifié sur `02` (`exp_lo=0x10, mask_lo=0x10` → arrêt sur `IN1` actif bas), `07` X (`exp_lo=0x00, mask_lo=0x20` → arrêt sur `IN2` actif haut), `07` Y (`exp_lo=0x00, mask_lo=0x40` → arrêt sur `IN3` actif haut) et mouvements normaux (`00 00` / `00 00`). | `CONFIRMED` |
 | `<6x> <t_lo>` (`60..6F`) | 2 B | **Rechargement timer 16 bits rapide (forme courte sans changement de direction)** : correspond à `t_hi = byte | 0x90` (`0xF0..0xFF`), continuité mathématique exacte vérifiée au passage `0xEFF3 → 0x600B` (`+0x18` ticks) | `CONFIRMED` |
 | `<mask>` (`0x02..0x3E`, bit 0 = `0`) | 1 B | **Impulsion de pas immédiate** : `0x02`=X, `0x04`=Y, `0x06`=X+Y simultanés, `0x08`=Z | `CONFIRMED` |
 | `<mask | 0x01> <phase>` (`0x03`, `0x05`, …) | 2 B | **Pas bi-axe interpolé (observé dans l’arc `CG` de `04`)** : émet un pas sur l’axe principal (`0x02` ou `0x04`) et un pas sur l’axe secondaire avec décalage de phase `<phase>` (`0x00..0xFF`) — vérifié à `±0 pas` (`+2887 X`, `+1443 / -1443 Y`) | `CONFIRMED` (comptage pas) / `STRONGLY_INFERRED` (rôle exact de `<phase>`) |
@@ -130,9 +131,13 @@ Le flux concaténé (en retirant le dernier octet de checksum de chaque bloc) es
 - **Reprise (`05`)** : SB3 réactive les sorties, redescend Z (`-1390 pas` → `10,00 mm`) et reprend exactement depuis `(2887, 2176, 902)`.
 - **Abandon (`05`)** : après la décélération et la remontée Z à `(0, 494, 2292)`, SB3 envoie `c0 00 00 00 00 ff`, `fb ff ff 15 f0 00`, `f0 00 00 ff ff ff`.
 - **Palpage Z sur `IN1` (`02-entrees-statut-16h40`)** :
-  1. Flux `128 B` de descente lente (`-10 340 pas` envoyés sur 83 blocs).
+  1. Flux `128 B` de descente lente avec arrêt matériel armé sur `IN1` (`exp_lo=0x10, mask_lo=0x10`).
   2. Au contact platine Z, `ack[2]` bascule de `0x1F → 0x0F`, le contrôleur **interrompt immédiatement la descente à `Z = -9200 pas`** (`-101,96 mm`) et renvoie `ST50` exact.
   3. SB3 envoie `0x81` (38 B) avec `Z = +289 pas` (`3,20 mm`), puis remonte de `+2003 pas` à `2292` (`25,40 mm`), puis exécute une seconde passe lente de confirmation qui retombe exactement sur `289 pas`.
+- **Référencement matériel XY (`C3`, `07-xy0.pcapng`)** :
+  1. **Axe X (`IN2`, bit 5 `0x20`)** : approche rapide `-X` (`1024 B`, `exp_lo=0x00, mask_lo=0x20`), arrêt matériel immédiat à `0x2F` (`X=-16844`) → `0x81` fixe `X = -94 pas` (`-1,30 mm`, décalage capteur X) → recul `+25,4 mm` (`+1834 pas`) → approche lente `192 B` (répétabilité **`-97 pas` soit `0,04 mm`**) → `0x81` fixe `X = -94` → retour `+94 pas` à **`X = 0,00 mm`**.
+  2. **Axe Y (`IN3`, bit 6 `0x40`)** : approche rapide `-Y` (`1024 B`, `exp_lo=0x00, mask_lo=0x40`), arrêt matériel immédiat à `0x4F` (`Y=-34711`) → `0x81` fixe `Y = -72 pas` (`-1,00 mm`, décalage capteur Y) → recul `+25,4 mm` (`+1833 pas`) → approche lente `192 B` (répétabilité **`-69 pas` soit `0,04 mm`**) → `0x81` fixe `Y = -72` → retour `+72 pas` à **`Y = 0,00 mm`**.
+- **Fermeture propre de SB3 (`07-xy0.pcapng`)** : `c0 00 00 00 00 ff` → `fb ff ff 15 f0 00` → `f0 00 00 ff ff ff` (sorties coupées) → requête CP210x `IFC_ENABLE` (`bReq = 0x00, wVal = 0x0000`). À la réouverture, SB3 restaure la dernière position sauvegardée dans le contrôleur via `0x81`.
 
 ---
 
@@ -148,7 +153,6 @@ Le flux concaténé (en retirant le dernier octet de checksum de chaque bloc) es
 
 ## 8. Questions résiduelles pour `M3.2` et `M4.1`
 
-1. Cartographie bit-à-borne complète des entrées `IN1`–`IN12` dans `ST50[1..2]` (notamment `IN2` X prox, `IN3` Y prox, `IN4` Stop, `IN5` fil rouge) — à vérifier sans mouvement en `M4.1` (`LEVEL 2` lecture seule).
-2. Sens exact du bit 7 (`0x80`) observé dans `ack[2]` (`0x8F`) juste avant Pause 1 et Pause 2 dans `05` (`HYPOTHESIS` : drapeau de fin de file / demande d’arrêt).
-3. Rôle exact des octets `0x90 04`, `0xDC 00 00 00`, `0xFB ff ff 15 f0 00` et `ST50[3..4]`.
-4. Câblage et protocole réel de réglage RPM de la broche HSD (`COM7` `SpindleControl` / variateur VFD) — à clarifier avant `M15`.
+1. Cartographie bit-à-borne des entrées secondaires **`IN5`–`IN12`** (notamment le fil rouge câblé sur `IN5`) — `IN1`–`IN4` sont désormais `CONFIRMED` (`0x10`, `0x20`, `0x40`, `0x80` dans `ST50[1]`).
+2. Rôle exact des octets `0x90 04`, `0xDC 00 00 00`, `0xFB ff ff 15 f0 00` et `ST50[3..4]`.
+3. Câblage et protocole réel de réglage RPM de la broche HSD (`COM7` `SpindleControl` / variateur VFD) — à clarifier avant `M15`.
