@@ -4,7 +4,7 @@ Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 nove
 
 Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
 
-**Avancement : 8 livrés sur 27** (30 %)
+**Avancement : 8 livrés sur 28** (29 %)
 
 ## Restant à faire
 
@@ -46,6 +46,8 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
 19. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · Idée · jalon M9
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
+20. **[R-029 Origines de travail mémorisées par fichier / gabarit (restaurables après référencement absolu)](roadmap/items/R-029-origines-de-travail-memorisees-par-fichier.md)** · Idée · jalon M12
+   Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
 
 ## Actions à faire
 
