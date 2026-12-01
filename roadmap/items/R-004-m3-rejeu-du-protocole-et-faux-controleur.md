@@ -2,11 +2,11 @@
 id: R-004
 titre: "M3.2 — Rejeu du protocole et faux contrôleur"
 resume: "Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine."
-statut: a-tester
+statut: livree
 jalon: M3
 cree: 2026-11-29
 maj: 2026-12-01
-livree:
+livree: 2026-12-01
 ---
 ## But
 
