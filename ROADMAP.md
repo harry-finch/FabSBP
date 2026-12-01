@@ -4,7 +4,7 @@ Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 nove
 
 Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
 
-**Avancement : 8 livrés sur 26** (31 %)
+**Avancement : 8 livrés sur 27** (30 %)
 
 ## Restant à faire
 
@@ -44,6 +44,8 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
 18. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
    Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
+19. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · Idée · jalon M9
+   Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
 
 ## Actions à faire
 
