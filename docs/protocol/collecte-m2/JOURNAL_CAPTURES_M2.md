@@ -20,6 +20,7 @@ Outil de capture : `[X] USBPcap 1.5.4.0 (USBPcapCMD)` / `[ ] Wireshark 3.6.24 + 
 | 05 — `test-air-m2.sbp` + Pause / Resume / Abandon | `05-pause-reprise-abandon.pcapng` | `94,7 s` · `~2 500 pkts` | Pause 1 à `(40,00, 30,15, 10,00)` + relevage Z `25,40` + reprise + Pause 2 à `(0,00, 6,84, 10,00)` + relevage + abandon propre (`c0`, `fb`, `f0 00`). |
 | 06 — Broche (`TR 10000 / C6 / TR 12000 / C7`) | `06-spindle-com7.pcapng` | `25,6 s` · `1 836 pkts` | `OUT4` (`0x08`) + `OUT1` (`0x09`) activés sur `COM6` pendant ~10 s ; **zéro octet envoyé sur `COM7` (`SpindleControl`)** ; l’opérateur confirme que la vitesse broche ne variait pas. |
 | 07 — Ouverture SB3, `C3` (X/Y0) & fermeture propre | `07-xy0.pcapng` | `46,1 s` · `1 175 bulk` | **Cartographie exacte `IN2` (`0x20`, X prox) et `IN3` (`0x40`, Y prox)**, arrêt matériel `0x40` (`exp`/`mask`), décalages capteur (`X=-94 pas / -1,30 mm`, `Y=-72 pas / -1,00 mm`, répétabilité `0,04 mm`), `130/130` checksums exacts, fermeture propre SB3 (`c0`, `fb`, `f0 00`, `IFC_ENABLE=0`). |
+| 08 — `Spindle Control.exe` (`COM7` actif) | `08-spindle.pcapng` | `29,5 s` · `98 bulk dev=3` | **Protocole `COM7` décodé à 100 % : Modbus RTU (`9 600 bps 8N1`, esclave `0x01`, CRC-16 vérifié 5/5)** — lecture RPM registre `0x0023` (FC `0x03`), écriture RPM registre `0x0280` (FC `0x10`, `10 000` et `12 000 tr/min` confirmés en direct sur la broche !). |
 
 ## 3. Contrôle de remise en état
 

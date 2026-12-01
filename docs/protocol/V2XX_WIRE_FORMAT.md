@@ -2,7 +2,7 @@
 
 > **Statut : établi sur preuves réelles `M2` ([R-003](../../roadmap/items/R-003-m2-observation-passive-des-communications.md)) le 1er décembre 2026.**
 > **Autorité matérielle pendant la collecte : `LEVEL 1 — PASSIVE OBSERVATION`** (captures `USBPcap` passives sur Windows 7 Pro 64-bit / SB3 `3.8.42` ; zéro octet émis par FabSBP ; retour nominal SB3 confirmé).
-> **Captures brutes** : conservées localement hors Git dans `docs/protocol/collecte-m2/captures/*.pcapng` (7 fichiers, 3,5 Mo, bloqués par `.gitignore`, incluant `07-xy0.pcapng` pour le référencement XY `C3` et l’arrêt propre SB3). Échantillons annotés pour `M3.2` : [samples/m2-annotated-samples.json](samples/m2-annotated-samples.json).
+> **Captures brutes** : conservées localement hors Git dans `docs/protocol/collecte-m2/captures/*.pcapng` (8 fichiers, 4,2 Mo, bloqués par `.gitignore`, incluant `07-xy0.pcapng` pour le référencement XY `C3` et `08-spindle.pcapng` pour la broche `COM7`). Échantillons annotés pour `M3.2` : [samples/m2-annotated-samples.json](samples/m2-annotated-samples.json).
 
 ---
 
@@ -15,7 +15,7 @@
 | 3 | **Télémétrie de position et E/S** | Chaque `ST50` (~10 Hz au repos, ~1 ms de latence) renvoie les **positions matérielles `X, Y, Z` en pas signés 32 bits big-endian** (`bytes[18..29]`), le miroir des sorties (`byte[49]`, `OUT1=0x01`, `OUT4=0x08`) et la **carte exacte des entrées `IN1`–`IN4`** dans `ST50[1]` / `ACK6[2]` (`bit 4 = IN1` platine Z, `bit 5 = IN2` prox X, `bit 6 = IN3` prox Y, `bit 7 = IN4` Stop). | `CONFIRMED` (`XYZ`, `OUT1`/`OUT4`, `IN1`–`IN4`) / `UNKNOWN` (`IN5`–`IN12`) |
 | 4 | **Comportement du tampon en pause (`Hold`)** | En usinage (`192 octets` ≈ `176 ms`/bloc à `15 mm/s`), la pause est pilotée par l’hôte qui génère une **rampe de décélération propre** dans le bloc suivant clos par `0x78` ; les quelques blocs déjà en file se vident en `< 1 s`, `ST50` confirme la position physique exacte d’arrêt (`±0 pas`), puis SB3 relève Z et coupe les sorties. | `CONFIRMED` |
 | 5 | **Preuve d’immobilité** | À la fin du flux (arrêt normal, pause ou contact sonde `IN1`), la carte répond par `ST50` avec `bytes[3..5]` indiquant l’achèvement puis retombant à `00 00 00` au sondage suivant, et des compteurs `XYZ` / `tot` strictement stationnaires. | `CONFIRMED` (en fin de flux) / `STRONGLY_INFERRED` (sémantique fine de `byte[3..4]`) |
-| 6 | **Surcharge d’avance (`Feed override`) & broche (`COM7`)** | **Avance live** : comme l’hôte génère lui-même les périodes de pas par blocs de `192 octets`, **FabSBP peut moduler l’avance en direct** sans aucune fonction firmware spécifique (latence = profondeur tampon active). **Broche** : `OUT1` (`COM6`) commande Marche/Arrêt (`CONFIRMED`), mais `COM7` (`SpindleControl`) n’a reçu **aucun octet de vitesse** lors de `TR, 10000` / `TR, 12000` (`CONFIRMED`, cohérent avec l’observation opérateur que la vitesse broche ne variait jamais sous SB3). | `STRONGLY_INFERRED` (override hôte) / `CONFIRMED` (`OUT1` + silence `COM7`) |
+| 6 | **Surcharge d’avance (`Feed override`) & broche (`COM7`)** | **Avance live** : comme l’hôte génère lui-même les périodes de pas par blocs de `192 octets`, **FabSBP peut moduler l’avance en direct** sans aucune fonction firmware spécifique (latence = profondeur tampon active). **Broche** : `OUT1` (`COM6`) commande Marche/Arrêt (`CONFIRMED`), et **`COM7` (`SpindleControl`, CP210x `9600 bps 8N1`) parle Modbus RTU standard (esclave `0x01`, CRC-16/MODBUS)** : écriture RPM directe dans le registre `0x0280` (FC `0x10`) et relecture de la consigne dans le registre `0x0023` (FC `0x03`) ! | `STRONGLY_INFERRED` (override hôte) / `CONFIRMED` (`OUT1` + Modbus RTU `COM7`) |
 
 ---
 
@@ -141,18 +141,23 @@ Le flux concaténé (en retirant le dernier octet de checksum de chaque bloc) es
 
 ---
 
-## 7. Constat sur `SpindleControl (COM7)` (`06-spindle-com7`)
+## 7. Protocole complet de `SpindleControl (COM7)` — Modbus RTU (`CONFIRMED`, `08-spindle.pcapng`)
 
-- `dev=3` (`SPINDLECONTROL000000…`, `VID_10C4 / PID_83C4`) est bien présent sur le même concentrateur USB (`USBPcap2`).
-- Pendant l’exécution de `TR, 10000 / C6 / PAUSE 5 / TR, 12000 / PAUSE 5 / C7` :
-  - **`COM6` (`dev=2`)** a exécuté `f0 08 00` (`OUT4=1`), puis `f0 09 00` (`OUT1=1, OUT4=1`) pendant ~10 s, puis `f0 08 00` et `f0 00 00` (`CONFIRMED`).
-  - **`COM7` (`dev=3`)** n’a reçu **aucun octet `BULK OUT`** (uniquement une ouverture/lecture de propriétés CP210x + fermeture par SB3, `CONFIRMED`).
-  - L’utilisateur confirme que **la broche ne semble jamais changer de vitesse sous SB3** même avec des consignes `TR` plus basses : l’interface de pilotage de vitesse VFD (câblage / configuration SB3 `SpindleControl` ou paramétrage du variateur VFD) reste donc **`UNKNOWN`** à ce stade et fera l’objet d’une vérification dédiée avant `M15` (`R-019`), sans bloquer ni `M3.2` ni `M4.2` ni les mouvements d’axes !
+- **Transport USB / CP210x (`dev=3`, `SPINDLECONTROL000000…`, `VID_10C4 / PID_83C4`)** :
+  - `SET_BAUDDIV = 0x0180` → **`9 600 bps`**, `SET_LINE_CTL = 0x0800` → **`8N1`**, `DTR=1 / RTS=1` (`SET_MHS 0x0202`, `0x0101`).
+- **Protocole applicatif : Modbus RTU standard** (adresse esclave `0x01`, contrôle **CRC-16/MODBUS** vérifié 5/5 sur toutes les trames) :
+  - **Lecture vitesse / consigne courante (FC `0x03` Read Holding Registers, registre `0x0023`, 1 mot)** :
+    - Requête (`8 B`) : `01 03 00 23 00 01 75 c0` (envoyée toutes les `3 s` par `Spindle Control.exe`)
+    - Réponse (`7 B`) : `01 03 02 <rpm_hi> <rpm_lo> <crc_lo> <crc_hi>` — valeurs observées : `0x2EE7` (`12 007 tr/min`), `0x2710` (`10 000 tr/min`), `0x2EE0` (`12 000 tr/min`).
+  - **Écriture consigne RPM directe (FC `0x10` Write Multiple Registers, registre `0x0280`, 1 mot)** :
+    - `10 000 tr/min` (`0x2710`) : `OUT` `01 10 02 80 00 01 02 27 10 80 6c` → `IN` `01 10 02 80 00 01 01 99` (ACK)
+    - `12 000 tr/min` (`0x2EE0`) : `OUT` `01 10 02 80 00 01 02 2e e0 86 78` → `IN` `01 10 02 80 00 01 01 99` (ACK)
+- **Conséquence directe pour FabSBP** : FabSBP pourra piloter **en natif** à la fois Marche/Arrêt broche (`OUT1` sur `COM6`) **et** la consigne RPM + relecture de confirmation (`Modbus RTU` sur `COM7`, `0x0280` / `0x0023`) sans utilitaire externe !
 
 ---
 
 ## 8. Questions résiduelles pour `M3.2` et `M4.1`
 
-1. Cartographie bit-à-borne des entrées secondaires **`IN5`–`IN12`** (notamment le fil rouge câblé sur `IN5`) — `IN1`–`IN4` sont désormais `CONFIRMED` (`0x10`, `0x20`, `0x40`, `0x80` dans `ST50[1]`).
+1. Cartographie bit-à-borne des entrées secondaires **`IN5`–`IN12`** (notamment le fil rouge câblé sur `IN5`) — `IN1`–`IN4` sont `CONFIRMED` (`0x10`, `0x20`, `0x40`, `0x80` dans `ST50[1]`).
 2. Rôle exact des octets `0x90 04`, `0xDC 00 00 00`, `0xFB ff ff 15 f0 00` et `ST50[3..4]`.
-3. Câblage et protocole réel de réglage RPM de la broche HSD (`COM7` `SpindleControl` / variateur VFD) — à clarifier avant `M15`.
+3. Plancher RPM minimal sécuritaire du variateur VFD / broche HSD (à confirmer avant `M15`).

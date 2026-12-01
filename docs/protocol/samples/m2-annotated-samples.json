@@ -75,6 +75,17 @@
       "x_home_in2_hex": "400000000020d93e",
       "y_home_in3_hex": "400000000040d93e",
       "st50_byte1_bits": { "IN1_z_plate": "0x10", "IN2_x_prox": "0x20", "IN3_y_prox": "0x40", "IN4_stop": "0x80" }
+    },
+    {
+      "id": "spindle_com7_modbus_rtu",
+      "description": "COM7 SpindleControl (CP210x 9600 bps 8N1) Modbus RTU slave 1: FC 0x03 reg 0x0023 read RPM, FC 0x10 reg 0x0280 write RPM",
+      "confidence": "CONFIRMED",
+      "baud_rate": 9600,
+      "read_rpm_out_hex": "01030023000175c0",
+      "read_rpm_10000_in_hex": "0103022710a278",
+      "write_rpm_10000_out_hex": "011002800001022710806c",
+      "write_rpm_12000_out_hex": "011002800001022ee08678",
+      "write_rpm_ack_in_hex": "0110028000010199"
     }
   ]
 }
