@@ -15,8 +15,8 @@ Permettre à l’opérateur de déplacer réellement la ShopBot PRS depuis l’a
 ## Inclus
 
 - Déverrouillage explicite de l’autorité `LEVEL 5 — MANUAL MOTION` dans le démon relié au contrôleur V2xx réel (`nusb`, anti-veille macOS actif).
-- Jogging manuel pas-à-pas (incréments `0,1 / 1 / 10 / 50 mm`) et continu borné par les plafonds de vitesse du `MachineProfile` et l’enveloppe physique (`600 × 1200 × 152,4 mm`), avec arrêt contrôlé immédiat (rampe `0x78` propre) dès le relâchement, la perte de focus (`window.blur`) ou `Stop`.
-- Déplacement ciblé réel via `GoToCoordinates` (repère Travail ou Machine, option remontée `SafeZ` d’abord, validation explicite avant départ).
+- Jogging manuel pas-à-pas (incréments `0,1 / 1 / 10 / 50 mm`) et continu borné par les plafonds de vitesse du `MachineProfile` et **bloqué par les butées logicielles (*soft limits*)** dans l’enveloppe physique (`[0, 600] × [0, 1200] mm` dès que XY est référencé, et sur Z dès que la borne Z est connue), avec arrêt contrôlé immédiat (rampe `0x78` propre) dès le relâchement, l’approche d’une limite, la perte de focus (`window.blur`) ou `Stop`.
+- Déplacement ciblé réel via `GoToCoordinates` (repère Travail ou Machine, option remontée `SafeZ` d’abord, **refus avant départ si la cible sort des limites machine**, validation explicite avant départ).
 - Pose manuelle séparée de `X0`, `Y0` et `Z0` (écriture `0x81` / décalage travail + mise à jour traçable de `MachineState` et `JobSetupState`), avec choix explicite `Dessus du brut` (`StockTop`) vs `Plateau / martyr` (`Spoilboard`) lors de la pose `Z0`.
 - Interdiction absolue d’émettre un zéro automatique au chargement d’un `.sbp`, et neutralisation de toute commande de broche ou de sortie (`OUT == 0x00`).
 

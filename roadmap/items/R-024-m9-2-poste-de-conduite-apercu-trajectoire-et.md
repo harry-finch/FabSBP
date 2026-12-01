@@ -14,7 +14,7 @@ Donner à l’opérateur un poste de conduite bureau complet et réellement bran
 
 ## Inclus
 
-- Chargement natif de n’importe quel fichier `.sbp` depuis le disque via dialogue système Tauri, compilation par `fabsbp-sbp` côté démon et affichage de la vraie géométrie (segments linéaires, rapides, arcs `CG`, bornes XYZ, origine machine XY vs origine travail, distinction visuelle stricte *position mesurée* vs *estimée* et *trajet exécuté* vs *restant*).
+- Chargement natif de n’importe quel fichier `.sbp` depuis le disque via dialogue système Tauri, compilation par `fabsbp-sbp` côté démon et affichage de la vraie géométrie **positionnée sur le plateau `600 × 1200 mm` à l’endroit réel de l’origine travail active** (segments linéaires, rapides, arcs `CG`, bornes XYZ, origine machine XY vs origine travail, distinction visuelle stricte *position mesurée* vs *estimée* et *trajet exécuté* vs *restant*, et **mise en évidence rouge immédiate de tout dépassement hors plateau** avec blocage du bouton Lancer).
 - État vide soigné avec la figure Hairline `gantry` avant chargement d’un fichier.
 - Affichage live synchronisé au démon des coordonnées machine et travail (`tabular-nums`), de la confiance physique par axe (`XY` et `Z`), du type de surface Z (`Dessus du brut` vs `Plateau / martyr` avec verrouillage sur discordance), de la barre de progression et de l’ETA issus de `JobTimeline` / `RuntimeEtaSnapshot` (`M7`).
 - Câblage réel sur le faux contrôleur des panneaux : **Aller aux coordonnées (`GoToCoordinates`)**, **Zéros manuels séparés (`X0`/`Y0`/`Z0`)**, **Pause / Hold**, **Intervention manuelle en pause avec verrou de ré-entrée**, **Surcharge d’avance (`Feed override`)**, **Aspiration manuelle** et **Reprise guidée (`RecoveryPlan` `M6`)**.
