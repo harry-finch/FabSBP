@@ -162,3 +162,30 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Validation utilisateur dans le navigateur (`A-012`) avant clôture de `R-027` (`M7B`).
 - Captures passives `USBPcap` atelier (`A-010`) pour `M2`.
+
+
+## 2026-12-01 — M2 (`R-003`) : décodage complet du protocole filaire ShopBot V2xx (fw `222`)
+
+### Entrées
+
+- 6 captures passives `USBPcap` réalisées par l’utilisateur sur Windows 7 Pro 64-bit / SB3 `3.8.42` (`LEVEL 1 — PASSIVE OBSERVATION`, rangées hors Git dans `docs/protocol/collecte-m2/captures/*.pcapng`) couvrant simultanément `dev=2` (`ShopBot Controller COM6`) et `dev=3` (`SpindleControl COM7`) : ouverture/repos (`01`), palpage Z platine `3,2 mm` (`02`), jogs ±X/±Y/±Z (`03`), `test-air-m2.sbp` avec arc `CG` et `PAUSE 2` (`04`), pause/reprise/abandon (`05`), et broche `TR 10000 / C6 / TR 12000 / C7` (`06`). Retour nominal SB3 confirmé par l’utilisateur.
+
+### Choix
+
+- **Spécification empirique complète** consignée dans [docs/protocol/V2XX_WIRE_FORMAT.md](docs/protocol/V2XX_WIRE_FORMAT.md) et échantillons annotés dans [docs/protocol/samples/m2-annotated-samples.json](docs/protocol/samples/m2-annotated-samples.json) :
+  - **Transport CP210x (`CONFIRMED`)** : `921 600 bps`, `8N1`, `ep 0x01 OUT` / `ep 0x81 IN`, requêtes vendeur CP210x standard (`RESET`, `IFC_ENABLE`, `SET_BAUDDIV=0x0004`, `SET_LINE_CTL=0x0800`, `SET_FLOW`, `PURGE`) — directement pilotable depuis macOS en espace utilisateur (`rusb`/`nusb`) sans pilote noyau.
+  - **Commandes 6/38 octets & statut `ST50` (`CONFIRMED`)** : `0xE0` sondage → `ST50` (50 B : `byte[0]=0xDE` fw `222`, `bytes[18..29]` compteurs matériels 32 bits `X, Y, Z` big-endian exacts à `±0 pas`, `bytes[44..45]` compteur cumulé de pas, `byte[49]` miroir sorties `OUT1`/`OUT4`), `0x80 40` identité 64 B ASCII, `0x81` écriture 38 B des registres de position matériels, `0xF0` sorties, `0xF9` taille de bloc (`128`/`192`/`1024 B`).
+  - **Flux de pas, tampon circulaire 8 emplacements & acquittements `ACK6` (`CONFIRMED`)** : somme de contrôle `SUM mod 256` vérifiée sur **377 / 377 blocs** ; `ACK6` (6 B) confirme la mise en file (`ack[0]` = emplacements libres `7..1`, `ack[1]` = seq, `ack[2..3]` = entrées temps réel) tandis que `ST50` confirme l’exécution physique réelle (`±0 pas`) ; bytecode de pas (`74 00`, `40 <dir> 00 00 00 00 <t_hi> <t_lo>`, `6x <t_lo>` mappant `0xF0..0xFF`, `0x02`/`0x04`/`0x06`/`0x08` + pas bi-axe interpolés `0x03`/`0x05`, `78` fin de flux) décodé à **`±0 pas`** avec horloge timer ≈ **`7,3728 MHz`** (`8 × 921 600 bps`).
+  - **Pause, reprise, palpage Z & override (`CONFIRMED` / `STRONGLY_INFERRED`)** : pause propre par rampe de décélération hôte dans le bloc `192 B` suivant clos par `0x78` + vidage `< 0,9 s` + arrêt exact confirmé par `ST50` ; palpage Z (`02`) stoppé matériellement par `IN1` avec `0x81` à `Z = 289` (`3,20 mm`) ; surcharge d’avance live faisable côté hôte sans limite firmware ; `COM7` (`SpindleControl`) resté silencieux sous SB3 (explication du constat utilisateur que la vitesse broche ne variait pas — à qualifier avant `M15`).
+- Clôture de `A-010`, passage de `R-003` (`M2`) à `a-tester`, création de l’action de validation `A-013`.
+
+### Vérification
+
+- Analyse Python reproductible sur les 6 captures `.pcapng` : `377/377` checksums exacts, `±0 pas` sur `02`, `03` (6 jogs), `04` (`16 534 pas` carré + arc `CG`) et `05` (2 pauses + reprise + abandon).
+- `cargo test --workspace` : 18/18 verts ; `fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conforme, rien à signaler.
+- Vérification Git : aucune capture brute `.pcapng` suivie (`docs/protocol/collecte-m2/captures/` ignoré).
+
+### Non fait
+
+- Aucun octet émis par FabSBP (autorité `LEVEL 1` strictement respectée).
+- Aucun code de décodeur Rust (`R-004` / `M3.2`) ni de sonde lecture seule macOS (`R-005` / `M4.1`) engagé avant la validation humaine de `M2` (`A-013`).

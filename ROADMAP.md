@@ -8,7 +8,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Restant à faire
 
-1. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · En cours · jalon M2
+1. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · À tester · jalon M2
    Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
 2. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
    Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
@@ -51,7 +51,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Actions à faire
 
-- [ ] [A-010](roadmap/actions/A-010-realiser-les-captures-usbpcap-passives-m2-com6.md) Réaliser les captures USBPcap passives M2 (COM6/COM7) sous SB3 et remplir le journal (fournir, R-003)
+- [ ] [A-013](roadmap/actions/A-013-valider-la-specification-filaire-v2xx-wire.md) Valider la spécification filaire V2XX_WIRE_FORMAT.md (M2) avant M3.2 / M4 (valider, R-003)
 
 ## Livré
 

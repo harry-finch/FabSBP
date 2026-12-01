@@ -2,7 +2,7 @@
 id: R-003
 titre: "M2 — Observation passive des communications"
 resume: "Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine."
-statut: en-cours
+statut: a-tester
 jalon: M2
 cree: 2026-11-29
 maj: 2026-12-01

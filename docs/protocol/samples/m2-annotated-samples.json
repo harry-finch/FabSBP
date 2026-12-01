@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "milestone": "M2",
+  "source": "Passive USBPcap captures on Windows 7 Pro 64-bit / SB3 3.8.42 (2026-12-01)",
+  "hardware": {
+    "vid": "0x10c4",
+    "pid": "0x83c4",
+    "bridge": "Silicon Labs CP210x",
+    "baud_rate": 921600,
+    "framing": "8N1",
+    "firmware_version": 222,
+    "serial": "PRSS052016I2SCB04414",
+    "steps_per_mm": { "x": 72.183661, "y": 72.183661, "z": 90.229567 },
+    "implied_timer_clock_hz": 7372800
+  },
+  "samples": [
+    {
+      "id": "poll_idle",
+      "description": "6-byte status poll and 50-byte idle status response (firmware 222, XYZ=0, OUT=0)",
+      "confidence": "CONFIRMED",
+      "out_hex": "e0ffffffffff",
+      "in_hex": "de1f0f0000000000081a02f600000000ffff0000000000000000000000000000000000000000000000000000010000000000"
+    },
+    {
+      "id": "read_identity_64",
+      "description": "6-byte identity read (0x80 0x40) returning 64-byte ASCII controller identity",
+      "confidence": "CONFIRMED",
+      "out_hex": "8040ffffffff",
+      "in_hex": "50525353303532303136493253222830343431343f3f3f2058585858585820302032313252424b4d616368696e65732033442020202020202020202020202020"
+    },
+    {
+      "id": "set_outputs_out1_out4",
+      "description": "Set OUT1 (spindle) + OUT4 high (0x09) and mirror in ST50 byte 49",
+      "confidence": "CONFIRMED",
+      "out_hex": "f00900ffffff",
+      "expected_st50_byte49": "0x09"
+    },
+    {
+      "id": "set_block_size_192",
+      "description": "Configure motion stream payload size = 191 + 1 checksum = 192 bytes",
+      "confidence": "CONFIRMED",
+      "out_hex": "f90700bfffff"
+    },
+    {
+      "id": "set_axis_registers_z_plate_3_2mm",
+      "description": "38-byte 0x81 command setting hardware Z counter to 289 steps (3.20 mm Z-plate)",
+      "confidence": "CONFIRMED",
+      "out_hex": "81ffffffffff0000000000000000000001210000000000000000000000000000000000000000",
+      "decoded_xyz_steps": [0, 0, 289]
+    },
+    {
+      "id": "ack6_ring_buffer_flow",
+      "description": "6-byte motion ACK showing 7 free slots out of 8, seq=1, inputs=0x0f/0x0f",
+      "confidence": "CONFIRMED",
+      "in_hex": "07010f0f0c00",
+      "decoded": { "free_slots": 7, "seq": 1, "inputs_lo": "0x0f", "inputs_hi": "0x0f" }
+    },
+    {
+      "id": "bytecode_jog_plus_x_prefix",
+      "description": "Start of +X jog step stream (74 00 header, 40 01 +X dir + slow timer 0xd93e, step X 0x02)",
+      "confidence": "CONFIRMED",
+      "stream_prefix_hex": "7400400100000000d93e02400100000000da7902400100000000db9902"
+    },
+    {
+      "id": "bytecode_timer_transition_slow_to_fast",
+      "description": "Continuous timer transition from 0xeff3 (8-byte form) to 0x600b = 0xf00b (2-byte short form)",
+      "confidence": "CONFIRMED",
+      "stream_slice_hex": "400100000000eff302600b02602202603802"
+    }
+  ]
+}
