@@ -143,6 +143,18 @@ fn run_sbp_inspect(path: &PathBuf, json: bool) -> ExitCode {
             println!("Compilateur    : {}", plan.compiler_version);
             println!("SHA-256 source : {}", plan.source_sha256);
             println!("SHA-256 plan   : {}", plan.plan_sha256);
+            if let Some(surface) = plan.metadata_hints.declared_z_surface {
+                println!("Origine Z décl.: {surface:?}");
+            }
+            if let Some(safe_z) = plan.metadata_hints.declared_safe_z_mm {
+                println!("Safe Z déclaré : {safe_z:.2} mm");
+            }
+            if let Some(thickness) = plan.metadata_hints.declared_material_thickness_mm {
+                println!("Épaisseur brut : {thickness:.2} mm");
+            }
+            if let Some(tool) = plan.metadata_hints.declared_tool_number {
+                println!("Outil déclaré  : T{tool}");
+            }
             println!(
                 "Événements     : {} (linéaires={}, rapides={}, arcs={}, broche={}, sorties={}, pauses={}, hooks C*={})",
                 plan.summary.total_events,

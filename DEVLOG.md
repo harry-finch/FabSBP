@@ -76,3 +76,33 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun jalon dépendant du protocole filaire V2xx (`R-004`, `R-005`, `R-007`, `R-008`, `R-010`, `R-027`…) n’a été implémenté (tous attendent `M1`–`M4.2` ou leur spécification).
 - Aucun `git push` effectué sans accord explicite.
+
+
+## 2026-12-01 — M1 : intégration des relevés atelier, profil rév. 2 et `fabsbp-sbp-0.2` sur corpus VCarve réel
+
+### Entrées
+
+- Collecte atelier complète (`A-005`) réalisée par l’utilisateur en `LEVEL 0` : 4 photos d’armoire/machine, fiche `FICHE_RELEVE_ATELIER.md`, export Windows 7 Pro 64-bit / SB3 `3.8.42` (`collecte-windows-sb3.ps1` corrigé pour PowerShell 2.0), trace passive macOS (`macOS 26.5.2 arm64`, `collecte-macos-usb.sh`), 3 fichiers `.sbp` VCarve réels, retour nominal vérifié sur SB3, et amendement utilisateur sur l’épaisseur de la platine Z (`3.2 mm`, cohérent avec `&my_ZzeroThickness = 3.2`).
+
+### Choix
+
+- **Correction matérielle majeure (`CONFIRMED`)** : le contrôleur n’est pas un pont FTDI (`VID_0403`) mais un **Silicon Labs CP210x** à `VID`/`PID` personnalisé ShopBot (`VID_10C4` / `PID_83C4`, pilotes Windows `slabbus.sys` / `slabser.sys` v4.40.1.0), avec **deux liens USB distincts** : `ShopBot Controller` (`COM6`, firmware `222`, PCB `P/N 00249`, Control Box `PRSS052016I2SCB04414` = PRS Standard 96×48 mai 2016) et `SpindleControl` (`COM7`, broche `HSD AT/MT 1073-070`, `18000 rpm`, `1.7 kW`).
+- **Voie macOS sans pilote noyau** : `ioreg` énumère directement `0x10C4:0x83C4` sans créer de `/dev/cu.usbserial-*` ; le protocole USB CP210x étant ouvert, FabSBP pourra piloter les deux interfaces depuis l’espace utilisateur Rust (`rusb`/`nusb`) en les distinguant par chaîne `USB Serial Number` / `Product Name`.
+- **Mise à jour documentaire et profil** : remplissage complet de [docs/hardware/SHOPBOT_2011.md](docs/hardware/SHOPBOT_2011.md), refonte factuelle de [docs/protocol/V2XX_RESEARCH.md](docs/protocol/V2XX_RESEARCH.md) (avec questions priorisées pour `M2` sur `COM6` et `COM7`), archivage des 3 fichiers `.sbp` réels dans [tests/fixtures/sbp/atelier/](tests/fixtures/sbp/README.md) (`contour-1.sbp`, `tr9.sbp`, `trophee.sbp`), et passage de [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml) en révision 2 (réduction de 15 à 4 `placeholder`).
+- **Durcissement OpenSBP (`fabsbp-sbp-0.2`)** : prise en charge du garde d’unités canonique VCarve (`IF %(25)=0 THEN GOTO UNIT_ERROR` + étiquette terminale `UNIT_ERROR:` après `END`, tout en maintenant le rejet strict des `GOTO`/`IF`/`ON INP` arbitraires), des hooks `CN, 90` / `C9`, de la syntaxe réelle d’arc 7 paramètres `CG, ,X,Y,I,J,T,-1|1`, et extraction structurée des indices de préparation (`&PWZorigin` → `StockTop` vs `Spoilboard`, `&PWSafeZ`, `&PWMaterial`, `&Tool`).
+- **Suivi feuille de route** : clôture de `A-005`, passage de `R-022` (`M3.1`) à `livree` suite à la validation utilisateur `A-006`, passage de `R-002` (`M1`) à `a-tester` et création de l’action de validation `A-009`.
+
+### Vérification
+
+- `cargo fmt --all -- --check` : conforme.
+- `cargo clippy --workspace --all-targets -- -D warnings` : 0 erreur, 0 avertissement.
+- `cargo test --workspace` : 18/18 tests verts (incluant la compilation et l’extraction de `JobMetadataHints` sur `contour-1.sbp`, `tr9.sbp` et `trophee.sbp`).
+- `cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml` : OK (rév. 2, 4 `placeholder`).
+- `cargo run -p fabsbp-cli -- sbp inspect` vérifié sur les 3 fichiers `.sbp` réels de l’atelier.
+- `fabboard roadmap render`, `fabboard roadmap lint`, `fabboard doctor .` : conformes ; aucune donnée brute (`resultat-*`, `photos/`) ni binaire propriétaire suivi par Git.
+- Autorité matérielle maintenue à `LEVEL 0 — OFFLINE / PASSIVE ONLY`.
+
+### Non fait
+
+- Aucune capture USB (`USBPcap` / `Wireshark`) lancée (réservée à `M2` / `R-003` après approbation humaine explicite).
+- Aucun `git push` exécuté sans accord explicite de l’utilisateur.

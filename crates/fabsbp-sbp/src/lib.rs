@@ -3,14 +3,16 @@
 pub mod expr;
 pub mod plan;
 
-use fabsbp_core::{DistanceMode, EventId, LengthUnit, Point3Mm, ProgramState, SourceSpan};
+use fabsbp_core::{
+    DistanceMode, EventId, LengthUnit, Point3Mm, ProgramState, SourceSpan, ZReferenceSurface,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::expr::{eval_expr, ExprError};
 pub use crate::plan::{
-    BoundingBox3Mm, CompileWarning, ExecutionEvent, ExecutionEventKind, ExecutionPlan, PlanSummary,
-    SetupHookKind, SpindleIntent, SBP_COMPILER_VERSION,
+    BoundingBox3Mm, CompileWarning, ExecutionEvent, ExecutionEventKind, ExecutionPlan,
+    JobMetadataHints, PlanSummary, SetupHookKind, SpindleIntent, SBP_COMPILER_VERSION,
 };
 
 /// Initial empty program state helper for offline tooling.
@@ -70,9 +72,28 @@ fn split_csv_args(input: &str) -> Vec<String> {
     parts
 }
 
+/// Recognizes the canonical VCarve / PartWorks unit-check header:
+/// `IF %(25)=0 THEN GOTO UNIT_ERROR` (expects metric mm) or
+/// `IF %(25)=1 THEN GOTO UNIT_ERROR` (expects inches).
+fn match_unit_guard(trimmed: &str) -> Option<LengthUnit> {
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if compact == "IF%(25)=0THENGOTOUNIT_ERROR" {
+        Some(LengthUnit::Millimetres)
+    } else if compact == "IF%(25)=1THENGOTOUNIT_ERROR" {
+        Some(LengthUnit::Inches)
+    } else {
+        None
+    }
+}
+
 struct Compiler {
     file: String,
     state: ProgramState,
+    hints: JobMetadataHints,
     events: Vec<ExecutionEvent>,
     warnings: Vec<CompileWarning>,
     errors: Vec<CompileError>,
@@ -80,6 +101,7 @@ struct Compiler {
     summary: PlanSummary,
     next_event_id: u64,
     ended: bool,
+    in_unit_error_handler: bool,
 }
 
 impl Compiler {
@@ -87,6 +109,7 @@ impl Compiler {
         Self {
             file,
             state: initial_state,
+            hints: JobMetadataHints::default(),
             events: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
@@ -94,6 +117,7 @@ impl Compiler {
             summary: PlanSummary::default(),
             next_event_id: 1,
             ended: false,
+            in_unit_error_handler: false,
         }
     }
 
@@ -110,6 +134,10 @@ impl Compiler {
         ExecutionPlan::apply_event_to_program_state(&mut self.state, &kind);
 
         match &kind {
+            ExecutionEventKind::SetUnit { unit }
+            | ExecutionEventKind::AssertUnit { expected: unit } => {
+                self.hints.declared_unit = Some(*unit);
+            }
             ExecutionEventKind::LinearMove { target_mm, .. } => {
                 self.summary.linear_moves += 1;
                 self.record_point(*target_mm);
@@ -126,9 +154,9 @@ impl Compiler {
             ExecutionEventKind::OutputIntent { .. } => self.summary.output_intents += 1,
             ExecutionEventKind::ProgrammedPause { .. } => self.summary.pauses += 1,
             ExecutionEventKind::SetupHookIntent { .. } => self.summary.setup_hooks += 1,
-            ExecutionEventKind::SetUnit { .. }
-            | ExecutionEventKind::SetDistanceMode { .. }
+            ExecutionEventKind::SetDistanceMode { .. }
             | ExecutionEventKind::SetVariable { .. }
+            | ExecutionEventKind::SetMetadata { .. }
             | ExecutionEventKind::SetSpeeds { .. }
             | ExecutionEventKind::ProgramEnd => {}
         }
@@ -210,6 +238,14 @@ impl Compiler {
             return;
         }
         if self.ended {
+            // Standard VCarve / PartWorks unit-error trailer (`UNIT_ERROR: / CN, 91 / END`)
+            if trimmed.eq_ignore_ascii_case("UNIT_ERROR:") {
+                self.in_unit_error_handler = true;
+                return;
+            }
+            if self.in_unit_error_handler {
+                return;
+            }
             self.warnings.push(CompileWarning {
                 code: "SBP-W01".to_string(),
                 line: line_num,
@@ -218,7 +254,19 @@ impl Compiler {
             return;
         }
 
-        // User variable assignment: &NAME = <expr>
+        // Canonical VCarve/PartWorks unit assertion (`IF %(25)=0 THEN GOTO UNIT_ERROR`)
+        if let Some(expected_unit) = match_unit_guard(trimmed) {
+            self.emit(
+                line_num,
+                raw_line,
+                ExecutionEventKind::AssertUnit {
+                    expected: expected_unit,
+                },
+            );
+            return;
+        }
+
+        // User variable assignment: &NAME = <expr | metadata text>
         if let Some(rest) = trimmed.strip_prefix('&') {
             self.compile_assignment(line_num, raw_line, rest);
             return;
@@ -270,6 +318,7 @@ impl Compiler {
             return;
         };
         let var_name = lhs.trim().to_ascii_uppercase();
+        let rhs_trimmed = rhs.trim();
         if var_name.is_empty()
             || !var_name
                 .chars()
@@ -283,8 +332,44 @@ impl Compiler {
             );
             return;
         }
-        match eval_expr(rhs.trim(), &self.state.variables) {
+
+        // Known PartWorks/VCarve textual metadata variables (e.g. `&PWZorigin = Table Surface`)
+        if var_name == "PWZORIGIN" || var_name == "TOOLNAME" || rhs_trimmed.starts_with('"') {
+            let clean_val = rhs_trimmed.trim_matches('"').trim().to_string();
+            if var_name == "PWZORIGIN" {
+                let lower = clean_val.to_ascii_lowercase();
+                if lower.contains("material") || lower.contains("top") {
+                    self.hints.declared_z_surface = Some(ZReferenceSurface::StockTop);
+                } else if lower.contains("table")
+                    || lower.contains("bed")
+                    || lower.contains("spoil")
+                {
+                    self.hints.declared_z_surface = Some(ZReferenceSurface::Spoilboard);
+                }
+            }
+            self.emit(
+                line_num,
+                raw_line,
+                ExecutionEventKind::SetMetadata {
+                    key: var_name,
+                    value: clean_val,
+                },
+            );
+            return;
+        }
+
+        match eval_expr(rhs_trimmed, &self.state.variables) {
             Ok(value) if value.is_finite() => {
+                if var_name == "PWSAFEZ" {
+                    self.hints.declared_safe_z_mm = Some(self.state.unit.to_mm(value));
+                } else if var_name == "PWMATERIAL" {
+                    self.hints.declared_material_thickness_mm = Some(self.state.unit.to_mm(value));
+                } else if var_name == "TOOL" && value >= 0.0 && value.fract().abs() < 1e-9 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        self.hints.declared_tool_number = Some(value as u32);
+                    }
+                }
                 self.emit(
                     line_num,
                     raw_line,
@@ -337,6 +422,7 @@ impl Compiler {
             "TR" => self.compile_tr(args, line, raw),
             "SO" => self.compile_so(args, line, raw),
             "PAUSE" => self.compile_pause(args, line, raw),
+            "CN" => self.compile_cn(args, line, raw),
             "C2" => self.emit(
                 line,
                 raw,
@@ -361,6 +447,13 @@ impl Compiler {
                 raw,
                 ExecutionEventKind::SpindleIntent(SpindleIntent::Stop),
             ),
+            "C9" => self.emit(
+                line,
+                raw,
+                ExecutionEventKind::SetupHookIntent {
+                    hook: SetupHookKind::ToolChangeCheck,
+                },
+            ),
             "END" => {
                 self.emit(line, raw, ExecutionEventKind::ProgramEnd);
                 self.ended = true;
@@ -371,6 +464,34 @@ impl Compiler {
                 raw,
                 format!("commande OpenSBP inconnue ou non prise en charge : '{mnemonic}'"),
             ),
+        }
+    }
+
+    fn compile_cn(&mut self, args: &[String], line: usize, raw: &str) {
+        let Ok(Some(num)) = self.eval_optional_arg(args, 0, line, raw) else {
+            self.push_error(
+                "SBP-112",
+                line,
+                raw,
+                "CN requiert un numéro de routine personnalisé".to_string(),
+            );
+            return;
+        };
+        if (num - 90.0).abs() < 1e-9 {
+            self.emit(
+                line,
+                raw,
+                ExecutionEventKind::SetupHookIntent {
+                    hook: SetupHookKind::LoadMachineVariables,
+                },
+            );
+        } else {
+            self.push_error(
+                "SBP-202",
+                line,
+                raw,
+                format!("routine personnalisée CN,{num} non prise en charge explicitement en M5"),
+            );
         }
     }
 
@@ -457,7 +578,6 @@ impl Compiler {
     }
 
     fn compile_vs(&mut self, args: &[String], line: usize, raw: &str) {
-        // VS, move_xy, move_z, [move_a], [move_b], jog_xy, jog_z
         let Ok(m_xy) = self.eval_optional_arg(args, 0, line, raw) else {
             return;
         };
@@ -590,7 +710,8 @@ impl Compiler {
     }
 
     fn compile_arc(&mut self, args: &[String], line: usize, raw: &str) {
-        // CG, [diameter], end_x, end_y, center_i, center_j, [direction], [plunge]
+        // Real ShopBot/VCarve form: `CG, [diam], end_x, end_y, I, J, T, dir[, plunge]`
+        // Compact form:             `CG, [diam], end_x, end_y, I, J, dir[, plunge]`
         let cur = self.state.logical_position_mm;
         let Ok(end_x) = self.eval_optional_arg(args, 1, line, raw) else {
             return;
@@ -604,10 +725,19 @@ impl Compiler {
         let Ok(center_j) = self.eval_optional_arg(args, 4, line, raw) else {
             return;
         };
-        let Ok(dir) = self.eval_optional_arg(args, 5, line, raw) else {
+
+        let has_mode_flag = args.get(5).is_some_and(|s| {
+            s.eq_ignore_ascii_case("T")
+                || s.eq_ignore_ascii_case("O")
+                || s.eq_ignore_ascii_case("I")
+        });
+        let dir_idx = if has_mode_flag { 6 } else { 5 };
+        let plunge_idx = if has_mode_flag { 7 } else { 6 };
+
+        let Ok(dir) = self.eval_optional_arg(args, dir_idx, line, raw) else {
             return;
         };
-        let Ok(plunge) = self.eval_optional_arg(args, 6, line, raw) else {
+        let Ok(plunge) = self.eval_optional_arg(args, plunge_idx, line, raw) else {
             return;
         };
 
@@ -795,6 +925,7 @@ pub fn compile_sbp(
         source_sha256,
         plan_sha256,
         initial_state,
+        metadata_hints: compiler.hints,
         events: compiler.events,
         bounds_mm: compiler.bounds,
         warnings: compiler.warnings,
@@ -810,6 +941,9 @@ mod tests {
         include_str!("../../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
     const FIXTURE_INCHES: &str =
         include_str!("../../../tests/fixtures/sbp/synthetic/02-poche-pouces-relatif.sbp");
+    const REAL_CONTOUR_1: &str = include_str!("../../../tests/fixtures/sbp/atelier/contour-1.sbp");
+    const REAL_TR9: &str = include_str!("../../../tests/fixtures/sbp/atelier/tr9.sbp");
+    const REAL_TROPHEE: &str = include_str!("../../../tests/fixtures/sbp/atelier/trophee.sbp");
 
     #[test]
     fn metric_fixture_compiles_deterministically_with_exact_bounds_and_replay() {
@@ -828,9 +962,8 @@ mod tests {
 
         assert_eq!(plan_a.summary.pauses, 1);
         assert_eq!(plan_a.summary.arc_moves, 1);
-        assert_eq!(plan_a.summary.spindle_intents, 3); // TR + C6 + C7
+        assert_eq!(plan_a.summary.spindle_intents, 3);
 
-        // Reconstruct ProgramState right before the pause event
         let pause_idx = plan_a
             .events
             .iter()
@@ -847,12 +980,46 @@ mod tests {
     #[test]
     fn inch_and_relative_fixture_converts_to_mm_and_recognizes_setup_hooks() {
         let plan = compile_sbp("02-poche-pouces-relatif.sbp", FIXTURE_INCHES).expect("compile");
-        assert_eq!(plan.summary.setup_hooks, 2); // C3 + C2
-        assert_eq!(plan.summary.output_intents, 2); // SO,2,1 and SO,2,0
+        assert_eq!(plan.summary.setup_hooks, 2);
+        assert_eq!(plan.summary.output_intents, 2);
 
         let bounds = plan.bounds_mm.expect("bounds");
-        assert!((bounds.max.x - 50.8).abs() < 1e-6); // 2 inches = 50.8 mm
-        assert!((bounds.min.z - (-6.35)).abs() < 1e-6); // -0.25 inch = -6.35 mm
+        assert!((bounds.max.x - 50.8).abs() < 1e-6);
+        assert!((bounds.min.z - (-6.35)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_workshop_vcarve_files_compile_cleanly_and_extract_z_surface_hints() {
+        let contour = compile_sbp("contour-1.sbp", REAL_CONTOUR_1).expect("contour-1 compiles");
+        assert_eq!(
+            contour.metadata_hints.declared_z_surface,
+            Some(ZReferenceSurface::StockTop)
+        );
+        assert_eq!(contour.metadata_hints.declared_safe_z_mm, Some(6.0));
+        assert_eq!(
+            contour.metadata_hints.declared_material_thickness_mm,
+            Some(10.0)
+        );
+        assert_eq!(contour.metadata_hints.declared_tool_number, Some(1));
+        assert!(contour.warnings.is_empty());
+
+        let tr9 = compile_sbp("tr9.sbp", REAL_TR9).expect("tr9 compiles");
+        assert_eq!(
+            tr9.metadata_hints.declared_z_surface,
+            Some(ZReferenceSurface::Spoilboard)
+        );
+        assert_eq!(tr9.metadata_hints.declared_safe_z_mm, Some(24.0));
+        assert!(tr9.summary.arc_moves > 10, "TR9 must contain CG arcs");
+        assert!(tr9.warnings.is_empty());
+
+        let trophee = compile_sbp("trophee.sbp", REAL_TROPHEE).expect("trophee compiles");
+        assert_eq!(
+            trophee.metadata_hints.declared_z_surface,
+            Some(ZReferenceSurface::StockTop)
+        );
+        let bounds = trophee.bounds_mm.expect("trophee bounds");
+        assert!((bounds.min.z - (-19.200_001)).abs() < 1e-4);
+        assert!(trophee.warnings.is_empty());
     }
 
     #[test]

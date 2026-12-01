@@ -160,12 +160,14 @@ foreach ($root in $CandidateDataDirs) {
     $safeRootName = ($root -replace "[:\\ ]+", "_").Trim("_")
     $subOut = Join-Path $CfgDir $safeRootName
 
-    Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
-        ($AllowedTextExt -contains $_.Extension.ToLower()) -or
-        ($_.Extension.ToLower() -eq ".sbp" -and (
-            $_.FullName -match "\\SbParts\\" -or
-            $_.Name -match "^(C\d+|Custom\d+|MTC|my_).*\.sbp$"
-        ))
+    Get-ChildItem -Path $root -Recurse -ErrorAction SilentlyContinue | Where-Object {
+        (-not $_.PSIsContainer) -and (
+            ($AllowedTextExt -contains $_.Extension.ToLower()) -or
+            ($_.Extension.ToLower() -eq ".sbp" -and (
+                $_.FullName -match "\\SbParts\\" -or
+                $_.Name -match "^(C\d+|Custom\d+|MTC|my_).*\.sbp$"
+            ))
+        )
     } | ForEach-Object {
         $rel = $_.FullName.Substring($root.Length).TrimStart("\")
         $target = Join-Path $subOut $rel

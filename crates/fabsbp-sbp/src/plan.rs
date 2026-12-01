@@ -1,11 +1,13 @@
 //! Semantic `ExecutionPlan` model, deterministic hashing, and logical state replay.
 
-use fabsbp_core::{DistanceMode, EventId, LengthUnit, Point3Mm, ProgramState, SourceSpan};
+use fabsbp_core::{
+    DistanceMode, EventId, LengthUnit, Point3Mm, ProgramState, SourceSpan, ZReferenceSurface,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Compiler schema version included in the deterministic plan hash.
-pub const SBP_COMPILER_VERSION: &str = "fabsbp-sbp-0.1";
+pub const SBP_COMPILER_VERSION: &str = "fabsbp-sbp-0.2";
 
 /// Structured spindle intent extracted from OpenSBP (`TR`, `C6`, `C7`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,7 +18,7 @@ pub enum SpindleIntent {
     Stop,
 }
 
-/// Structured workshop setup hook recognized from standard ShopBot `C*` calls.
+/// Structured workshop setup hook recognized from standard ShopBot `C*` / `CN` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupHookKind {
@@ -24,6 +26,10 @@ pub enum SetupHookKind {
     AutoZeroZPlate,
     /// `C3` — XY proximity-switch homing intent.
     HomeXySwitches,
+    /// `C9` — Manual tool-change / tool verification intent (`&Tool`).
+    ToolChangeCheck,
+    /// `CN, 90` — Load machine variables reference (`Custom90.sbc`).
+    LoadMachineVariables,
 }
 
 /// Typed semantic events emitted into an `ExecutionPlan`.
@@ -33,12 +39,19 @@ pub enum ExecutionEventKind {
     SetUnit {
         unit: LengthUnit,
     },
+    AssertUnit {
+        expected: LengthUnit,
+    },
     SetDistanceMode {
         mode: DistanceMode,
     },
     SetVariable {
         name: String,
         value: f64,
+    },
+    SetMetadata {
+        key: String,
+        value: String,
     },
     SetSpeeds {
         move_xy_mm_min: Option<f64>,
@@ -111,6 +124,19 @@ pub struct CompileWarning {
     pub message: String,
 }
 
+/// Declared setup hints extracted from standard OpenSBP post-processor headers
+/// (e.g. VCarve `&PWZorigin`, `&PWSafeZ`, `&PWMaterial`, `&Tool`).
+///
+/// These hints describe job intent only; they NEVER prove physical setup state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobMetadataHints {
+    pub declared_unit: Option<LengthUnit>,
+    pub declared_z_surface: Option<ZReferenceSurface>,
+    pub declared_safe_z_mm: Option<f64>,
+    pub declared_material_thickness_mm: Option<f64>,
+    pub declared_tool_number: Option<u32>,
+}
+
 /// Aggregate counters useful for CLI inspection and UI pre-run summaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSummary {
@@ -132,6 +158,7 @@ pub struct ExecutionPlan {
     pub source_sha256: String,
     pub plan_sha256: String,
     pub initial_state: ProgramState,
+    pub metadata_hints: JobMetadataHints,
     pub events: Vec<ExecutionEvent>,
     pub bounds_mm: Option<BoundingBox3Mm>,
     pub warnings: Vec<CompileWarning>,
@@ -145,7 +172,8 @@ impl ExecutionPlan {
     /// deterministic recovery state reconstruction.
     pub fn apply_event_to_program_state(state: &mut ProgramState, kind: &ExecutionEventKind) {
         match kind {
-            ExecutionEventKind::SetUnit { unit } => state.unit = *unit,
+            ExecutionEventKind::SetUnit { unit }
+            | ExecutionEventKind::AssertUnit { expected: unit } => state.unit = *unit,
             ExecutionEventKind::SetDistanceMode { mode } => state.distance_mode = *mode,
             ExecutionEventKind::SetVariable { name, value } => {
                 state.variables.insert(name.clone(), *value);
@@ -182,7 +210,8 @@ impl ExecutionPlan {
             ExecutionEventKind::OutputIntent { output, active } => {
                 state.logical_outputs.insert(*output, *active);
             }
-            ExecutionEventKind::ProgrammedPause { .. }
+            ExecutionEventKind::SetMetadata { .. }
+            | ExecutionEventKind::ProgrammedPause { .. }
             | ExecutionEventKind::SetupHookIntent { .. }
             | ExecutionEventKind::ProgramEnd => {}
         }

@@ -1,55 +1,60 @@
-# Profil témoin FabSBP — ShopBot PRS (~2011) atelier
+# Profil atelier FabSBP — ShopBot PRS Standard 96×48 (`PRSS052016I2SCB04414`)
 #
-# Toutes les valeurs non encore mesurées ou relevées sur la machine portent
-# explicitement `status = "placeholder"` et empêchent toute promotion du profil
-# vers `software_validated` ou `physically_validated` avant les relevés M1 (R-002).
+# Mis à jour avec les relevés M1 du 2026-12-01 (photos armoire/broche/moteurs,
+# `shopbot.ini`, `my_variables.sbc`, `MTCon.sbp` et mesure utilisateur platine Z).
+# Les valeurs non encore confirmées physiquement restent explicitement en
+# `status = "placeholder"` et empêchent toute promotion prématurée du cycle de vie.
 
 format_version = 1
 id = "shopbot-prs-atelier"
-name = "ShopBot PRS — Atelier (~2011)"
-revision = 1
+name = "ShopBot PRS Standard 96×48 — Atelier"
+revision = 2
 
 [lifecycle]
 stage = "draft"
 
 [capabilities]
-controller_family = "shopbot-v2xx"
+controller_family = "shopbot-v2xx-fw222-cp210x"
 
 [capabilities.envelope_mm]
-x_max_mm = { status = "placeholder", value = 2440.0, note = "À confirmer sur table et réglages SB3 en M1" }
-y_max_mm = { status = "placeholder", value = 1220.0, note = "À confirmer sur table et réglages SB3 en M1" }
-z_travel_mm = { status = "placeholder", value = 150.0, note = "À confirmer sur table et réglages SB3 en M1" }
+x_max_mm = { status = "confirmed", value = 2438.4 }
+y_max_mm = { status = "confirmed", value = 1219.2 }
+z_travel_mm = { status = "confirmed", value = 152.4 }
 
 [capabilities.motion_limits]
-max_cut_feed_xy = { status = "placeholder", value = 6000.0, note = "Plafond prudent provisoire (mm/min), à relever dans SB3" }
-max_cut_feed_z = { status = "placeholder", value = 1800.0, note = "Plafond prudent provisoire (mm/min), à relever dans SB3" }
-max_jog_xy = { status = "placeholder", value = 9000.0, note = "Plafond prudent provisoire (mm/min), à relever dans SB3" }
-max_jog_z = { status = "placeholder", value = 2400.0, note = "Plafond prudent provisoire (mm/min), à relever dans SB3" }
+max_cut_feed_xy = { status = "placeholder", value = 6000.0, note = "Fichiers VCarve observés jusqu'à 5976 mm/min (MS,99.6) ; plafond maximal sûr à confirmer en M12/M16" }
+max_cut_feed_z = { status = "placeholder", value = 1800.0, note = "Fichiers VCarve observés jusqu'à 1794 mm/min (MS,..,29.9) ; plafond maximal sûr à confirmer" }
+max_jog_xy = { status = "confirmed", value = 9144.0 }
+max_jog_z = { status = "confirmed", value = 4572.0 }
 
 [capabilities.spindle]
+# Électrobroche HSD AT/MT 1073-070 (220V, 300Hz, 1.7 kW, 18000 tr/min, refroidissement air)
+# Marche/arrêt via OUTPUT 1 (MTCon/MTCoff) + liaison USB dédiée SpindleControl (COM7) à qualifier en M2.
 kind = "vfd"
-min_rpm = { status = "placeholder", value = 6000, note = "À confirmer sur plaque et variateur VFD en M1" }
-max_rpm = { status = "placeholder", value = 18000, note = "À confirmer sur plaque et variateur VFD en M1" }
-warmup_seconds = 0
-speed_controlled_by_software = false
-start_output_pin = { status = "placeholder", value = 1, note = "Numéro de sortie broche à confirmer dans SB3 / C6-C7" }
+min_rpm = { status = "placeholder", value = 6000, note = "Vitesse minimale de sécurité de l'électrobroche HSD/VFD à vérifier sur le variateur" }
+max_rpm = { status = "confirmed", value = 18000 }
+warmup_seconds = 2
+speed_controlled_by_software = true
+start_output_pin = { status = "confirmed", value = 1 }
 
 [workshop.homing]
-# Déclaré par l'utilisateur : capteurs de fin de course présents sur XY uniquement (pas sur Z).
+# Confirmé par photo PCB + shopbot.ini (VN=2 NC) + my_variables.sbc (&my_hasProx=1, &my_hasZProx=0) :
+# capteurs de proximité NC sur X (IN2) et Y (IN3) uniquement, aucun capteur haut sur Z.
 x_has_switch = true
 y_has_switch = true
 z_has_switch = false
-x_input_pin = { status = "placeholder", value = 2, note = "Numéro d'entrée fin de course X à confirmer en M1" }
-y_input_pin = { status = "placeholder", value = 3, note = "Numéro d'entrée fin de course Y à confirmer en M1" }
+x_input_pin = { status = "confirmed", value = 2 }
+y_input_pin = { status = "confirmed", value = 3 }
 
 [workshop.z_plate]
+# Confirmé par photo PCB (1/ZZ) + my_variables.sbc (&my_ZzeroInput=1, &my_ZzeroThickness=3.2) + accord utilisateur.
 enabled = true
-thickness_mm = { status = "placeholder", value = 3.0, note = "Épaisseur réelle à mesurer au pied à coulisse en M1" }
-input_pin = { status = "placeholder", value = 1, note = "Numéro d'entrée platine Z à confirmer dans C2.sbp / SB3" }
-approach_feed_mm_min = { status = "placeholder", value = 300.0, note = "Vitesse d'approche prudente à valider en M12.2" }
+thickness_mm = { status = "confirmed", value = 3.2 }
+input_pin = { status = "confirmed", value = 1 }
+approach_feed_mm_min = { status = "placeholder", value = 300.0, note = "Vitesse d'approche prudente à valider lors de la qualification palpage Z (M12.2)" }
 
 [workshop.dust_extraction]
-# Asservissement prévu prochainement sur entrée/sortie du contrôleur ; désactivé tant que non câblé.
+# Asservissement prévu prochainement sur entrée/sortie libre du contrôleur ; désactivé tant que non câblé.
 wired = false
 mode = "manual"
 spinup_delay_seconds = 3
