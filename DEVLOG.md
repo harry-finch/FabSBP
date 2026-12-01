@@ -106,3 +106,28 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucune capture USB (`USBPcap` / `Wireshark`) lancée (réservée à `M2` / `R-003` après approbation humaine explicite).
 - Aucun `git push` exécuté sans accord explicite de l’utilisateur.
+
+
+## 2026-12-01 — Validation `M1`/`M5`/`M7A`, publication `origin` et lancement parallèle `M2` + `M7B`
+
+### Entrées
+
+- Validation explicite par l’utilisateur de `M1` (`R-002` / `A-009`), `M7A` (`R-009` / `A-007`) et `M5` (`R-006` / `A-008`), autorisation de pousser `research/v2xx-protocol` vers `origin`, et feu vert pour engager en parallèle `M2` (`R-003`, `LEVEL 1 — PASSIVE OBSERVATION`) et `M7B` (`R-027`, maquette interactive hors ligne).
+
+### Choix
+
+- **Clôture et publication** : `R-002`, `R-006` et `R-009` passés à `livree` ; branche `research/v2xx-protocol` poussée sur `origin` (`ab696ca`).
+- **Ouverture `M2` (`R-003`, `LEVEL 1`)** : rédaction de [docs/protocol/CAPTURE_PROTOCOL.md](docs/protocol/CAPTURE_PROTOCOL.md) ciblé Windows 7 Pro 64-bit (`USBPcap` v1.5.4.0 seul via `USBPcapCMD.exe`, compatible Win7 sans Wireshark 4.x), création du kit [docs/protocol/collecte-m2/](docs/protocol/collecte-m2/README.md) avec [JOURNAL_CAPTURES_M2.md](docs/protocol/collecte-m2/JOURNAL_CAPTURES_M2.md) et fichier témoin en l’air sans broche [test-air-m2.sbp](docs/protocol/collecte-m2/test-air-m2.sbp) (`X=[0, 40]`, `Y=[0, 40]`, `Z=[10, 20] mm`, 0 commande `SO`/`TR`), exclusion de `docs/protocol/collecte-m2/captures/` dans `.gitignore`, et création de l’action `A-010`.
+- **Ouverture `M7B` (`R-027`, hors ligne)** : diagnostic des 5 frictions cognitives dans [docs/UX_ARCHITECTURE.md](docs/UX_ARCHITECTURE.md), initialisation de `ui/` sur le starter `fab-design-system` (`Svelte 5 + Vite + TypeScript`, identité `#38BDF8` / `#0284C7`, logo portique [ui/public/logo.svg](ui/public/logo.svg), `@lucasmarkes/hairline` installé), implémentation d’un comparateur interactif en direct des **2 variantes d’agencement** (**Variante A · Cockpit 3 colonnes Fab** vs **Variante B · Pupitre panoramique + bandeau fixe**) avec thèmes sombre/clair, FR/EN, `mm`/`pouces`, `tabular-nums`, garde-fous `controller-ux-ui` (`Pause`/`Stop` `40 px`, `Espace` = Pause uniquement, `window.blur`), enregistrement de la cible `[[test]]` et du `logo` dans [roadmap/projet.toml](roadmap/projet.toml), et création de l’action `A-011`.
+
+### Vérification
+
+- `cargo run -p fabsbp-cli -- sbp inspect docs/protocol/collecte-m2/test-air-m2.sbp` : 16 événements, `broche=0, sorties=0`, `Z=[10, 20] mm`.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` : 18/18 verts.
+- `cd ui && npm run check && npm run build` : 0 erreur, 0 avertissement Svelte/a11y, bundle construit en 1,20 s.
+- `fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conforme, 0 avertissement.
+
+### Non fait
+
+- Les captures `.pcapng` `M2` attendent la séance atelier sur le PC Windows 7 (`A-010`).
+- Les 7 scénarios complets et les 4 schémas techniques vectoriels de `M7B` attendent le choix entre **Variante A** et **Variante B** (`A-011`).

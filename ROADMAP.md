@@ -51,6 +51,11 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 21. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
 
+## Actions à faire
+
+- [ ] [A-010](roadmap/actions/A-010-realiser-les-captures-usbpcap-passives-m2-com6.md) Réaliser les captures USBPcap passives M2 (COM6/COM7) sous SB3 et remplir le journal (fournir, R-003)
+- [ ] [A-011](roadmap/actions/A-011-choisir-l-agencement-du-poste-de-conduite-m7b.md) Choisir l'agencement du poste de conduite M7B (Variante A vs Variante B) (decider, R-027)
+
 ## Livré
 
 ### M0 : Socle du dépôt et plan de recherche

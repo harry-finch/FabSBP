@@ -1,0 +1,387 @@
+/* FabSBP — jetons de design de l'écosystème Fab (skill fab-design-system).
+   Thème sombre de référence : surfaces neutres, couleur réservée à l'état et
+   à l'action. Thème clair (`data-theme="light"` sur <html>) avec la même
+   hiérarchie et contraste WCAG AA ≥ 4,5:1.
+   Aucune couleur en dur dans les composants : tout passe par ces jetons. */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces : du plus sombre au plus clair. */
+  --bg-chrome: #181818;
+  --bg-workspace: #1c1c1c;
+  --bg-panel: #232323;
+  --bg-elevated: #2b2b2b;
+  --bg-control: #161616;
+  --bg-hover: #2f2f2f;
+  --bg-pressed: #363636;
+  --bg-selected: rgb(75 156 245 / 0.16);
+
+  --border: #343434;
+  --border-strong: #444;
+  --divider: #2c2c2c;
+
+  --text-primary: #e8e8e8;
+  --text-secondary: #ababab;
+  --text-muted: #7d7d7d;
+  --text-section: #9a9a9a;
+  --text-disabled: #555;
+  --on-accent: #fff;
+
+  /* Sémantique. */
+  --accent: #4b9cf5;
+  --accent-hover: #63abf7;
+  --accent-text: #8cc0ff;
+  --success: #3fb67a;
+  --warning: #e8a33c;
+  --danger: #ef5b5b;
+  --danger-text: #ffb4b4;
+  --info: #4fc3d9;
+  --warning-tint: rgb(232 163 60 / 0.12);
+  --warning-border: rgb(232 163 60 / 0.42);
+  --danger-tint: rgb(239 91 91 / 0.14);
+  --danger-border: rgb(239 91 91 / 0.46);
+  --info-tint: rgb(79 195 217 / 0.12);
+  --accent-tint: rgb(75 156 245 / 0.14);
+  --success-tint: rgb(63 182 122 / 0.14);
+  --success-border: rgb(63 182 122 / 0.42);
+  --neutral-tint: rgb(255 255 255 / 0.05);
+
+  /* Identité FabSBP (logo, liseré 2 px) : jamais pour un état. */
+  --identity: #38bdf8;
+
+  /* Rails : sélecteurs segmentés et jauges. */
+  --segment-track: #161616;
+  --track: #161616;
+
+  /* Illustrations au trait (Hairline). */
+  --hairline-plate: var(--bg-workspace);
+  --hairline-hi: var(--text-primary);
+
+  /* Jetons du domaine FabSBP (canevas CNC, trajets, îlot d'arrêt). */
+  --canvas-bg: #171717;
+  --canvas-table: #1f1f1f;
+  --canvas-grid: rgb(255 255 255 / 0.055);
+  --canvas-axis: rgb(255 255 255 / 0.16);
+  --canvas-stock: rgb(75 156 245 / 0.08);
+  --canvas-stock-border: rgb(75 156 245 / 0.42);
+  --path-planned: #6f8aa8;
+  --path-done: #3fb67a;
+  --path-rapid: #8a7a5c;
+  --tool-measured: #4b9cf5;
+  --tool-estimated: #e8a33c;
+  --origin-machine: #9aa5b1;
+  --origin-work: #4fc3d9;
+
+  /* Commandes d'arrêt asymétriques (contraste élevé ≥ 4,5:1). */
+  --pause-bg: #7a4c0e;
+  --pause-hover: #945d12;
+  --pause-border: #c98628;
+  --pause-text: #fff7e6;
+  --stop-bg: #9f2026;
+  --stop-hover: #b8262d;
+  --stop-border: #ef5b5b;
+  --stop-text: #ffffff;
+
+  /* Fenêtres et infobulles. */
+  --backdrop: rgb(0 0 0 / 0.5);
+  --tooltip-bg: #383838;
+  --tooltip-text: #ececec;
+  --tooltip-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
+  --scrollbar: #3a3a3a;
+  --swatch-edge: rgb(0 0 0 / 0.25);
+
+  /* Rythme 4 / 8 / 12 / 16 / 24. */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --control-h: 28px;
+  --safety-h: 40px;
+  --radius: 4px;
+  --radius-lg: 6px;
+
+  --font: 'Inter Variable', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --fs-xs: 10.5px;
+  --fs-sm: 11.5px;
+  --fs-md: 12.5px;
+  --fs-lg: 14px;
+
+  --shadow-pop: 0 8px 28px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.05);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-chrome: #e6e6e6;
+  --bg-workspace: #f0f0f0;
+  --bg-panel: #f8f8f8;
+  --bg-elevated: #ffffff;
+  --bg-control: #ffffff;
+  --bg-hover: #e3e3e3;
+  --bg-pressed: #d6d6d6;
+  --bg-selected: rgb(20 115 230 / 0.12);
+
+  --border: #d0d0d0;
+  --border-strong: #b3b3b3;
+  --divider: #dedede;
+
+  --text-primary: #1e1e1e;
+  --text-secondary: #474747;
+  --text-muted: #636363;
+  --text-section: #595959;
+  --text-disabled: #a3a3a3;
+  --on-accent: #fff;
+
+  --accent: #1473e6;
+  --accent-hover: #0d66d0;
+  --accent-text: #0a5bc2;
+  --success: #0e7350;
+  --warning: #975200;
+  --danger: #bb1f28;
+  --danger-text: #a1141b;
+  --info: #096a7e;
+  --warning-tint: rgb(203 116 0 / 0.12);
+  --warning-border: rgb(151 82 0 / 0.4);
+  --danger-tint: rgb(201 37 45 / 0.09);
+  --danger-border: rgb(187 31 40 / 0.42);
+  --info-tint: rgb(11 116 137 / 0.09);
+  --accent-tint: rgb(20 115 230 / 0.1);
+  --success-tint: rgb(18 128 92 / 0.1);
+  --success-border: rgb(18 128 92 / 0.45);
+  --neutral-tint: rgb(0 0 0 / 0.05);
+
+  --identity: #0284c7;
+
+  --segment-track: #e3e3e3;
+  --track: #e0e0e0;
+
+  /* Jetons du domaine FabSBP (thème clair). */
+  --canvas-bg: #e9ecef;
+  --canvas-table: #f7f8fa;
+  --canvas-grid: rgb(0 0 0 / 0.06);
+  --canvas-axis: rgb(0 0 0 / 0.22);
+  --canvas-stock: rgb(20 115 230 / 0.08);
+  --canvas-stock-border: rgb(20 115 230 / 0.5);
+  --path-planned: #47607a;
+  --path-done: #0e7350;
+  --path-rapid: #8a6428;
+  --tool-measured: #1473e6;
+  --tool-estimated: #975200;
+  --origin-machine: #475569;
+  --origin-work: #096a7e;
+
+  --pause-bg: #a35a00;
+  --pause-hover: #8a4b00;
+  --pause-border: #8a4b00;
+  --pause-text: #ffffff;
+  --stop-bg: #b81d25;
+  --stop-hover: #99171e;
+  --stop-border: #99171e;
+  --stop-text: #ffffff;
+
+  --backdrop: rgb(0 0 0 / 0.28);
+  --tooltip-bg: #2b2b2b;
+  --tooltip-text: #f2f2f2;
+  --tooltip-shadow: 0 6px 20px rgb(0 0 0 / 0.25);
+  --scrollbar: #c2c2c2;
+  --swatch-edge: rgb(0 0 0 / 0.18);
+
+  --shadow-pop: 0 8px 28px rgb(0 0 0 / 0.16), 0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg-chrome);
+  color: var(--text-primary);
+  font-family: var(--font);
+  font-size: var(--fs-md);
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: 'cv11', 'ss01';
+  overflow: hidden;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+a {
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@supports (color: color-mix(in srgb, red, blue)) {
+  [data-hairline],
+  .linework {
+    --hairline-edge: color-mix(in srgb, var(--hairline-hi) 40%, var(--hairline-plate));
+    --hairline-mid: color-mix(in srgb, var(--hairline-hi) 26%, var(--hairline-plate));
+    --hairline-lo: color-mix(in srgb, var(--hairline-hi) 15%, var(--hairline-plate));
+  }
+}
+
+.input {
+  height: var(--control-h);
+  background: var(--bg-control);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 var(--s2);
+  min-width: 0;
+}
+
+.input:hover {
+  border-color: var(--border-strong);
+}
+
+.input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-h);
+  padding: 0 var(--s3);
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.btn:active:not(:disabled) {
+  background: var(--bg-pressed);
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn.quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  padding: 0 var(--s2);
+}
+
+.btn.quiet:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.btn.icon {
+  width: var(--control-h);
+  padding: 0;
+}
+
+.btn.safety-pause {
+  height: var(--safety-h);
+  padding: 0 var(--s4);
+  background: var(--pause-bg);
+  border-color: var(--pause-border);
+  color: var(--pause-text);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.btn.safety-pause:hover:not(:disabled) {
+  background: var(--pause-hover);
+}
+
+.btn.safety-stop {
+  height: var(--safety-h);
+  padding: 0 var(--s4);
+  background: var(--stop-bg);
+  border-color: var(--stop-border);
+  color: var(--stop-text);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.btn.safety-stop:hover:not(:disabled) {
+  background: var(--stop-hover);
+}
+
+.btn.safety-start {
+  height: var(--safety-h);
+  padding: 0 var(--s4);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

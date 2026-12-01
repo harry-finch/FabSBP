@@ -2,10 +2,21 @@ format = 1
 nom = "FabSBP"
 resume = "Pilotage ShopBot, exécution OpenSBP et reprise après interruption"
 identite = "#38BDF8"
+logo = "ui/public/logo.svg"
 type = "logiciel"
 figure = "gantry"
 equerre = "2026-11-29"
 agent = "agy"
+
+[[test]]
+type = "url"
+titre = "Maquette UX/UI (M7B)"
+url = "http://localhost:5173"
+commande = "npm run dev"
+dossier = "ui"
+
+[tailles]
+recuperable = ["target", "ui/node_modules", "ui/dist"]
 
 [[jalons]]
 id = "M0"
