@@ -16,20 +16,20 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Calculer la progression à partir du plan d’exécution, la durée prévue, le temps restant et la chronologie exploitable par l’interface.
 4. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
    Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
-5. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Idée · jalon M8
-   Tester le cycle complet d’exécution et le harnais CLI supervisé sur le contrôleur simulé en consommant les contrats de profil et de préparation.
-6. **[R-014 M10 — Premiers essais réels sans mouvement via CLI supervisé](roadmap/items/R-014-m10-premiers-essais-reels-sans-mouvement.md)** · Idée · jalon M10
-   Exécuter depuis macOS, via le harnais CLI supervisé, uniquement les interactions sans mouvement dont le protocole et la sécurité sont établis.
-7. **[R-015 M11 — Premier mouvement d’axe contraint via CLI supervisé](roadmap/items/R-015-m11-premier-mouvement-d-axe-contraint.md)** · Idée · jalon M11
-   Réaliser depuis macOS le premier mouvement FabSBP minime et lent sur un axe, selon un protocole approuvé et supervisé.
-8. **[R-011 M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Idée · jalon M9
-   Intégrer dans Tauri v2 la maquette Svelte 5 validée en M7B et remplacer le simulateur d’états par la liaison IPC vers le démon isolé.
-9. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · Idée · jalon M9
-   Afficher coordonnées, confiance, aperçu outil/origines, progression et panneaux pause/reprise/avance sur faux matériel.
-10. **[R-025 M9.3 — Assistant initial et inspecteur de profil machine](roadmap/items/R-025-m9-3-assistant-initial-et-inspecteur-de-profil.md)** · Idée · jalon M9
-   Guider la création initiale d’un MachineProfile et fournir son inspecteur compact ainsi que le résumé de préparation.
-11. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Idée · jalon M9A
-   Exécuter sur faux matériel les actions structurées de préparation et de fin de tâche issues du profil.
+5. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Spécifiée · jalon M8
+   Tester le cycle complet d’exécution et le harnais CLI supervisé sur le contrôleur simulé en consommant les contrats de profil, journal et chronologie.
+6. **[R-014 M10 — Premiers essais réels sans mouvement via CLI supervisé](roadmap/items/R-014-m10-premiers-essais-reels-sans-mouvement.md)** · Spécifiée · jalon M10
+   Exécuter depuis macOS, via le harnais CLI supervisé, des écritures contrôlées sans mouvement ni relais (0xF9, 0x81 avec restauration, et consigne RPM COM7 broche coupée).
+7. **[R-015 M11 — Premier mouvement d’axe contraint via CLI supervisé](roadmap/items/R-015-m11-premier-mouvement-d-axe-contraint.md)** · Spécifiée · jalon M11
+   Réaliser depuis macOS les premiers mouvements FabSBP lents et bornés (1 à 5 mm max à <= 10 mm/s) séparément sur X, Y et Z, avec mesure physique et test d’arrêt contrôlé.
+8. **[R-011 M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Spécifiée · jalon M9
+   Encapsuler dans Tauri v2 la maquette Svelte 5 validée en M7B et la relier par socket Unix NDJSON au processus fabsbp-daemon lancé automatiquement.
+9. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · Spécifiée · jalon M9
+   Brancher le poste de conduite complet (coordonnées, confiance, aperçu trajectoire réel, ETA, pause/reprise/avance et diagnostics) sur le démon en faux matériel.
+10. **[R-025 M9.3 — Assistant initial et inspecteur de profil machine](roadmap/items/R-025-m9-3-assistant-initial-et-inspecteur-de-profil.md)** · Spécifiée · jalon M9
+   Guider la création et la modification d’un MachineProfile TOML dans l’app bureau sans formulaire intimidant, avec schémas techniques et résumé de préparation.
+11. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Spécifiée · jalon M9A
+   Exécuter pas à pas sur faux matériel les séquences structurées de préparation avant tâche et de dégagement/stationnement après tâche issues du profil.
 12. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
    Ajouter le jogging manuel borné en vitesse, l’arrêt contrôlé et l’établissement explicite manuel de l’origine XY et de la référence Z.
 13. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12

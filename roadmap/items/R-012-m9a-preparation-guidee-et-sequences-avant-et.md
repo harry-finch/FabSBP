@@ -1,19 +1,40 @@
 ---
 id: R-012
 titre: "M9A — Préparation guidée et séquences avant et après tâche"
-resume: "Exécuter sur faux matériel les actions structurées de préparation et de fin de tâche issues du profil."
-statut: idee
+resume: "Exécuter pas à pas sur faux matériel les séquences structurées de préparation avant tâche et de dégagement/stationnement après tâche issues du profil."
+statut: specifiee
 jalon: M9A
 cree: 2026-11-29
-maj: 2026-11-29
+maj: 2026-12-01
 livree:
 ---
-## Cadrage et prérequis
+## But
 
-- Modéliser et exécuter sur faux matériel les étapes structurées de préparation et de fin de tâche issues du profil : référencement XY, origine travail XY, référence Z, vérifications outil/bridage/aspiration, confirmations opérateur, dégagement et stationnement, avec leur niveau d’autorité requis.
-- Accompagner les étapes spatialement critiques de schémas explicites (`fab-technical-diagram` en mode `comparison` / `process` : origine XY coin vs butée fixe, référence Z dessus brut vs martyr, mise en place de la platine Z) et d’une ergonomie pas-à-pas fluide (`ux-modern-expert`, `controller-ux-ui`).
-- Prévoir un éditeur visuel de séquences cohérent ; les étapes marquées satisfaites dépendent toujours de la confiance réelle dans `MachineState`. Journaliser les transitions ; garder les scripts OpenSBP avancés désactivés et inexécutables. Aucune écriture de sortie ni mouvement réel.
+Supprimer les oublis coûteux avant et après usinage (oubli de la platine Z, mauvais Z0 brut vs martyr, fraise non vérifiée, bridage ou aspiration oubliés, dégagement final incomplet) en guidant l’opérateur dans une checklist active et visuelle dont chaque étape s’appuie sur la vraie confiance machine (`MachineState`) plutôt que sur des cases cochées aveuglément.
 
-## Source et état
+## Inclus
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M9A. Élément en statut `idee`.
+- Modèle et exécution sur faux matériel des séquences structurées **avant tâche** (référencement XY si requis, origine travail XY, référence Z + choix `Dessus du brut` / `Plateau / martyr`, vérification outil/bridage/aspiration, confirmations opérateur) et **après tâche** (arrêt broche, remontée `SafeZ`, stationnement parcage, arrêt aspiration).
+- Parcours pas-à-pas dans le poste de conduite accompagné de schémas explicites (`fab-technical-diagram` : origine XY, Z dessus brut vs martyr, pose et retrait de la platine Z `3,2 mm`).
+- Couplage strict à `MachineState` : une étape « Z0 prêt » ou « XY référencé » ne peut jamais être validée tant que le démon ne confirme pas la confiance correspondante ; un changement d’outil invalide automatiquement l’étape Z0 seule sans effacer l’origine XY.
+- Éditeur visuel simple pour activer/réordonner les étapes structurées autorisées dans le profil (avec niveau d’autorité requis affiché sur chaque étape) et journalisation de chaque transition dans `fabsbp-journal`.
+
+## Hors périmètre
+
+- **Les scripts OpenSBP personnalisés arbitraires** restent désactivés et inexécutables (seules les actions structurées typées sont autorisées).
+- Aucune exécution sur machine réelle ni commande de sortie physique en `M9A` (tout tourne sur `FakeV2xxController` ; le réel commence en `M12`–`M15`).
+
+## Dépendances
+
+- `R-011` (`M9.1`), `R-024` (`M9.2`), `R-025` (`M9.3`), `R-009` (`M7A`) et `R-010` (`M8`).
+
+## Critères d'acceptation
+
+- Il est impossible de démarrer une tâche simulée tant qu’une étape obligatoire de la séquence avant tâche reste insatisfaite ou en discordance (ex. Z0 sur `StockTop` pour un fichier `tr9.sbp` déclaré `Spoilboard`).
+- Simuler un changement d’outil invalide immédiatement l’étape de référence Z dans le parcours guidé tout en préservant la confiance XY.
+- Chaque étape accomplie ou invalidée apparaît dans le journal d’exécution avec son horodatage, et la séquence après tâche exécute dans l’ordre dégagement Z puis parcage simulé.
+- `npm run check`, `npm run build` et `cargo test --workspace` passent sans erreur.
+
+## Vérifications de l'utilisateur
+
+- Dérouler un cycle complet de préparation avant tâche et de fin de tâche sur faux matériel (y compris une discordance Z0 brut/martyr et un changement d’outil simulé) et vérifier que le parcours est fluide et rassurant pour l’atelier.
