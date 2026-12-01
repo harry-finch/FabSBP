@@ -1,13 +1,19 @@
-//! Transport and V2xx controller protocol boundary.
+//! Transport, ShopBot V2xx (`COM6`, fw `222`) wire codec, `SpindleControl` (`COM7`)
+//! Modbus RTU codec, offline `USBPcap` replay verifier, and deterministic fake
+//! controller (`M3.2` / `R-004`).
 //!
-//! Currently restricted to `LEVEL 0 — OFFLINE ONLY`. No USB/serial port is
-//! opened and no wire format is assumed until `M2` captures and `M3.2` replay
-//! tooling establish verified evidence.
+//! Strictly `LEVEL 0 — OFFLINE ONLY` in this crate until `M4.1` (`R-005`) adds
+//! an explicitly gated read-only live transport.
+
+pub mod fake;
+pub mod pcap;
+pub mod spindle_modbus;
+pub mod v2xx;
 
 use fabsbp_core::HardwareAuthorityLevel;
 use thiserror::Error;
 
-/// Errors produced by the protocol/transport boundary.
+/// Errors produced by the protocol, replay, and fake-controller boundary.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error(
@@ -17,8 +23,34 @@ pub enum ProtocolError {
         active: HardwareAuthorityLevel,
         required: HardwareAuthorityLevel,
     },
-    #[error("aucun pilote matériel V2xx n'est actif avant la validation protocole M2-M4")]
+    #[error("aucun pilote matériel USB réel n'est déverrouillé à ce jalon")]
     DriverNotUnlocked,
+    #[error("longueur de trame invalide ({context}) : attendu {expected}, reçu {actual}")]
+    InvalidFrameLength {
+        context: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("opcode contrôleur inconnu : 0x{0:02X}")]
+    UnknownOpcode(u8),
+    #[error("somme de contrôle de bloc invalide : attendu 0x{expected:02X}, reçu 0x{actual:02X}")]
+    ChecksumMismatch { expected: u8, actual: u8 },
+    #[error("flux de pas tronqué à l'octet {offset}")]
+    TruncatedStepStream { offset: usize },
+    #[error("opcode de flux de pas inconnu 0x{byte:02X} à l'octet {offset}")]
+    UnknownStepOpcode { offset: usize, byte: u8 },
+    #[error("CRC-16 Modbus invalide : attendu 0x{expected:04X}, reçu 0x{actual:04X}")]
+    ModbusCrcMismatch { expected: u16, actual: u16 },
+    #[error("réponse Modbus RTU inattendue")]
+    InvalidModbusResponse,
+    #[error("format de capture USBPcap invalide : {0}")]
+    InvalidCaptureFormat(String),
+    #[error("erreur d'entrée/sortie : {0}")]
+    Io(String),
+    #[error("tampon circulaire du contrôleur plein (8/8 emplacements occupés)")]
+    RingBufferFull,
+    #[error("liaison contrôleur déconnectée")]
+    Disconnected,
 }
 
 /// Guard ensuring no live I/O can occur below the explicitly granted authority level.
@@ -32,7 +64,7 @@ pub fn ensure_authority(
     Ok(())
 }
 
-/// Offline-only transport marker; concrete replay & fake endpoints arrive in `R-004` (`M3.2`).
+/// Base transport metadata trait shared by offline, fake, and future gated live transports.
 pub trait ControllerTransport {
     fn transport_name(&self) -> &'static str;
     fn max_authority(&self) -> HardwareAuthorityLevel;
@@ -55,6 +87,36 @@ impl ControllerTransport for OfflineNullTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{
+        BlockDeliveryState, DriverLifecycleState, FakeSpindleModbus, FakeV2xxController,
+        InjectedFault, V2xxByteTransport,
+    };
+    use crate::pcap::replay_capture_file;
+    use crate::spindle_modbus::{
+        decode_read_rpm_response, decode_write_rpm_ack, encode_read_rpm_request,
+        encode_write_rpm_request, SPINDLE_MODBUS_SLAVE,
+    };
+    use crate::v2xx::{
+        decode_step_stream, frame_motion_block, input_bits, output_bits, V2xxControlCommand,
+        V2xxMotionAck6, V2xxStatus50, V2XX_FIRMWARE_222,
+    };
+    use std::path::PathBuf;
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf()
+    }
 
     #[test]
     fn level_zero_denies_live_read_only_access() {
@@ -63,5 +125,245 @@ mod tests {
             HardwareAuthorityLevel::Level2ReadOnlyLive,
         );
         assert!(matches!(result, Err(ProtocolError::AuthorityDenied { .. })));
+    }
+
+    fn assert_spindle_modbus_sample(sample: &serde_json::Value) {
+        assert_eq!(
+            encode_read_rpm_request(SPINDLE_MODBUS_SLAVE).as_slice(),
+            decode_hex(sample["read_rpm_out_hex"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            decode_read_rpm_response(
+                &decode_hex(sample["read_rpm_10000_in_hex"].as_str().unwrap()),
+                SPINDLE_MODBUS_SLAVE
+            )
+            .unwrap(),
+            10_000
+        );
+        assert_eq!(
+            encode_write_rpm_request(SPINDLE_MODBUS_SLAVE, 10_000).as_slice(),
+            decode_hex(sample["write_rpm_10000_out_hex"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            encode_write_rpm_request(SPINDLE_MODBUS_SLAVE, 12_000).as_slice(),
+            decode_hex(sample["write_rpm_12000_out_hex"].as_str().unwrap()).as_slice()
+        );
+        decode_write_rpm_ack(
+            &decode_hex(sample["write_rpm_ack_in_hex"].as_str().unwrap()),
+            SPINDLE_MODBUS_SLAVE,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn decodes_all_m2_annotated_wire_samples_faithfully() {
+        let path = workspace_root().join("docs/protocol/samples/m2-annotated-samples.json");
+        let raw = std::fs::read_to_string(path).expect("m2 samples json readable");
+        let json_root: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        let samples = json_root["samples"].as_array().expect("samples array");
+
+        for sample in samples {
+            match sample["id"].as_str().expect("sample id") {
+                "poll_idle" => {
+                    let out = decode_hex(sample["out_hex"].as_str().unwrap());
+                    assert_eq!(
+                        V2xxControlCommand::decode(&out).unwrap(),
+                        V2xxControlCommand::PollStatus
+                    );
+                    let st = V2xxStatus50::decode(&decode_hex(sample["in_hex"].as_str().unwrap()))
+                        .unwrap();
+                    assert_eq!(st.firmware_version, V2XX_FIRMWARE_222);
+                    assert_eq!(st.axis_steps, [0, 0, 0]);
+                    assert!(!st.out1_spindle_on());
+                }
+                "set_outputs_out1_out4" => {
+                    let cmd = V2xxControlCommand::decode(&decode_hex(
+                        sample["out_hex"].as_str().unwrap(),
+                    ))
+                    .unwrap();
+                    assert_eq!(
+                        cmd,
+                        V2xxControlCommand::SetOutputs {
+                            low: 0x09,
+                            high: 0x00
+                        }
+                    );
+                }
+                "set_axis_registers_z_plate_3_2mm" => {
+                    let cmd = V2xxControlCommand::decode(&decode_hex(
+                        sample["out_hex"].as_str().unwrap(),
+                    ))
+                    .unwrap();
+                    assert_eq!(
+                        cmd,
+                        V2xxControlCommand::WriteAxisPositions([0, 0, 289, 0, 0, 0, 0, 0])
+                    );
+                }
+                "ack6_ring_buffer_flow" => {
+                    let ack =
+                        V2xxMotionAck6::decode(&decode_hex(sample["in_hex"].as_str().unwrap()))
+                            .unwrap();
+                    assert_eq!(ack.free_slots, 7);
+                    assert_eq!(ack.block_seq, 1);
+                }
+                "bytecode_timer_transition_slow_to_fast" => {
+                    let stream = decode_step_stream(&decode_hex(
+                        sample["stream_slice_hex"].as_str().unwrap(),
+                    ))
+                    .unwrap();
+                    assert_eq!(stream.delta_steps, [4, 0, 0]);
+                    assert_eq!(stream.last_timer_reload, Some(0xF038));
+                }
+                "bytecode_stop_on_input_in1_in2_in3" => {
+                    let z_stream = decode_step_stream(&decode_hex(
+                        sample["z_probe_in1_hex"].as_str().unwrap(),
+                    ))
+                    .unwrap();
+                    assert!(z_stream.stop_conditions[0].is_triggered(0x0F, 0x0F));
+                    assert!(!z_stream.stop_conditions[0].is_triggered(0x1F, 0x0F));
+
+                    let x_stream =
+                        decode_step_stream(&decode_hex(sample["x_home_in2_hex"].as_str().unwrap()))
+                            .unwrap();
+                    assert!(x_stream.stop_conditions[0].is_triggered(0x2F, 0x0F));
+                    assert!(!x_stream.stop_conditions[0].is_triggered(0x0F, 0x0F));
+
+                    let y_stream =
+                        decode_step_stream(&decode_hex(sample["y_home_in3_hex"].as_str().unwrap()))
+                            .unwrap();
+                    assert!(y_stream.stop_conditions[0].is_triggered(0x4F, 0x0F));
+                    assert!(!y_stream.stop_conditions[0].is_triggered(0x0F, 0x0F));
+                }
+                "spindle_com7_modbus_rtu" => assert_spindle_modbus_sample(sample),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn fake_controller_separates_buffering_from_execution_and_supports_faults() {
+        let mut fake = FakeV2xxController::default();
+
+        // Identity + outputs
+        let id = fake
+            .exchange_control(&V2xxControlCommand::ReadIdentity64.encode())
+            .unwrap();
+        assert!(String::from_utf8_lossy(&id).starts_with("PRSS052016I2S"));
+
+        let st_out = V2xxStatus50::decode(
+            &fake
+                .exchange_control(
+                    &V2xxControlCommand::SetOutputs {
+                        low: output_bits::OUT1_SPINDLE | output_bits::OUT4_AUX,
+                        high: 0,
+                    }
+                    .encode(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(st_out.out1_spindle_on());
+        assert!(st_out.out4_aux_on());
+
+        // Stream 3 +X steps in a 192-byte block
+        let payload = [
+            0x74, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0xE5, 0x7A, 0x02, 0x02, 0x02, 0x78,
+        ];
+        let block = frame_motion_block(&payload, 192).unwrap();
+        let ack = fake.send_motion_block(&block).unwrap();
+        assert_eq!(ack.free_slots, 7);
+        assert_eq!(ack.block_seq, 1);
+        assert_eq!(fake.lifecycle, DriverLifecycleState::Streaming);
+        // Hardware counters have NOT moved yet until drained!
+        assert_eq!(fake.axis_steps, [0, 0, 0]);
+
+        let delivery = fake.drain_motion_buffer().unwrap();
+        assert_eq!(
+            delivery,
+            BlockDeliveryState::ExecutionConfirmed {
+                axis_steps: [3, 0, 0],
+                total_steps_mod65536: 3,
+            }
+        );
+
+        // Corrupt checksum fails closed
+        let mut bad = block.clone();
+        bad[191] ^= 0xFF;
+        assert!(matches!(
+            fake.send_motion_block(&bad),
+            Err(ProtocolError::ChecksumMismatch { .. })
+        ));
+
+        // Fault injection: IN4 stop + disconnect
+        fake.injected_fault = InjectedFault::TriggerStopInputIn4;
+        let st_fault = V2xxStatus50::decode(
+            &fake
+                .exchange_control(&V2xxControlCommand::PollStatus.encode())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(st_fault.in4_stop_triggered());
+        assert_eq!(fake.lifecycle, DriverLifecycleState::Faulted);
+
+        fake.injected_fault = InjectedFault::DisconnectOnNextTransfer;
+        assert_eq!(
+            fake.exchange_control(&V2xxControlCommand::PollStatus.encode()),
+            Err(ProtocolError::Disconnected)
+        );
+        assert_eq!(fake.lifecycle, DriverLifecycleState::Disconnected);
+    }
+
+    #[test]
+    fn fake_controller_honors_hardware_stop_on_input_and_fake_spindle_modbus() {
+        let mut fake = FakeV2xxController::default();
+        fake.set_input_bit(input_bits::IN2_X_PROX, true);
+        // X homing stream armed on IN2 (0x00 / 0x20) must stop immediately without advancing steps
+        let payload = [
+            0x74, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x20, 0xD9, 0x3E, 0x02, 0x02, 0x78,
+        ];
+        let block = frame_motion_block(&payload, 192).unwrap();
+        fake.send_motion_block(&block).unwrap();
+        fake.drain_motion_buffer().unwrap();
+        assert_eq!(fake.axis_steps, [0, 0, 0]);
+
+        // Fake COM7 SpindleControl Modbus RTU
+        let mut vfd = FakeSpindleModbus::default();
+        let write_req = encode_write_rpm_request(SPINDLE_MODBUS_SLAVE, 14_500);
+        let ack = vfd.exchange(&write_req).unwrap();
+        decode_write_rpm_ack(&ack, SPINDLE_MODBUS_SLAVE).unwrap();
+        let read_req = encode_read_rpm_request(SPINDLE_MODBUS_SLAVE);
+        let read_resp = vfd.exchange(&read_req).unwrap();
+        assert_eq!(
+            decode_read_rpm_response(&read_resp, SPINDLE_MODBUS_SLAVE).unwrap(),
+            14_500
+        );
+    }
+
+    #[test]
+    fn replays_local_m2_pcapng_captures_when_present_in_workshop_checkout() {
+        let dir = workspace_root().join("docs/protocol/collecte-m2/captures");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut total_blocks = 0_usize;
+        let mut total_modbus = 0_usize;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("pcapng") {
+                continue;
+            }
+            let report = replay_capture_file(&path)
+                .unwrap_or_else(|e| panic!("replay failed for {}: {e}", path.display()));
+            total_blocks += report.v2xx_motion_blocks_verified;
+            total_modbus += report.spindle_modbus_frames_verified;
+        }
+        assert_eq!(
+            total_blocks, 507,
+            "all 507 M2 motion blocks must pass checksum + decode"
+        );
+        assert!(
+            total_modbus >= 20,
+            "all COM7 Modbus RTU frames in 08-spindle must pass CRC-16"
+        );
     }
 }

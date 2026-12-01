@@ -15,6 +15,7 @@ clap.workspace = true
 fabsbp-core = { path = "../fabsbp-core" }
 fabsbp-daemon = { path = "../fabsbp-daemon" }
 fabsbp-profile = { path = "../fabsbp-profile" }
+fabsbp-protocol = { path = "../fabsbp-protocol" }
 fabsbp-sbp = { path = "../fabsbp-sbp" }
 serde_json.workspace = true
 tracing.workspace = true

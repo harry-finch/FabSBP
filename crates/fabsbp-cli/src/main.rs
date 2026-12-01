@@ -1,12 +1,13 @@
 //! Offline CLI entry point for FabSBP inspection and future supervised hardware harnesses.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use fabsbp_daemon::MachineDaemon;
 use fabsbp_profile::{parse_profile_toml, validate_profile};
+use fabsbp_protocol::pcap::replay_capture_file;
 use fabsbp_sbp::compile_sbp;
 use tracing_subscriber::EnvFilter;
 
@@ -38,6 +39,23 @@ enum Command {
     Sbp {
         #[command(subcommand)]
         action: SbpCommand,
+    },
+    /// Rejoue et vérifie une capture passive USBPcap hors ligne (`M3.2`).
+    Protocol {
+        #[command(subcommand)]
+        action: ProtocolCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProtocolCommand {
+    /// Décode et vérifie toutes les trames V2xx (COM6) et Modbus RTU (COM7) d'une capture `.pcapng`.
+    Replay {
+        /// Chemin vers la capture `.pcap` ou `.pcapng`.
+        path: PathBuf,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -201,6 +219,57 @@ fn run_sbp_inspect(path: &PathBuf, json: bool) -> ExitCode {
     }
 }
 
+fn run_protocol_replay(path: &Path, json: bool) -> ExitCode {
+    match replay_capture_file(path) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("replay report JSON")
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("Capture        : {}", path.display());
+            println!(
+                "Paquets USB    : {} ({:.1} s)",
+                report.total_usb_packets, report.duration_s
+            );
+            println!(
+                "COM6 V2xx      : {} ctrl, {} ST50, {} identités, {} blocs vérifiés, {} ACK6, {} flux pas décodés",
+                report.v2xx_control_commands,
+                report.v2xx_status50_frames,
+                report.v2xx_identity_frames,
+                report.v2xx_motion_blocks_verified,
+                report.v2xx_motion_acks,
+                report.v2xx_motion_runs_decoded
+            );
+            if let Some(id) = &report.v2xx_identity_ascii {
+                println!("Identité carte : {id}");
+            }
+            if let Some([x, y, z]) = report.v2xx_last_xyz_steps {
+                println!(
+                    "Dernier XYZ    : ({x}, {y}, {z}) pas -> ({:.2}, {:.2}, {:.2}) mm",
+                    f64::from(x) / 72.183_661,
+                    f64::from(y) / 72.183_661,
+                    f64::from(z) / 90.229_567
+                );
+            }
+            if report.spindle_modbus_frames_verified > 0 {
+                println!(
+                    "COM7 Broche    : {} trames Modbus RTU vérifiées (CRC-16 OK), dernier RPM = {:?}",
+                    report.spindle_modbus_frames_verified, report.spindle_last_rpm
+                );
+            }
+            println!("Verdict rejeu  : OK (0 erreur de somme de contrôle ou d'opcode)");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Échec du rejeu pour {} : {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
@@ -232,5 +301,8 @@ fn main() -> ExitCode {
         Command::Sbp {
             action: SbpCommand::Inspect { path, json },
         } => run_sbp_inspect(&path, json),
+        Command::Protocol {
+            action: ProtocolCommand::Replay { path, json },
+        } => run_protocol_replay(&path, json),
     }
 }

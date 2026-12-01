@@ -189,3 +189,34 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun octet émis par FabSBP (autorité `LEVEL 1` strictement respectée).
 - Aucun code de décodeur Rust (`R-004` / `M3.2`) ni de sonde lecture seule macOS (`R-005` / `M4.1`) engagé avant la validation humaine de `M2` (`A-013`).
+
+
+## 2026-12-01 — M3.2 (`R-004`) : codecs V2xx/Modbus, lecteur `USBPcap` et faux contrôleur Rust
+
+### Entrées
+
+- Validation utilisateur de `M2` (`R-003` passé à `livree`, branche `research/v2xx-protocol` poussée sur `origin` jusqu’à `45aa6e7`) et feu vert pour enchaîner sur `M3.2` (`R-004`).
+
+### Choix
+
+- Spécification complète de [R-004](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md) et implémentation sans `unsafe` dans `crates/fabsbp-protocol` :
+  - `src/v2xx.rs` : codecs typés `V2xxControlCommand` (`0xE0`, `0x80`, `0x81`, `0xF0`, `0xF9`, `Raw6`), `V2xxStatus50` (`ST50` avec `IN1`–`IN4`, `XYZ` 32 bits, `tot`, miroir `OUT1`/`OUT4`), `V2xxMotionAck6` (`ACK6`), blocs `128`/`192`/`1024 B` (`SUM mod 256`), `HardwareStopCondition` (`0x40`) et décodeur strict `decode_step_stream` (fail-closed sur opcode inconnu).
+  - `src/spindle_modbus.rs` : codec Modbus RTU `COM7` (`CRC-16/MODBUS`, FC `0x03` reg `0x0023` et FC `0x10` reg `0x0280`).
+  - `src/pcap.rs` : lecteur pur Rust `.pcap`/`.pcapng` (`LINKTYPE_USBPCAP = 249`) et vérificateur de rejeu `replay_capture_file`.
+  - `src/fake.rs` : trait `V2xxByteTransport`, `DriverLifecycleState`, `BlockDeliveryState` (séparant explicitement `ControllerBuffered` et `ExecutionConfirmed`), `FakeV2xxController` (arrêt matériel sur `IN1`/`IN2`/`IN3`, tampon 8 emplacements, injection de pannes `Disconnect` / `IN4` / checksum) et `FakeSpindleModbus`.
+- Ajout de la sous-commande CLI `fabsbp protocol replay <capture.pcapng> [--json]` dans `crates/fabsbp-cli`.
+- Passage de `R-004` à `a-tester` et création de l’action `A-014`.
+
+### Vérification
+
+- `cargo fmt --all -- --check` : conforme.
+- `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **22/22 verts** (dont le rejeu automatique des 8 captures locales `M2` : `507/507` blocs `COM6` + `24` trames Modbus RTU `COM7` vérifiés en `0,03 s`).
+- Exécution CLI `fabsbp protocol replay` vérifiée sur `04-sbp-air-nominal.pcapng`, `07-xy0.pcapng` et `08-spindle.pcapng`.
+- `fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conforme, rien à signaler.
+- Autorité matérielle maintenue à `LEVEL 0 — OFFLINE ONLY`.
+
+### Non fait
+
+- Aucun pilote USB réel (`rusb`/`nusb`) ajouté dans `M3.2` (réservé à `M4.1` / `R-005` en `LEVEL 2` lecture seule).
+- Aucun `git push` effectué pour le commit `M3.2` sans accord explicite.

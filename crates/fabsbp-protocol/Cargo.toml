@@ -8,7 +8,11 @@ repository.workspace = true
 
 [dependencies]
 fabsbp-core = { path = "../fabsbp-core" }
+serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

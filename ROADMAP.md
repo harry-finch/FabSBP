@@ -8,7 +8,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 ## Restant à faire
 
-1. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
+1. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · À tester · jalon M3
    Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
 2. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
    Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
@@ -46,6 +46,10 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
 19. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+
+## Actions à faire
+
+- [ ] [A-014](roadmap/actions/A-014-tester-le-rejeu-protocole-v2xx-modbus-et-le-faux.md) Tester le rejeu protocole V2xx/Modbus et le faux contrôleur (M3.2) (tester, R-004)
 
 ## Livré
 
