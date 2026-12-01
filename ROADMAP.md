@@ -4,57 +4,54 @@ Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 nove
 
 Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
 
-**Avancement : 5 livrés sur 26** (19 %)
+**Avancement : 6 livrés sur 26** (23 %)
 
 ## Restant à faire
 
 1. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · En cours · jalon M2
    Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
-2. **[R-027 M7B — Maquette interactive UX/UI et validation des parcours](roadmap/items/R-027-m7b-maquette-interactive-ux-ui-et-validation-des.md)** · À tester · jalon M7B
-   Choisir la disposition parmi 2 variantes puis valider dans le navigateur une maquette Svelte 5 interactive des parcours clés avant de coder M8 et M9.
-3. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
+2. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
    Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
-4. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
+3. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · Idée · jalon M4
    Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
-5. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
+4. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
    Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
-6. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · Idée · jalon M6
+5. **[R-007 M6 — Journal durable et modèle de reprise](roadmap/items/R-007-m6-journal-durable-et-modele-de-reprise.md)** · Idée · jalon M6
    Construire hors ligne le journal, les points de reprise et la reconstruction de l’état logique avant toute exécution de mouvement.
-7. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · Idée · jalon M7
+6. **[R-008 M7 — Estimation du temps et chronologie](roadmap/items/R-008-m7-estimation-du-temps-et-chronologie.md)** · Idée · jalon M7
    Calculer hors ligne les durées et la progression à partir du plan d’exécution.
-8. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Idée · jalon M8
+7. **[R-010 M8 — Moteur d’exécution et harnais CLI sur faux matériel](roadmap/items/R-010-m8-moteur-d-execution-sur-faux-materiel.md)** · Idée · jalon M8
    Tester le cycle complet d’exécution et le harnais CLI supervisé sur le contrôleur simulé en consommant les contrats de profil et de préparation.
-9. **[R-014 M10 — Premiers essais réels sans mouvement via CLI supervisé](roadmap/items/R-014-m10-premiers-essais-reels-sans-mouvement.md)** · Idée · jalon M10
+8. **[R-014 M10 — Premiers essais réels sans mouvement via CLI supervisé](roadmap/items/R-014-m10-premiers-essais-reels-sans-mouvement.md)** · Idée · jalon M10
    Exécuter depuis macOS, via le harnais CLI supervisé, uniquement les interactions sans mouvement dont le protocole et la sécurité sont établis.
-10. **[R-015 M11 — Premier mouvement d’axe contraint via CLI supervisé](roadmap/items/R-015-m11-premier-mouvement-d-axe-contraint.md)** · Idée · jalon M11
+9. **[R-015 M11 — Premier mouvement d’axe contraint via CLI supervisé](roadmap/items/R-015-m11-premier-mouvement-d-axe-contraint.md)** · Idée · jalon M11
    Réaliser depuis macOS le premier mouvement FabSBP minime et lent sur un axe, selon un protocole approuvé et supervisé.
-11. **[R-011 M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Idée · jalon M9
+10. **[R-011 M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab](roadmap/items/R-011-m9-fondations-de-l-interface-operateur.md)** · Idée · jalon M9
    Intégrer dans Tauri v2 la maquette Svelte 5 validée en M7B et remplacer le simulateur d’états par la liaison IPC vers le démon isolé.
-12. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · Idée · jalon M9
+11. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · Idée · jalon M9
    Afficher coordonnées, confiance, aperçu outil/origines, progression et panneaux pause/reprise/avance sur faux matériel.
-13. **[R-025 M9.3 — Assistant initial et inspecteur de profil machine](roadmap/items/R-025-m9-3-assistant-initial-et-inspecteur-de-profil.md)** · Idée · jalon M9
+12. **[R-025 M9.3 — Assistant initial et inspecteur de profil machine](roadmap/items/R-025-m9-3-assistant-initial-et-inspecteur-de-profil.md)** · Idée · jalon M9
    Guider la création initiale d’un MachineProfile et fournir son inspecteur compact ainsi que le résumé de préparation.
-14. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Idée · jalon M9A
+13. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Idée · jalon M9A
    Exécuter sur faux matériel les actions structurées de préparation et de fin de tâche issues du profil.
-15. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
+14. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
    Ajouter le jogging manuel borné en vitesse, l’arrêt contrôlé et l’établissement explicite manuel de l’origine XY et de la référence Z.
-16. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12
+15. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12
    Qualifier séparément les fins de course et la platine Z, puis implémenter le référencement et le palpage Z supervisés.
-17. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Idée · jalon M13
+16. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Idée · jalon M13
    Exécuter un petit plan validé sans broche ni coupe, avec profil et préparation contrôlés.
-18. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Idée · jalon M14
+17. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Idée · jalon M14
    Éprouver reprise rapide et récupération guidée par des interruptions maîtrisées sans coupe.
-19. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Idée · jalon M15
+18. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Idée · jalon M15
    Intégrer les sorties dangereuses après validation de l’exécution des mouvements et sous supervision.
-20. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Idée · jalon M16
+19. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Idée · jalon M16
    Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
-21. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
+20. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
    Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
 
 ## Actions à faire
 
 - [ ] [A-010](roadmap/actions/A-010-realiser-les-captures-usbpcap-passives-m2-com6.md) Réaliser les captures USBPcap passives M2 (COM6/COM7) sous SB3 et remplir le journal (fournir, R-003)
-- [ ] [A-012](roadmap/actions/A-012-tester-les-7-scenarios-et-les-4-schemas-de-la.md) Tester les 7 scénarios et les 4 schémas de la maquette M7B (Variante A) (tester, R-027)
 
 ## Livré
 
@@ -82,6 +79,11 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 - [R-009 M7A — Profils machine et contrats de préparation](roadmap/items/R-009-m7a-profils-machine-et-contrats-de-preparation.md) · livrée le 2026-12-01
   Définir hors ligne MachineProfile et les exigences de préparation, avec séparation des origines XY et de la référence Z.
+
+### M7B : Maquette interactive UX/UI et validation des parcours
+
+- [R-027 M7B — Maquette interactive UX/UI et validation des parcours](roadmap/items/R-027-m7b-maquette-interactive-ux-ui-et-validation-des.md) · livrée le 2026-12-01
+  Choisir la disposition parmi 2 variantes puis valider dans le navigateur une maquette Svelte 5 interactive des parcours clés avant de coder M8 et M9.
 
 ## Écarté
 

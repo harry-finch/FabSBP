@@ -1,6 +1,6 @@
 # Architecture UX/UI — FabSBP (`M7B` / `R-027`)
 
-> **Statut : Variante A retenue par l’utilisateur (`A-011`) ; maquette complète des 7 scénarios + 4 schémas techniques livrée à tester (`A-012`).**
+> **Statut : Maquette `M7B` validée et livrée par l’utilisateur le 1er décembre 2026 (`A-011`, `A-012`, `R-027` → `livree`).**
 > Les éléments dépendant du protocole filaire V2xx (`Position mesurée vs estimée`, `Surcharge d’avance live`) restent **explicitement marqués provisoires** jusqu’à l’arbitrage `M4.2` (`R-023`). Aucune capacité non prouvée n’est présentée comme acquise.
 
 ## 1. Hiérarchie des règles appliquées
