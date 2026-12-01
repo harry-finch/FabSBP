@@ -1,13 +1,15 @@
 <script lang="ts">
   // Barre d'application FabSBP : liseré d'identité #38BDF8 (2 px), logo portique,
-  // fichier .sbp chargé, bascule Guidé / Expert, unités, langue, thème et aide.
-  import { CircleHelp, FileCode2, Monitor, Moon, Sun } from '@lucide/svelte';
+  // sélecteur rapide de fichier .sbp réel (tr9 / contour-1 / trophee),
+  // bascule Guidé / Expert, unités, langue, thème et aide.
+  import { ChevronDown, CircleHelp, FileCode2, FolderOpen, Monitor, Moon, Sun } from '@lucide/svelte';
+  import Popover from './Popover.svelte';
   import { theme, THEMES } from '../lib/theme.svelte';
   import { ui } from '../lib/ui.svelte';
   import { tip } from '../lib/tip';
   import { i18n, LOCALES, t } from '../lib/i18n.svelte';
   import { APP_NAME } from '../lib/app';
-  import { mock } from '../lib/mockMachine.svelte';
+  import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
 </script>
 
 <header class="bar">
@@ -17,12 +19,57 @@
     <span class="tag">{t('app.tagline')}</span>
   </div>
 
-  <div class="file-chip" use:tip={t('file.nameHint')}>
-    <FileCode2 size={14} />
-    <span class="flabel">{t('file.project')}</span>
-    <span class="fname">tr9.sbp</span>
-    <span class="fmeta tabular">2 944 ev · Z martyr</span>
-  </div>
+  <Popover label={t('file.menu')} width={280}>
+    {#snippet trigger({ open, toggle })}
+      <button
+        class="file-chip"
+        class:open
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        use:tip={t('file.nameHint')}
+        onclick={toggle}
+      >
+        <FileCode2 size={14} />
+        <span class="fname">{mock.loadedJob ? mock.loadedJob.name : t('file.untitled')}</span>
+        {#if mock.loadedJob}
+          <span class="fmeta tabular">
+            {mock.loadedJob.declaredZSurface === 'spoilboard' ? t('trust.zSurfaceSpoilboard') : t('trust.zSurfaceStock')}
+          </span>
+        {/if}
+        <ChevronDown size={13} />
+      </button>
+    {/snippet}
+    {#snippet content({ close })}
+      {#each WORKSHOP_JOBS as job (job.id)}
+        <button
+          class="row"
+          type="button"
+          onclick={() => {
+            mock.loadJob(job);
+            close();
+          }}
+        >
+          <FolderOpen size={14} />
+          <span class="rname">{job.name}</span>
+          <span class="rmeta tabular">
+            {job.sizeXMm}×{job.sizeYMm} · {job.declaredZSurface === 'spoilboard' ? 'Plateau' : 'Brut'}
+          </span>
+        </button>
+      {/each}
+      <div class="divider"></div>
+      <button
+        class="row"
+        type="button"
+        onclick={() => {
+          mock.selectScenario('empty');
+          close();
+        }}
+      >
+        <span class="rname">{t('file.new')}</span>
+      </button>
+    {/snippet}
+  </Popover>
 
   <div class="right">
     <div class="units" role="radiogroup" aria-label={t('app.modeLabel')}>
@@ -169,8 +216,10 @@
     white-space: nowrap;
   }
 
-  .flabel {
-    color: var(--text-muted);
+  .file-chip:hover,
+  .file-chip.open {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
   }
 
   .fname {
@@ -183,6 +232,41 @@
     font-size: var(--fs-xs);
     padding-left: var(--s1);
     border-left: 1px solid var(--border);
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    width: 100%;
+    padding: 6px var(--s2);
+    background: none;
+    border: 0;
+    border-radius: var(--radius);
+    text-align: left;
+    color: var(--text-secondary);
+  }
+
+  .row:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .rname {
+    flex: 1;
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .rmeta {
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+  }
+
+  .divider {
+    height: 1px;
+    margin: var(--s1) 0;
+    background: var(--divider);
   }
 
   .right {

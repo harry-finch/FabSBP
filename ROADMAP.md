@@ -10,7 +10,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 1. **[R-003 M2 — Observation passive des communications](roadmap/items/R-003-m2-observation-passive-des-communications.md)** · En cours · jalon M2
    Observer les échanges entre SB3 et le contrôleur ; SB3 reste l’émetteur et l’utilisateur commande la machine.
-2. **[R-027 M7B — Maquette interactive UX/UI et validation des parcours](roadmap/items/R-027-m7b-maquette-interactive-ux-ui-et-validation-des.md)** · En cours · jalon M7B
+2. **[R-027 M7B — Maquette interactive UX/UI et validation des parcours](roadmap/items/R-027-m7b-maquette-interactive-ux-ui-et-validation-des.md)** · À tester · jalon M7B
    Choisir la disposition parmi 2 variantes puis valider dans le navigateur une maquette Svelte 5 interactive des parcours clés avant de coder M8 et M9.
 3. **[R-004 M3.2 — Rejeu du protocole et faux contrôleur](roadmap/items/R-004-m3-rejeu-du-protocole-et-faux-controleur.md)** · Idée · jalon M3
    Créer le lecteur de captures, les jeux d’essai et un contrôleur V2xx simulé déterministe pour tester le pilote sans machine.
@@ -54,7 +54,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 ## Actions à faire
 
 - [ ] [A-010](roadmap/actions/A-010-realiser-les-captures-usbpcap-passives-m2-com6.md) Réaliser les captures USBPcap passives M2 (COM6/COM7) sous SB3 et remplir le journal (fournir, R-003)
-- [ ] [A-011](roadmap/actions/A-011-choisir-l-agencement-du-poste-de-conduite-m7b.md) Choisir l'agencement du poste de conduite M7B (Variante A vs Variante B) (decider, R-027)
+- [ ] [A-012](roadmap/actions/A-012-tester-les-7-scenarios-et-les-4-schemas-de-la.md) Tester les 7 scénarios et les 4 schémas de la maquette M7B (Variante A) (tester, R-027)
 
 ## Livré
 

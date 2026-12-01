@@ -1,14 +1,15 @@
-# Profil atelier FabSBP — ShopBot PRS Standard 96×48 (`PRSS052016I2SCB04414`)
+# Profil atelier FabSBP — ShopBot PRS (`PRSS052016I2SCB04414`, plateau 600 × 1200 mm)
 #
 # Mis à jour avec les relevés M1 du 2026-12-01 (photos armoire/broche/moteurs,
-# `shopbot.ini`, `my_variables.sbc`, `MTCon.sbp` et mesure utilisateur platine Z).
+# `shopbot.ini`, `my_variables.sbc`, `MTCon.sbp`, mesure platine Z 3,2 mm et
+# correction opérateur de la course utile réelle du plateau : X = 600 mm, Y = 1200 mm).
 # Les valeurs non encore confirmées physiquement restent explicitement en
 # `status = "placeholder"` et empêchent toute promotion prématurée du cycle de vie.
 
 format_version = 1
 id = "shopbot-prs-atelier"
-name = "ShopBot PRS Standard 96×48 — Atelier"
-revision = 2
+name = "ShopBot PRS — Atelier (600 × 1200 mm)"
+revision = 3
 
 [lifecycle]
 stage = "draft"
@@ -17,8 +18,10 @@ stage = "draft"
 controller_family = "shopbot-v2xx-fw222-cp210x"
 
 [capabilities.envelope_mm]
-x_max_mm = { status = "confirmed", value = 2438.4 }
-y_max_mm = { status = "confirmed", value = 1219.2 }
+# Mesure physique confirmée par l'opérateur (X = 600 mm, Y = 1200 mm) ;
+# prévaut sur la valeur générique 96×48 pouces (2438.4 × 1219.2 mm) présente dans shopbot.ini VP.
+x_max_mm = { status = "confirmed", value = 600.0 }
+y_max_mm = { status = "confirmed", value = 1200.0 }
 z_travel_mm = { status = "confirmed", value = 152.4 }
 
 [capabilities.motion_limits]

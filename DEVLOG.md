@@ -131,3 +131,34 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Les captures `.pcapng` `M2` attendent la séance atelier sur le PC Windows 7 (`A-010`).
 - Les 7 scénarios complets et les 4 schémas techniques vectoriels de `M7B` attendent le choix entre **Variante A** et **Variante B** (`A-011`).
+
+
+## 2026-12-01 — Correction plateau réel `600 × 1200 mm` et livraison `M7B` complète en Variante A
+
+### Entrées
+
+- Décision utilisateur (`A-011`) retenant la **Variante A (Cockpit 3 colonnes)** et précisant 5 exigences terrain : (1) envoi de la fraise à des coordonnées précises X/Y/Z, (2) définition manuelle séparée de `X0`, `Y0` et `Z0`, (3) bouton manuel marche/arrêt aspiration sur sortie contrôleur, (4) choix `Dessus du brut` vs `Plateau / martyr` lors du `Z0` avec indicateur visible, et (5) **correction des dimensions physiques du plateau à `X = 600 mm × Y = 1200 mm`** (prévalant sur le défaut `96 × 48"` de `shopbot.ini`).
+
+### Choix
+
+- **Correction matérielle & profil rév. 3** : mise à jour de [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml) (`revision = 3`, `x_max_mm = 600.0`, `y_max_mm = 1200.0`) et de [docs/hardware/SHOPBOT_2011.md](docs/hardware/SHOPBOT_2011.md) (cohérent avec `tr9.sbp` `X=567 mm` et `contour-1.sbp` `Y=750 mm`).
+- **Maquette complète `M7B` en Variante A (`ui/`)** :
+  - Ajout de [GoToCoordinates.svelte](ui/src/components/GoToCoordinates.svelte) (repère Travail/Machine, option Z sécurité d’abord, bornage `600 × 1200 × 152,4 mm`, validation explicite sans émission au fil de la frappe),
+  - Ajout de [ManualZeroPanel.svelte](ui/src/components/ManualZeroPanel.svelte) (`X0`, `Y0`, `Z0` manuel et `Palper Z 3,2 mm` séparés + sélecteur `Dessus du brut` vs `Plateau / martyr` avec blocage automatique en cas de discordance face au `.sbp`),
+  - Ajout de la commande manuelle d’aspiration (`OUT5` par défaut, configurable `OUT5`–`OUT12`) dans [TrustStrip.svelte](ui/src/components/TrustStrip.svelte) et dans l’écran Profil,
+  - Mise à l’échelle portrait 1:2 (`600 × 1200 mm`) du canevas [ToolpathCanvas.svelte](ui/src/components/ToolpathCanvas.svelte) avec sélection des 3 fichiers `.sbp` réels de l’atelier,
+  - Ajout des 4 schémas techniques vectoriels (`fab-technical-diagram`, sombre + clair) dans [TechnicalDiagram.svelte](ui/src/components/TechnicalDiagram.svelte) (`Axes 600 × 1200`, `Origine XY`, `Z Brut vs Plateau`, `Platine Z 3,2 mm`),
+  - Assemblage des **7 scénarios complets** dans [WorkspaceScenarios.svelte](ui/src/components/WorkspaceScenarios.svelte) (incluant la figure Hairline `gantry` à l’état vide via `ui/public/illustrations/kernel.js` + `gantry.js` non modifiés, le verrou de ré-entrée après jog en pause, et la reprise guidée `R017` à 4 cases obligatoires),
+  - Contrat d’états finalisé pour `M8`/`M9` dans [docs/UX_ARCHITECTURE.md](docs/UX_ARCHITECTURE.md), passage de `R-027` à `a-tester` et création de l’action `A-012`.
+
+### Vérification
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` : 18/18 verts.
+- `cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml` : OK (`rev 3`, `600 × 1200 mm`, 4 `placeholder`).
+- `cd ui && npm run check && npm run build` : 0 erreur, 0 avertissement Svelte/a11y, build 1,00 s.
+- `fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conforme, rien à signaler.
+
+### Non fait
+
+- Validation utilisateur dans le navigateur (`A-012`) avant clôture de `R-027` (`M7B`).
+- Captures passives `USBPcap` atelier (`A-010`) pour `M2`.

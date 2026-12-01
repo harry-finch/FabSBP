@@ -1,52 +1,87 @@
 <script lang="ts">
-  // Pastilles de confiance physique séparées (XY Home, Origine XY, Référence Z)
-  // et état de la broche HSD. Ne jamais fusionner XY et Z en un seul indicateur,
-  // et ne jamais utiliser la couleur seule (toujours icône + libellé explicite).
-  import { AlertTriangle, CheckCircle2, CircleDashed, Fan, Power } from '@lucide/svelte';
+  // Pastilles de confiance physique séparées (XY Home, X0/Y0, Z0 Brut vs Plateau),
+  // état broche HSD et bouton manuel d'activation/désactivation de l'aspiration
+  // sur sortie contrôleur (OUT5 par défaut, configurable).
+  import { AlertTriangle, CheckCircle2, CircleDashed, Fan, Power, Wind } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
-  let { compact = false }: { compact?: boolean } = $props();
+  const zSurfaceShort = $derived(
+    mock.establishedZSurface === 'spoilboard' ? t('trust.zSurfaceSpoilboard') : t('trust.zSurfaceStock'),
+  );
 </script>
 
-<div class="trust" class:compact>
-  <span class="pill" class:ok={mock.xyHomed} class:warn={!mock.xyHomed} use:tip={t('trust.xyHomeTip')}>
-    {#if mock.xyHomed}<CheckCircle2 size={12} />{:else}<AlertTriangle size={12} />{/if}
-    <span>{mock.xyHomed ? t('trust.xyHomed') : t('trust.xyUnhomed')}</span>
-  </span>
-
-  <span class="pill" class:ok={mock.xyOriginTrusted} class:warn={!mock.xyOriginTrusted} use:tip={t('trust.xyOriginTip')}>
-    {#if mock.xyOriginTrusted}<CheckCircle2 size={12} />{:else}<CircleDashed size={12} />{/if}
-    <span>{mock.xyOriginTrusted ? t('trust.xyOriginOk') : t('trust.xyOriginTodo')}</span>
-  </span>
-
-  <span class="pill" class:ok={mock.zRefTrusted} class:bad={!mock.zRefTrusted} use:tip={t('trust.zRefTip')}>
-    {#if mock.zRefTrusted}<CheckCircle2 size={12} />{:else}<AlertTriangle size={12} />{/if}
-    <span>{mock.zRefTrusted ? t('trust.zRefOk') : t('trust.zRefInvalid')}</span>
-  </span>
-
-  <span class="pill" class:info={mock.spindleRunning} use:tip={t('trust.spindleTip')}>
-    {#if mock.spindleRunning}<Fan size={12} />{:else}<Power size={12} />{/if}
-    <span>{mock.spindleRunning ? t('trust.spindleOn') : t('trust.spindleOff')}</span>
-  </span>
-
-  {#if !compact}
-    <span class="pill muted">
-      <CircleDashed size={12} />
-      <span>{t('trust.dustOff')}</span>
+<div class="trust-block">
+  <div class="trust">
+    <span class="pill" class:ok={mock.xyHomed} class:warn={!mock.xyHomed} use:tip={t('trust.xyHomeTip')}>
+      {#if mock.xyHomed}<CheckCircle2 size={12} />{:else}<AlertTriangle size={12} />{/if}
+      <span>{mock.xyHomed ? t('trust.xyHomed') : t('trust.xyUnhomed')}</span>
     </span>
-  {/if}
+
+    <span class="pill" class:ok={mock.xOriginTrusted} class:warn={!mock.xOriginTrusted} use:tip={t('trust.xyOriginTip')}>
+      {#if mock.xOriginTrusted}<CheckCircle2 size={12} />{:else}<CircleDashed size={12} />{/if}
+      <span>{mock.xOriginTrusted ? 'X0 OK' : 'X0 ?'}</span>
+    </span>
+
+    <span class="pill" class:ok={mock.yOriginTrusted} class:warn={!mock.yOriginTrusted} use:tip={t('trust.xyOriginTip')}>
+      {#if mock.yOriginTrusted}<CheckCircle2 size={12} />{:else}<CircleDashed size={12} />{/if}
+      <span>{mock.yOriginTrusted ? 'Y0 OK' : 'Y0 ?'}</span>
+    </span>
+
+    <span
+      class="pill"
+      class:ok={mock.zRefTrusted && !mock.zSurfaceMismatch}
+      class:bad={!mock.zRefTrusted || mock.zSurfaceMismatch}
+      use:tip={t('trust.zRefTip')}
+    >
+      {#if mock.zRefTrusted && !mock.zSurfaceMismatch}
+        <CheckCircle2 size={12} />
+        <span>Z0 : {zSurfaceShort}</span>
+      {:else if mock.zSurfaceMismatch}
+        <AlertTriangle size={12} />
+        <span>Z0 : {zSurfaceShort} (≠ .sbp)</span>
+      {:else}
+        <AlertTriangle size={12} />
+        <span>{t('trust.zRefInvalid')}</span>
+      {/if}
+    </span>
+
+    <span class="pill" class:info={mock.spindleRunning} use:tip={t('trust.spindleTip')}>
+      {#if mock.spindleRunning}<Fan size={12} />{:else}<Power size={12} />{/if}
+      <span>{mock.spindleRunning ? t('trust.spindleOn') : t('trust.spindleOff')}</span>
+    </span>
+  </div>
+
+  <!-- Commande manuelle d'aspiration sur sortie contrôleur -->
+  <button
+    class="dust-btn"
+    class:active={mock.dustActive}
+    type="button"
+    disabled={mock.situation === 'alarm'}
+    aria-pressed={mock.dustActive}
+    use:tip={t('trust.dustTip', { pin: `OUT${mock.dustOutputPin}` })}
+    onclick={() => mock.toggleDust()}
+  >
+    <Wind size={14} />
+    <span class="dlabel">{t('trust.dustLabel')}</span>
+    <span class="dstate">
+      {mock.dustActive
+        ? t('trust.dustOn', { pin: `OUT${mock.dustOutputPin}` })
+        : t('trust.dustOffBtn', { pin: `OUT${mock.dustOutputPin}` })}
+    </span>
+  </button>
 </div>
 
 <style>
+  .trust-block {
+    display: grid;
+    gap: var(--s2);
+  }
+
   .trust {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .trust.compact {
     gap: 5px;
   }
 
@@ -88,7 +123,43 @@
     color: var(--info);
   }
 
-  .pill.muted {
-    color: var(--text-muted);
+  .dust-btn {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    height: 32px;
+    padding: 0 var(--s2);
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    font-weight: 500;
+    width: 100%;
+    text-align: left;
+  }
+
+  .dust-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .dust-btn.active {
+    background: var(--info-tint);
+    border-color: var(--info);
+    color: var(--info);
+  }
+
+  .dust-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .dlabel {
+    flex: 1;
+  }
+
+  .dstate {
+    font-size: var(--fs-xs);
+    font-weight: 600;
   }
 </style>

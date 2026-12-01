@@ -1,23 +1,26 @@
 <script lang="ts">
   // Îlot d'arrêts asymétriques (>= 40 px) et démarrage armé.
-  // Règle controller-ux-ui : Pause et Stop/Abandon sont toujours accessibles
-  // en un clic sans modale de confirmation ; Démarrer perd le focus après clic
-  // pour éviter toute réactivation involontaire par Espace/Entrée.
+  // Pause et Stop/Abandon sont toujours en un clic sans modale de confirmation ;
+  // Démarrer explique explicitement pourquoi il est bloqué (fichier manquant,
+  // alarme, discordance Z0 Brut/Plateau, jog pendant pause, checks reprise).
   import { OctagonX, Pause, Play } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
-  let { layout = 'stacked' }: { layout?: 'stacked' | 'inline' } = $props();
-
   const startLabel = $derived(mock.situation === 'paused' ? t('safety.resume') : t('safety.start'));
-  const startBlockedReason = $derived(
-    mock.situation === 'alarm'
-      ? t('safety.startBlockedAlarm')
-      : !mock.xyHomed || !mock.xyOriginTrusted || !mock.zRefTrusted
-        ? t('safety.startBlockedSetup')
-        : null,
-  );
+
+  const startBlockedReason = $derived.by(() => {
+    if (!mock.loadedJob) return t('safety.startBlockedNoFile');
+    if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
+    if (mock.zSurfaceMismatch) return t('safety.startBlockedZMismatch');
+    if (mock.joggedDuringPause) return t('safety.startBlockedIntervention');
+    if (mock.scenario === 'recovery' && !mock.recoveryReady) return t('safety.startBlockedRecovery');
+    if (!mock.xyHomed || !mock.xOriginTrusted || !mock.yOriginTrusted || !mock.zRefTrusted) {
+      return t('safety.startBlockedSetup');
+    }
+    return null;
+  });
 
   function onStart(e: MouseEvent) {
     (e.currentTarget as HTMLButtonElement).blur();
@@ -25,7 +28,7 @@
   }
 </script>
 
-<div class="cluster" class:inline={layout === 'inline'}>
+<div class="cluster">
   <div class="stops">
     <button
       class="btn safety-pause"
@@ -60,20 +63,14 @@
     {startLabel}
   </button>
 
-  {#if layout === 'stacked'}
-    <p class="note">{startBlockedReason ?? t('safety.estopNote')}</p>
-  {/if}
+  <p class="note" class:blocked={startBlockedReason !== null && mock.situation !== 'running'}>
+    {mock.situation === 'running' ? t('safety.estopNote') : (startBlockedReason ?? t('safety.estopNote'))}
+  </p>
 </div>
 
 <style>
   .cluster {
     display: grid;
-    gap: var(--s2);
-  }
-
-  .cluster.inline {
-    display: flex;
-    align-items: center;
     gap: var(--s2);
   }
 
@@ -83,15 +80,14 @@
     gap: var(--s2);
   }
 
-  .cluster.inline .stops {
-    display: flex;
-    gap: var(--s2);
-  }
-
   .note {
     margin: 0;
     font-size: var(--fs-xs);
     color: var(--text-muted);
     line-height: 1.35;
+  }
+
+  .note.blocked {
+    color: var(--warning);
   }
 </style>

@@ -2,7 +2,7 @@
 id: R-027
 titre: "M7B — Maquette interactive UX/UI et validation des parcours"
 resume: "Choisir la disposition parmi 2 variantes puis valider dans le navigateur une maquette Svelte 5 interactive des parcours clés avant de coder M8 et M9."
-statut: en-cours
+statut: a-tester
 jalon: M7B
 cree: 2026-11-29
 maj: 2026-12-01

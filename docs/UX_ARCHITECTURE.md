@@ -1,58 +1,47 @@
 # Architecture UX/UI — FabSBP (`M7B` / `R-027`)
 
-> **Statut : Ouverture `M7B` — Comparaison des 2 variantes d’agencement en cours de décision utilisateur (`A-011`).**
-> Les éléments dépendant du protocole filaire V2xx (`Position mesurée vs estimée`, `Surcharge d’avance live`) sont **explicitement marqués provisoires** dans l’attente de l’arbitrage `M4.2` (`R-023`). Aucune capacité non prouvée n’est présentée comme acquise.
+> **Statut : Variante A retenue par l’utilisateur (`A-011`) ; maquette complète des 7 scénarios + 4 schémas techniques livrée à tester (`A-012`).**
+> Les éléments dépendant du protocole filaire V2xx (`Position mesurée vs estimée`, `Surcharge d’avance live`) restent **explicitement marqués provisoires** jusqu’à l’arbitrage `M4.2` (`R-023`). Aucune capacité non prouvée n’est présentée comme acquise.
 
 ## 1. Hiérarchie des règles appliquées
 
-Conformément à [AGENTS.md](file:///Users/mugen/Documents/01_Projets/FabSBP/AGENTS.md) et à la skill `controller-ux-ui`, toute tension entre règles est tranchée dans l’ordre strict :
-
-1. **Sécurité et vérité machine (`controller-ux-ui`)** : asymétrie arrêt instantané (`>= 40 px`, un clic, zéro modale) vs démarrage armé ; séparation stricte `XY référencé` / `Origine XY` / `Référence Z` ; `Espace` réservé uniquement à `Pause` et neutralisé dans tout champ texte ; arrêt immédiat du jog sur `window.blur` ; distinction honnête *Position estimée (plan)* vs *Position mesurée*.
-2. **Identité et densité d’atelier (`fab-design-system`)** : liseré d’identité `#38BDF8` (2 px), thèmes sombre et clair à jetons CSS uniquement (aucune couleur en dur), contrôles de propriétés 28 px, `tabular-nums` sur toutes les cotes/temps, i18n FR/EN complet vérifié par TypeScript.
-3. **Clarté cognitive et pédagogie visuelle (`ux-modern-expert` + `fab-technical-diagram`)** : divulgation progressive *Guidé* par défaut / *Expert* à la demande, schémas vectoriels sans ambiguïté (prévus en phase 2 de `M7B` dès la disposition choisie).
-4. **Finition technique (`svelte-core-bestpractices` + `web-design-guidelines`)** : runes Svelte 5, `svelte-check` à 0 erreur / 0 avertissement d’accessibilité, contraste WCAG AA `>= 4.5:1`.
+1. **Sécurité et vérité machine (`controller-ux-ui`)** : asymétrie arrêt instantané (`40 px`, un clic, zéro modale) vs démarrage armé ; séparation stricte `XY référencé` / `X0` / `Y0` / `Z0 (Brut vs Plateau)` ; blocage automatique en cas de discordance entre la surface Z0 établie et la surface déclarée par le fichier `.sbp` ; verrouillage de la reprise directe si l’opérateur déplace la fraise pendant une pause ; `Espace` réservé uniquement à `Pause` et neutralisé dans tout champ texte ; arrêt immédiat du jog sur `window.blur` ; distinction visuelle *Position estimée (plan)* vs *Position mesurée*.
+2. **Identité et densité d’atelier (`fab-design-system`)** : liseré `#38BDF8` (2 px), logo portique [ui/public/logo.svg](file:///Users/mugen/Documents/01_Projets/FabSBP/ui/public/logo.svg), thèmes sombre et clair à jetons CSS uniquement, `tabular-nums`, i18n FR/EN complet vérifié par TypeScript.
+3. **Clarté cognitive et pédagogie visuelle (`ux-modern-expert`, `fab-technical-diagram`, `fab-illustration-system`)** : figure Hairline `gantry` à l’état vide, mode *Guidé* par défaut / *Expert* à la demande, 4 schémas vectoriels accessibles en un clic (`Axes 600 × 1200`, `Origine XY`, `Z Brut vs Plateau`, `Platine Z 3,2 mm`).
+4. **Finition technique (`svelte-core-bestpractices`, `web-design-guidelines`)** : runes Svelte 5, `svelte-check` à 0 erreur / 0 avertissement d’accessibilité, contraste WCAG AA `>= 4.5:1`.
 
 ---
 
-## 2. Diagnostic préalable des frictions cognitives (`ux-modern-expert`)
+## 2. Disposition retenue et exigences opérateur intégrées
 
-Avant la conception des variantes, 5 risques ergonomiques majeurs sur la ShopBot PRS 96×48 ont été identifiés :
+L’utilisateur a retenu la **Variante A — Cockpit Atelier 3 colonnes** (`A-011`) avec 5 exigences métier directement intégrées dans `ui/` et dans le profil machine [shopbot-prs-atelier.toml](file:///Users/mugen/Documents/01_Projets/FabSBP/profiles/shopbot-prs-atelier.toml) (rév. 3) :
 
-| # | Friction / risque atelier | Cause fréquente | Remède imposé dans FabSBP |
-| --- | --- | --- | --- |
-| 1 | **Plongée dans le martyr ou perte d’origine** | Fusion des zéros (« Zero All ») alors que la ShopBot possède des fins de course **XY uniquement** (`IN2`/`IN3`), pas de fin de course Z, une platine Z `3,2 mm` (`IN1`) et des `.sbp` VCarve tantôt `StockTop` tantôt `Spoilboard`. | 3 pastilles de confiance indépendantes (`XY référencé`, `Origine XY`, `Référence Z`), boutons séparés, rappel explicite de la référence Z déclarée par le fichier `.sbp`. |
-| 2 | **Temps de réaction perdu sous stress** | `Pause` et `Stop` noyés dans des boutons de 28 px ou derrière une confirmation. | Îlot d’arrêt épinglé, isolé, hauteur `40 px`, un clic sans modale, note explicite « Arrêt logiciel ≠ E-Stop physique ». |
-| 3 | **Surcharge cognitive pour un utilisateur occasionnel** | Affichage permanent de journaux série, trames brutes, codes `C2`/`C3`/`C6`/`C7` et bits d’E/S. | Mode **Guidé** par défaut (français concret + infobulles expliquant rôle et conséquence physique) ; bascule **Expert** à la demande (lecture seule). |
-| 4 | **Fausse confiance sur la télémétrie** | Pointeur outil animé sans dire s’il provient du contrôleur ou d’une estimation du plan. | Traitement visuel distinct : marqueur creux pointillé + badge `Position estimée (plan)` vs marqueur plein `Position mesurée (V2xx)` (conditionné à `M4.2`). |
-| 5 | **Pièges clavier d’une WebView bureau** | Réactivation d’un bouton `Démarrer` avec `Espace` ou mouvement continu bloqué si la fenêtre perd le focus. | `blur()` systématique après `Démarrer`, `Espace` câblé uniquement sur `Pause`, neutralisation totale dans les `<input>`, coupure jog sur `window.blur`. |
+1. **Plateau réel `X = 600 mm × Y = 1200 mm`** (orientation portrait 1:2, remplaçant le défaut générique `96 × 48"` lu dans `shopbot.ini`).
+2. **Envoi de la fraise à des coordonnées précises (`X`, `Y`, `Z`)** ([GoToCoordinates.svelte](file:///Users/mugen/Documents/01_Projets/FabSBP/ui/src/components/GoToCoordinates.svelte)) : repère Travail ou Machine, option « Remonter à Z sécurité avant XY », contrôle de bornes `600 × 1200 × 152,4 mm`, **validation explicite obligatoire** (Entrée ou bouton — aucune frappe ne déclenche de mouvement, `Échap` annule).
+3. **Définition manuelle séparée de `X0`, `Y0` et `Z0`** ([ManualZeroPanel.svelte](file:///Users/mugen/Documents/01_Projets/FabSBP/ui/src/components/ManualZeroPanel.svelte)) : jamais de bouton global « Zero All » ; `X0`, `Y0` et `Z0` restent indépendants, aux côtés du référencement `XY (IN2/IN3)` et du palpage Z `3,2 mm`.
+4. **Choix explicite de la surface `Z0` (`Dessus du brut` vs `Plateau / martyr`) + indicateur permanent** : sélecteur dédié lors du `Z0`, indicateur permanent dans la colonne droite ([TrustStrip.svelte](file:///Users/mugen/Documents/01_Projets/FabSBP/ui/src/components/TrustStrip.svelte)) et **blocage de démarrage immédiat** si la surface `Z0` établie contredit `&PWZorigin` du fichier `.sbp`.
+5. **Commande manuelle Marche / Arrêt de l’aspiration** : bouton dédié dans la colonne droite pilotant la sortie contrôleur configurable (`OUT5` par défaut parmi les bornes libres `OUT5`–`OUT12`), avec option d’asservissement broche dans l’écran Profil.
 
 ---
 
-## 3. Les 2 variantes d’agencement soumises au choix utilisateur
+## 3. Les 7 scénarios interactifs couverts (`ui/`)
 
-Les deux variantes sont **manipulables en direct** dans `ui/` (`cd ui && npm run dev`, touche `V` ou sélecteur en haut pour basculer instantanément en sombre/clair, FR/EN, `Prêt / Usinage / Pause / Alarme`).
-
-### Variante A — « Cockpit Atelier 3 colonnes » (fidèle Fab classic)
-
-- **Colonne gauche (`296 px`)** : parcours séquentiel numéroté (`1. Programme OpenSBP`, `2. Préparation XY & Z`, `3. Déplacements manuels`).
-- **Centre (`1fr`)** : canevas trajectoire ShopBot PRS `2438 × 1219 mm` + bandeau de progression du plan en bas.
-- **Colonne droite (`316 px`)** : **îlot `Pause` / `Stop` / `Démarrer` épinglé tout en haut (hors scroll)**, suivi des coordonnées Travail/Machine, des 3 badges de confiance + broche HSD, et des messages / bloc Expert.
-- **Forces** : cohérence immédiate avec FabSpeed / FabVents ; toutes les commandes (préparation + jog) visibles sans changer d’onglet ; grande hauteur pour le canevas.
-- **Compromis** : le canevas est légèrement moins large pour une table de ratio 2:1 (`96 × 48`) ; l’œil regarde à droite pour `Pause`/`Stop` et les coordonnées.
-
-### Variante B — « Pupitre Panoramique + Bandeau fixe d’état & sécurité »
-
-- **Bandeau supérieur permanent (sous l’AppBar)** : à gauche **Coordonnées Travail + Machine (`tabular-nums`)**, au centre **pastilles de confiance XY/Z + broche HSD**, à droite **îlot `Pause` / `Stop` / `Démarrer` (`40 px`)** — tout ce qui est vital pendant l’usinage reste dans une seule ligne de regard au-dessus de la trajectoire.
-- **Colonne gauche unique (`304 px`) à 3 onglets contextuels** : `Préparer` | `Piloter` | `Expert`.
-- **Zone principale (`1fr`, ~75 % de la largeur)** : grand canevas panoramique adapté au format `2438 × 1219 mm` + bandeau de progression du plan.
-- **Forces** : canevas beaucoup plus généreux pour visualiser une grande plaque ShopBot ; lecture simultanée du pointeur outil, des coordonnées et de `Pause`/`Stop` sans balayer toute la largeur ; zéro encombrement latéral.
-- **Compromis** : nécessite un clic d’onglet (`Préparer` ↔ `Piloter`) pour basculer entre mise en origine et jog.
+1. **État vide (`1. Vide`)** : figure Hairline `gantry` (`made('gantry')`) au repos + zone de chargement des 3 fichiers `.sbp` réels de l’atelier (`tr9.sbp`, `contour-1.sbp`, `trophee.sbp`).
+2. **Profil machine (`2. Profil`)** : valeurs confirmées (`600 × 1200 × 152,4 mm`, `COM6`/`COM7`, HSD `18 000 tr/min`, platine `3,2 mm`), sélection de la sortie aspiration (`OUT5`–`OUT12`) et liste des 4 `placeholder` restants.
+3. **Préparation guidée (`3. Préparation`)** : `XY Home`, `X0`, `Y0`, `Z0` (Brut vs Plateau), contrôle de concordance `.sbp`, envoi aux coordonnées, jog et accès aux 4 schémas techniques.
+4. **Usinage nominal (`4. Usinage`)** : canevas `600 × 1200 mm` avec emprise réelle, trajet exécuté/restant, progression du plan, temps écoulé/restant, bascule honnête *Position estimée (plan)* vs *Position mesurée (si `M4.2`)*.
+5. **Pause confirmée & intervention (`5. Pause`)** : arrêt confirmé à 64,2 % ; tout jog ou `Aller aux coordonnées` durant la pause déclenche le **verrou de reprise directe** et impose une étape « Préparer la ré-entrée sécurisée ».
+6. **Reprise guidée (`6. Reprise`)** : dernier événement confirmé `E001890` (ligne `1942`), jalon sûr `R017` (recouvrement `5 mm`), 4 vérifications opérateur obligatoires avant ré-armement.
+7. **Alarme bloquante (`7. Alarme`)** : coupure `IN4 (Stop)`, invalidation de confiance `X0`/`Y0`/`Z0`, arrêt aspiration, blocage démarrage et procédure d’acquittement.
 
 ---
 
-## 4. Suite de `M7B` après ton choix (`A-011`)
+## 4. Contrat d’états à exposer par le démon Rust (`M8` & `M9`)
 
-Dès que tu auras choisi **Variante A**, **Variante B** (ou un panachage précis) :
-1. Implémentation complète des **7 scénarios interactifs** dans la disposition retenue : (1) état vide Hairline + ouverture `.sbp`, (2) assistant initial `MachineProfile`, (3) préparation guidée XY/Z, (4) usinage nominal, (5) pause confirmée & intervention manuelle exigeant un plan de reprise, (6) reprise guidée après coupure/incident, (7) alarme bloquante.
-2. Intégration des **4 schémas techniques vectoriels** (`fab-technical-diagram`, sombre + clair) : axes portique X/Y/Z, origine XY (coin brut vs butée fixe), référence Z (dessus brut vs martyr), mise en place de la platine Z `3,2 mm`.
-3. Verrouillage final du contrat d’états avec les décisions réelles de `M4.2` (`R-023`) pour alimenter `M8` et `M9`.
+Le démon `fabsbp-daemon` devra exposer via son flux IPC NDJSON ([ADR-0001](file:///Users/mugen/Documents/01_Projets/FabSBP/docs/adr/ADR-0001-isolation-demon-et-ipc.md)) les champs suivants pour alimenter directement cette interface :
+
+- **`ProgramState`** : identifiant/SHA-256 du plan, nom du fichier, emprise XYZ (mm), surface Z déclarée (`stock_top` / `spoilboard`), Z sécurité, épaisseur brut, nombre d’événements, durée estimée.
+- **`MachineState`** : coordonnées Machine & Travail (mm), **source de position (`measured` vs `plan_estimated`)**, confiances indépendantes (`xy_homed`, `x_origin_trusted`, `y_origin_trusted`, `z_ref_trusted`, `established_z_surface`), état broche HSD (`rpm`, `running`), état sorties (`OUT1`, `OUT4`, `dust_output_pin`, `dust_active`), état entrées (`IN1`–`IN5`), alarme active.
+- **`JobSetupState`** : `ready_to_run`, liste des raisons bloquantes typées (`no_file`, `alarm_active`, `z_surface_mismatch`, `jogged_during_pause`, `recovery_checks_incomplete`, `origin_untrusted`).
+- **`ExecutionState`** : cycle de vie (`idle`, `ready`, `running`, `pause_requested`, `paused`, `manual_intervention`, `resume_preparation`, `alarm`), progression du plan (%), temps écoulé / restant / en pause, événement courant & dernier jalon journal, surcharge d’avance (uniquement si confirmée en `M4.2`).
+- **Commandes IPC dédiées** : `go_to_coordinates(frame, x, y, z, safe_z_first)`, `set_manual_zero(axis, surface_opt)`, `probe_z(surface)`, `home_xy()`, `set_dust_extraction(on)`, `jog_step` / `jog_hold_stop`, `start`, `pause`, `stop_abort`, `prepare_safe_reentry`, `resume_from_checkpoint(id, checks)`.

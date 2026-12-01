@@ -1,20 +1,29 @@
 <script lang="ts">
-  // Canevas trajectoire vectoriel (SVG) respectant les jetons app.css dans les
-  // deux thèmes. Représente l'enveloppe réelle ShopBot PRS 96×48 (2438×1219 mm),
-  // le zéro machine M0, l'origine travail W0, le brut tr9.sbp (567×449 mm),
-  // le trajet exécuté vs restant, et le marqueur outil (plein = mesuré,
-  // creux en pointillés = estimé par le plan).
-  import { mock } from '../lib/mockMachine.svelte';
+  // Canevas trajectoire vectoriel (SVG) respectant les dimensions réelles du
+  // plateau atelier : X = 600 mm × Y = 1200 mm (ratio portrait 1:2).
+  // Affiche les bornes réelles des fichiers atelier (tr9.sbp, contour-1.sbp,
+  // trophee.sbp), M0 vs W0, indicateur Z0 (Brut vs Plateau) et marqueur outil.
+  import { mock, TABLE_X_MM, TABLE_Y_MM } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
 
-  // Conversion mm machine -> repère SVG (table 2438×1219 mm mappée dans 960×480).
-  const sx = (mmX: number) => 40 + (mmX / 2438.4) * 880;
-  const sy = (mmY: number) => 460 - (mmY / 1219.2) * 420;
+  // Plateau X=600 × Y=1200 mm mappé proprement dans un viewBox portrait 440×680.
+  const X0 = 60;
+  const Y_TOP = 32;
+  const W = 310;
+  const H = 620;
+
+  const sx = (mmX: number) => X0 + (mmX / TABLE_X_MM) * W;
+  const sy = (mmY: number) => Y_TOP + H - (mmY / TABLE_Y_MM) * H;
 
   const toolSvgX = $derived(sx(mock.machineX));
   const toolSvgY = $derived(sy(mock.machineY));
-  const originSvgX = sx(mock.originOffsetX);
-  const originSvgY = sy(mock.originOffsetY);
+  const originSvgX = $derived(sx(mock.originOffsetX));
+  const originSvgY = $derived(sy(mock.originOffsetY));
+
+  const job = $derived(mock.loadedJob);
+  const stockW = $derived(job ? (job.sizeXMm / TABLE_X_MM) * W : 0);
+  const stockH = $derived(job ? (job.sizeYMm / TABLE_Y_MM) * H : 0);
+  const stockTopY = $derived(job ? sy(mock.originOffsetY + job.sizeYMm) : originSvgY);
 </script>
 
 <div class="canvas-wrap">
@@ -30,68 +39,66 @@
   </div>
 
   <div class="stage">
-    <svg viewBox="0 0 960 500" role="img" aria-label={t('canvas.title')}>
+    <svg viewBox="0 0 440 684" role="img" aria-label={t('canvas.title')}>
       <title>{t('canvas.title')}</title>
-      <!-- Plateau ShopBot PRS 2438.4 × 1219.2 mm -->
-      <rect x="40" y="40" width="880" height="420" rx="3" class="table-rect" />
 
-      <!-- Grille 200 mm -->
-      {#each [200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200] as gx (gx)}
-        <line x1={sx(gx)} y1="40" x2={sx(gx)} y2="460" class="grid-line" />
+      <!-- Plateau réel 600 × 1200 mm -->
+      <rect x={X0} y={Y_TOP} width={W} height={H} rx="3" class="table-rect" />
+
+      <!-- Grille tous les 100 mm -->
+      {#each [100, 200, 300, 400, 500] as gx (gx)}
+        <line x1={sx(gx)} y1={Y_TOP} x2={sx(gx)} y2={Y_TOP + H} class="grid-line" />
+        <text x={sx(gx)} y={Y_TOP + H + 15} text-anchor="middle" class="tick-lbl">{gx}</text>
       {/each}
       {#each [200, 400, 600, 800, 1000] as gy (gy)}
-        <line x1="40" y1={sy(gy)} x2="920" y2={sy(gy)} class="grid-line" />
+        <line x1={X0} y1={sy(gy)} x2={X0 + W} y2={sy(gy)} class="grid-line" />
+        <text x={X0 - 8} y={sy(gy) + 3} text-anchor="end" class="tick-lbl">{gy}</text>
       {/each}
 
       <!-- Axes machine X / Y -->
-      <line x1="40" y1="460" x2="920" y2="460" class="axis-line" />
-      <line x1="40" y1="460" x2="40" y2="40" class="axis-line" />
-      <text x="905" y="478" class="axis-lbl">+X</text>
-      <text x="20" y="54" class="axis-lbl">+Y</text>
-      <text x="770" y="60" class="table-lbl">{t('canvas.tableLabel')}</text>
+      <line x1={X0} y1={Y_TOP + H} x2={X0 + W} y2={Y_TOP + H} class="axis-line" />
+      <line x1={X0} y1={Y_TOP + H} x2={X0} y2={Y_TOP} class="axis-line" />
+      <text x={X0 + W + 8} y={Y_TOP + H + 4} class="axis-lbl">+X 600</text>
+      <text x={X0 - 4} y={Y_TOP - 10} class="axis-lbl">+Y 1200 mm</text>
 
-      <!-- Brut tr9.sbp (567 × 449 mm posé à W0 = 180, 140 mm) -->
-      <rect
-        x={originSvgX}
-        y={sy(mock.originOffsetY + 449)}
-        width={(567 / 2438.4) * 880}
-        height={(449 / 1219.2) * 420}
-        class="stock-rect"
-      />
-      <text x={originSvgX + 6} y={sy(mock.originOffsetY + 449) - 6} class="stock-lbl">
-        {t('canvas.stockLabel')}
-      </text>
+      {#if job}
+        <!-- Emprise réelle du fichier chargé -->
+        <rect x={originSvgX} y={stockTopY} width={stockW} height={stockH} class="stock-rect" />
+        <text x={originSvgX + 5} y={Math.max(Y_TOP + 14, stockTopY - 6)} class="stock-lbl">
+          {job.name} ({job.sizeXMm} × {job.sizeYMm} × {job.thicknessMm} mm)
+        </text>
 
-      <!-- Rapide depuis W0 vers entrée de coupe -->
-      <path
-        d={`M ${originSvgX} ${originSvgY} L ${sx(mock.originOffsetX + 45)} ${sy(mock.originOffsetY + 42)}`}
-        class="path-rapid"
-      />
+        <!-- Rapide depuis W0 vers point d'entrée -->
+        <path
+          d={`M ${originSvgX} ${originSvgY} L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
+          class="path-rapid"
+        />
 
-      <!-- Trajet exécuté (vert) -->
-      <path
-        d={`M ${sx(mock.originOffsetX + 45)} ${sy(mock.originOffsetY + 42)}
-            L ${sx(mock.originOffsetX + 520)} ${sy(mock.originOffsetY + 42)}
-            Q ${sx(mock.originOffsetX + 545)} ${sy(mock.originOffsetY + 42)} ${sx(mock.originOffsetX + 545)} ${sy(mock.originOffsetY + 80)}
-            L ${sx(mock.originOffsetX + 545)} ${sy(mock.originOffsetY + 370)}
-            Q ${sx(mock.originOffsetX + 545)} ${sy(mock.originOffsetY + 410)} ${sx(mock.originOffsetX + 495)} ${sy(mock.originOffsetY + 410)}
-            L ${toolSvgX} ${toolSvgY}`}
-        class="path-done"
-      />
+        <!-- Trajet exécuté (vert) -->
+        {#if mock.progressPct > 0}
+          <path
+            d={`M ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+                L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+                L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
+                L ${toolSvgX} ${toolSvgY}`}
+            class="path-done"
+          />
+        {/if}
 
-      <!-- Trajet restant (bleu-gris) -->
-      <path
-        d={`M ${toolSvgX} ${toolSvgY}
-            L ${sx(mock.originOffsetX + 90)} ${sy(mock.originOffsetY + 410)}
-            Q ${sx(mock.originOffsetX + 45)} ${sy(mock.originOffsetY + 410)} ${sx(mock.originOffsetX + 45)} ${sy(mock.originOffsetY + 365)}
-            L ${sx(mock.originOffsetX + 45)} ${sy(mock.originOffsetY + 42)}`}
-        class="path-planned"
-      />
+        <!-- Trajet restant (bleu-gris) -->
+        <path
+          d={`M ${mock.progressPct > 0 ? toolSvgX : sx(mock.originOffsetX + job.sizeXMm * 0.12)}
+              ${mock.progressPct > 0 ? toolSvgY : sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+              L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
+              L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
+          class="path-planned"
+        />
+      {/if}
 
-      <!-- Zéro Machine M0 (fins de course XY) -->
-      <g transform={`translate(40, 460)`}>
+      <!-- Zéro Machine M0 (IN2/IN3) -->
+      <g transform={`translate(${X0}, ${Y_TOP + H})`}>
         <rect x="-5" y="-5" width="10" height="10" class="mark-m0" />
-        <text x="10" y="18" class="mark-lbl-m0">M0</text>
+        <text x="-28" y="4" class="mark-lbl-m0">M0</text>
       </g>
 
       <!-- Origine Travail W0 -->
@@ -99,10 +106,10 @@
         <circle r="5.5" class="mark-w0" />
         <line x1="-9" y1="0" x2="9" y2="0" class="mark-w0-cross" />
         <line x1="0" y1="-9" x2="0" y2="9" class="mark-w0-cross" />
-        <text x="10" y="14" class="mark-lbl-w0">W0</text>
+        <text x="9" y="13" class="mark-lbl-w0">W0</text>
       </g>
 
-      <!-- Position outil : distinction explicite mesurée (plein) vs estimée (creux pointillé) -->
+      <!-- Position outil : mesurée (plein) vs estimée (creux pointillé) -->
       <g transform={`translate(${toolSvgX}, ${toolSvgY})`}>
         {#if mock.telemetryMode === 'measured'}
           <circle r="11" class="tool-halo-measured" />
@@ -132,10 +139,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--s3);
+    gap: var(--s2);
     padding: 6px var(--s3);
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
   }
 
   .ctitle {
@@ -147,7 +155,7 @@
   .legend {
     display: flex;
     align-items: center;
-    gap: var(--s3);
+    gap: var(--s2);
     flex-wrap: wrap;
   }
 
@@ -161,7 +169,7 @@
 
   .sw {
     display: inline-block;
-    width: 12px;
+    width: 11px;
     height: 3px;
     border-radius: 2px;
   }
@@ -190,6 +198,7 @@
     place-items: center;
     min-height: 0;
     padding: var(--s2);
+    overflow: hidden;
   }
 
   svg {
@@ -215,9 +224,9 @@
   }
 
   .axis-lbl,
-  .table-lbl {
+  .tick-lbl {
     fill: var(--text-muted);
-    font-size: 11px;
+    font-size: 10px;
     font-family: var(--font);
   }
 
@@ -229,7 +238,7 @@
 
   .stock-lbl {
     fill: var(--accent-text);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 500;
     font-family: var(--font);
   }
@@ -265,7 +274,7 @@
 
   .mark-lbl-m0 {
     fill: var(--origin-machine);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
   }
 
@@ -282,7 +291,7 @@
 
   .mark-lbl-w0 {
     fill: var(--origin-work);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
   }
 

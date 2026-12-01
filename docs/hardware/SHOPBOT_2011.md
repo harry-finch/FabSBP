@@ -2,20 +2,20 @@
 
 > **Statut : complétée sur preuves terrain le 1er décembre 2026 (`M1` / [R-002](../../roadmap/items/R-002-m1-recherche-statique-et-identification-du.md)).**
 > **Autorité matérielle : `LEVEL 0 — OFFLINE / PASSIVE ONLY`.**
-> Note historique : le fichier conserve son nom `SHOPBOT_2011.md` issu du cadrage initial ; les relevés confirment en réalité une **ShopBot PRS Standard 96×48 fabriquée en mai 2016** (`PRSS052016I2SCB04414`).
+> Note historique : le fichier conserve son nom `SHOPBOT_2011.md` issu du cadrage initial ; les relevés confirment un boîtier **ShopBot PRS Standard fabriqué en mai 2016** (`PRSS052016I2SCB04414`) sur un plateau utile mesuré à **`600 × 1200 mm`** (X × Y).
 
 ## 1. Identification machine, armoire et motorisation
 
 | Champ | Valeur relevée | Source | Confiance |
 | --- | --- | --- | --- |
-| Modèle de machine | **ShopBot PRS Standard 96×48** (`PRSS` = PRS Standard, 05/2016) | Étiquette boîtier (`PRSS052016I2SCB04414`), moteurs VEXTA, `shopbot.ini` | `CONFIRMED` |
+| Modèle de machine | **ShopBot PRS Standard** (`PRSS` = PRS Standard, 05/2016 ; plateau utile `600 × 1200 mm`) | Étiquette boîtier (`PRSS052016I2SCB04414`), moteurs VEXTA, mesure opérateur | `CONFIRMED` |
 | Numéro de série boîtier | `PRSS052016I2SCB04414` (affiché `PRSS052016I2S` dans SB3) | Photo PCB + relevé SB3 (`FICHE_RELEVE_ATELIER.md`) | `CONFIRMED` |
 | Carte contrôleur / interface | **ShopBot Tools, Inc. `P/N 00249`** (Copyright 2009) | Photo PCB (`PXL_20261201_105930247.jpg`) | `CONFIRMED` |
 | Firmware contrôleur | **`222`** (génération V2xx / V222) | Fenêtre SB3 (sans requête custom) | `CONFIRMED` |
 | Moteurs pas-à-pas | **Oriental Motor VEXTA 2-PHASE `A7328-9412KTG`** (`0.5°/STEP`, réducteur `SB296-2TH3.6`, `0.95 Ω`) | Photo moteur (`PXL_20261201_105737434.jpg`) | `CONFIRMED` |
 | Résolutions pas/mm (`VU` `shopbot.ini`) | `X = 72.183661` · `Y = 72.183661` · `Z = 90.229567` pas/mm | `C:\ProgramData\ShopBot\ShopBot 3\shopbot.ini` | `CONFIRMED` |
-| Course utile table (`VP` `shopbot.ini`) | **`2438.4 × 1219.2 × 152.4 mm`** (96" × 48" × 6") | `shopbot.ini` (`VP`) | `CONFIRMED` |
-| Limites logicielles (`VL` `shopbot.ini`) | `X ∈ [-12.7, 2451.1]` · `Y ∈ [-12.7, 1231.9]` · `Z ∈ [-50.8, 203.2]` mm | `shopbot.ini` (`VL`) | `CONFIRMED` |
+| Course utile physique du plateau | **`X = 600 mm` · `Y = 1200 mm` · `Z = 152.4 mm`** *(attention : `shopbot.ini` `VP` contenait la valeur générique `96" × 48"` = `2438.4 × 1219.2 mm` ; la mesure opérateur prévaut et concorde avec `tr9.sbp` X=567 mm et `contour-1.sbp` Y=750 mm)* | Mesure opérateur atelier (`2026-12-01`) + `shopbot.ini` `VP` Z | `CONFIRMED` |
+| Limites logicielles (`VL` `shopbot.ini`) | `shopbot.ini` déclarait `X ∈ [-12.7, 2451.1]` · `Y ∈ [-12.7, 1231.9]` · `Z ∈ [-50.8, 203.2]` mm ; à borner sur le plateau réel **`X ≤ 600 mm` / `Y ≤ 1200 mm`** dans FabSBP | `shopbot.ini` (`VL`) + correction plateau opérateur | `CONFIRMED` |
 | Vitesses rapides / avance (`VS` `shopbot.ini`) | Rapides `jog_xy = 152.4 mm/s` (**9144 mm/min**), `jog_z = 76.2 mm/s` (**4572 mm/min**) ; avance défaut `13.3 mm/s` (`798 mm/min`) ; fichiers VCarve jusqu’à `MS, 99.6, 29.9` (`5976` / `1794 mm/min`) | `shopbot.ini` (`VS`) et `Contour 1.sbp` | `CONFIRMED` |
 | Alimentation & puissance armoire | Sectionneur 230 VAC, contacteur **`AEG LS7K 01E`**, transfo torique **`AnTek AN-5445`**, fusibles `63V DC 10A`, `24V DC 2A`, `5V DC 1A` | Photo armoire (`PXL_20261201_105934675.jpg`) | `CONFIRMED` |
 
