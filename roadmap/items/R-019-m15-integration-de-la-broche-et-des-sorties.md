@@ -1,18 +1,44 @@
 ---
 id: R-019
 titre: "M15 — Intégration de la broche et des sorties"
-resume: "Intégrer les sorties dangereuses après validation de l’exécution des mouvements et sous supervision."
-statut: idee
+resume: "Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée."
+statut: specifiee
 jalon: M15
 cree: 2026-11-29
-maj: 2026-11-29
+maj: 2026-12-01
 livree:
 ---
-## Cadrage et prérequis
+## But
 
-- Niveau 7 : procédure humaine explicite et supervisée pour la commande de l’électrobroche industrielle (VFD : démarrage, consigne/état si piloté, arrêt, états de défaut) et pour l’asservissement de l’aspiration des copeaux sur entrée/sortie du contrôleur lorsqu’il est câblé et qualifié.
-- N’activer dans les séquences avant/après tâche du `MachineProfile` (`R-009`, `R-012`) chaque action de broche VFD ou d’aspiration qu’après son autorisation et sa validation matérielle propres ; une ligne de configuration ne vaut jamais autorité matérielle à elle seule.
+Donner à FabSBP la maîtrise complète et sûre de l’électrobroche HSD `AT/MT 1073-070` (`18 000 tr/min`) — à la fois la marche/arrêt (`OUT1`/`OUT4` sur `COM6`) et le réglage réel vérifié de la vitesse de rotation (`Modbus RTU` sur `COM7`, que SB3 ne pilotait pas correctement avant notre diagnostic `M2`) — ainsi que la commande d’aspiration des copeaux sur sortie auxiliaire (`OUT5`–`OUT12`) lorsqu’elle est câblée, le tout avant la première coupe dans la matière.
 
-## Source et état
+## Inclus
 
-Source : [FABSBP_MASTER_PROMPT_v1.2.md](../../FABSBP_MASTER_PROMPT_v1.2.md), section M15, précisé le 29 novembre 2026 avec les équipements atelier (VFD et aspiration asservie). Élément en statut `idee`.
+- Déverrouillage explicite de l’autorité `LEVEL 7 — SPINDLE & OUTPUTS` avec procédure supervisée dédiée (`docs/protocol/TEST_PROTOCOL_M15.md`, **sans fraise**, pince/écrou serré ou broche dégagée, arrêt d’urgence sous la main).
+- **Pilotage broche natif obligatoire (`COM6` + `COM7`)** :
+  - Avant tout démarrage `OUT1` : envoi de la consigne RPM sur `COM7` (`FC 0x10`, reg `0x0280`, bornée à la plage sûre de la broche HSD du profil), **relecture de confirmation (`FC 0x03`, reg `0x0023`)**, et **refus de démarrer** si `COM7` ne répond pas ou si la vitesse relue diverge.
+  - Démarrage broche via `0xF0` (`OUT1` + `OUT4`, miroir vérifié dans `ST50[49]`) avec temporisation de montée en régime (`spindle_warmup_s`) avant tout mouvement d’usinage.
+  - Changement de vitesse supervisé (`10 000` → `12 000 tr/min`), arrêt propre (`0xF0 00 00`), et coupure automatique garantie sur `Pause`, `Abort`, `IN4` Stop, perte USB ou fermeture du démon.
+- **Commande manuelle et séquencée d’aspiration (`OUT5`–`OUT12`) — qualification séparée et optionnelle** :
+  - Si le relais/contacteur d’aspiration est câblé sur l’armoire : qualification dédiée ON/OFF + intégration dans les séquences avant/après tâche (`M9A`).
+  - Si le câblage aspiration n’est pas encore installé à l’atelier : la sortie reste marquée `non qualifiée / désactivée` dans le profil sans bloquer la validation de la broche ni le passage à `M16`.
+
+## Hors périmètre
+
+- Tout enlèvement de matière ou coupe dans un matériau (`R-020` / `M16`).
+- L’activation automatique d’une sortie non qualifiée par simple modification du fichier profil (une ligne TOML ne vaut jamais autorité matérielle).
+
+## Dépendances
+
+- `R-017` (`M13` exécution en l’air validée), `R-018` (`M14` reprise validée) et preuves filaires `M2` (`06` + `08-spindle.pcapng`).
+
+## Critères d'acceptation
+
+- En l’absence de réponse valide sur `COM7` (ou si la consigne demandée sort de la plage du profil), FabSBP refuse d’activer `OUT1` et affiche la cause exacte.
+- Sur machine réelle (sans fraise) : `10 000 tr/min` puis `12 000 tr/min` commandés depuis l’app bureau macOS se confirment à la fois en relecture Modbus `0x0023`, sur l’afficheur du variateur et à l’oreille ; `ST50[49]` reflète exactement `OUT1`/`OUT4`.
+- Appuyer sur `Pause`, `Stop` ou simuler un défaut coupe immédiatement `OUT1`/`OUT4` (`ST50[49] == 0x00`) ; un essai en l’air complet avec broche active respecte la séquence montée en régime → parcours → arrêt broche.
+- Si l’aspiration est câblée, sa commande ON/OFF est vérifiée indépendamment ; sinon son état non qualifié est clairement affiché sans bloquer `M16`.
+
+## Vérifications de l'utilisateur
+
+- Exécuter à l’atelier `docs/protocol/TEST_PROTOCOL_M15.md` (sans fraise, zone dégagée) : vérifier l’allumage/arrêt broche, le changement réel de vitesse (`10 000` / `12 000 tr/min`) sur le variateur, la coupure immédiate sur `Pause`/`Stop`, et l’aspiration si câblée.

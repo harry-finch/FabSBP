@@ -30,20 +30,20 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Guider la création et la modification d’un MachineProfile TOML dans l’app bureau sans formulaire intimidant, avec schémas techniques et résumé de préparation.
 11. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · Spécifiée · jalon M9A
    Exécuter pas à pas sur faux matériel les séquences structurées de préparation avant tâche et de dégagement/stationnement après tâche issues du profil.
-12. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Idée · jalon M12
-   Ajouter le jogging manuel borné en vitesse, l’arrêt contrôlé et l’établissement explicite manuel de l’origine XY et de la référence Z.
-13. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Idée · jalon M12
-   Qualifier séparément les fins de course et la platine Z, puis implémenter le référencement et le palpage Z supervisés.
-14. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Idée · jalon M13
-   Exécuter un petit plan validé sans broche ni coupe, avec profil et préparation contrôlés.
-15. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Idée · jalon M14
-   Éprouver reprise rapide et récupération guidée par des interruptions maîtrisées sans coupe.
-16. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Idée · jalon M15
-   Intégrer les sorties dangereuses après validation de l’exécution des mouvements et sous supervision.
-17. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Idée · jalon M16
-   Réaliser une petite coupe supervisée avec outil et fichier connus et paramètres prudents.
-18. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Idée · jalon M17
-   Définir puis exécuter une campagne représentative avec critères d’acceptation et risques résiduels documentés.
+12. **[R-016 M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z](roadmap/items/R-016-m12-deplacements-manuels-et-fondations-des-zeros.md)** · Spécifiée · jalon M12
+   Activer dans l’application bureau macOS le jogging manuel borné, GoToCoordinates, l’arrêt contrôlé immédiat et la pose manuelle séparée de X0, Y0 et Z0.
+13. **[R-026 M12.2 — Référencement machine et palpage Z motorisé](roadmap/items/R-026-m12-2-referencement-machine-et-palpage-z.md)** · Spécifiée · jalon M12
+   Qualifier séparément les fins de course XY (IN2/IN3) et la platine Z (IN1), puis implémenter le référencement XY double passe et le double palpage Z supervisés.
+14. **[R-017 M13 — Exécution automatique sans usinage](roadmap/items/R-017-m13-execution-automatique-sans-usinage.md)** · Spécifiée · jalon M13
+   Exécuter en l’air (broche coupée, sans fraise) un fichier .sbp réel validé depuis l’app bureau macOS avec préparation guidée, ETA live, pause, variation d’avance et arrêt propre.
+15. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
+   Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
+16. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
+   Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
+17. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
+   Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
+18. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
+   Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
 
 ## Actions à faire
 
