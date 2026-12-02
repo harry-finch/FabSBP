@@ -2,11 +2,11 @@
 id: R-025
 titre: "M9.3 — Assistant initial et inspecteur de profil machine"
 resume: "Guider la création et la modification d’un MachineProfile TOML dans l’app bureau sans formulaire intimidant, avec schémas techniques et résumé de préparation."
-statut: a-tester
+statut: livree
 jalon: M9
 cree: 2026-11-29
 maj: 2026-12-02
-livree:
+livree: 2026-12-02
 ---
 ## But
 

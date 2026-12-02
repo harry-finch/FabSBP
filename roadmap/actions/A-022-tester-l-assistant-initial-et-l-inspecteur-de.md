@@ -3,10 +3,10 @@ id: A-022
 type: tester
 titre: "Tester l'assistant initial et l'inspecteur de profil machine (M9.3)"
 element: R-025
-statut: a-faire
+statut: fait
 cree: 2026-12-02
 par: agent
-fait:
+fait: 2026-12-02
 ---
 
 Redémarrer le démon compilé puis lancer l'application bureau macOS :
