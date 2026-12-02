@@ -8,13 +8,13 @@
   import Figure from './Figure.svelte';
   import ToolpathCanvas from './ToolpathCanvas.svelte';
   import ProgressFooter from './ProgressFooter.svelte';
+  import ProfileManager from './ProfileManager.svelte';
   import { made } from '../lib/figures';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
-  import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, RotateCcw, ShieldAlert, SlidersHorizontal } from '@lucide/svelte';
+  import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, RotateCcw, ShieldAlert } from '@lucide/svelte';
 
   const gantryFigure = made('gantry');
-  const dustPins = [5, 6, 7, 8, 9, 10, 11, 12];
 </script>
 
 {#if mock.scenario === 'empty'}
@@ -48,65 +48,7 @@
     </div>
   </div>
 {:else if mock.scenario === 'profile'}
-  <div class="doc-stage">
-    <div class="card">
-      <div class="card-head">
-        <SlidersHorizontal size={16} />
-        <div>
-          <h2>{t('profile.title')}</h2>
-          <p class="sub">{t('profile.subtitle')}</p>
-        </div>
-        <button class="btn primary ml" type="button" onclick={() => mock.selectScenario('setup')}>
-          {t('profile.backBtn')}
-        </button>
-      </div>
-
-      <div class="grid2">
-        <div class="box">
-          <h3>{t('profile.secGeom')}</h3>
-          <dl class="kv">
-            <dt>Contrôleur USB #1</dt><dd>CP210x COM6 (fw 222)</dd>
-            <dt>Plateau réel (X × Y)</dt><dd class="tabular strong">600 × 1 200 mm</dd>
-            <dt>Course Z</dt><dd class="tabular">152,4 mm</dd>
-            <dt>Fins de course</dt><dd>X (IN2) + Y (IN3) NC · Z absent</dd>
-            <dt>Platine palpage Z</dt><dd class="tabular">3,2 mm (IN1)</dd>
-          </dl>
-        </div>
-
-        <div class="box">
-          <h3>{t('profile.secSpindle')}</h3>
-          <dl class="kv">
-            <dt>Broche VFD</dt><dd>HSD AT/MT 1073-070 (18 000 tr/min)</dd>
-            <dt>Liaison broche</dt><dd>COM7 SpindleControl + OUT1</dd>
-          </dl>
-          <div class="dust-cfg">
-            <label class="cfg-row">
-              <span>{t('profile.dustPinLabel')}</span>
-              <select class="input" bind:value={mock.dustOutputPin}>
-                {#each dustPins as pin (pin)}
-                  <option value={pin}>OUT{pin}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="cfg-check">
-              <input type="checkbox" bind:checked={mock.dustAutoWithSpindle} />
-              <span>{t('profile.dustAutoLabel')}</span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div class="box warn-box">
-        <h3>{t('profile.secPlaceholders')}</h3>
-        <ul class="ph-list">
-          <li><code>max_cut_feed_xy</code> — plafond coupe XY atelier à confirmer (M12/M16)</li>
-          <li><code>max_cut_feed_z</code> — plafond plongée Z atelier à confirmer</li>
-          <li><code>spindle.min_rpm</code> — régime minimal sûr variateur HSD à vérifier</li>
-          <li><code>z_plate.approach_feed_mm_min</code> — vitesse d’approche palpage Z (M12.2)</li>
-        </ul>
-      </div>
-    </div>
-  </div>
+  <ProfileManager />
 {:else if mock.scenario === 'recovery'}
   <div class="doc-stage">
     <div class="card">
@@ -312,12 +254,6 @@
     border-radius: var(--radius-lg);
   }
 
-  .card-head {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--s3);
-  }
-
   .card h2 {
     margin: 0;
     font-size: 15px;
@@ -367,11 +303,6 @@
     border-radius: var(--radius);
   }
 
-  .warn-box {
-    border-color: var(--warning-border);
-    background: var(--warning-tint);
-  }
-
   .kv {
     display: grid;
     grid-template-columns: 1fr auto;
@@ -382,27 +313,9 @@
 
   .kv dt { color: var(--text-secondary); }
   .kv dd { margin: 0; text-align: right; color: var(--text-primary); }
-  .kv dd.strong { font-weight: 700; color: var(--accent-text); }
   .kv dd.mono { font-family: var(--mono); }
   .kv dd.ok-txt { font-weight: 700; color: var(--success); }
 
-  .dust-cfg {
-    margin-top: var(--s3);
-    padding-top: var(--s2);
-    border-top: 1px solid var(--divider);
-    display: grid;
-    gap: var(--s2);
-  }
-
-  .cfg-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--s2);
-    font-size: var(--fs-sm);
-  }
-
-  .cfg-check,
   .chk {
     display: flex;
     align-items: center;
@@ -414,14 +327,6 @@
   .checks {
     display: grid;
     gap: var(--s2);
-  }
-
-  .ph-list {
-    margin: 0;
-    padding-left: 18px;
-    display: grid;
-    gap: 4px;
-    font-size: var(--fs-sm);
   }
 
   .rec-badge {

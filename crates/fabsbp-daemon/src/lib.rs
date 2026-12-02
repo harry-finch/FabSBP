@@ -6,20 +6,27 @@ pub mod engine;
 pub mod ipc_unix;
 pub mod preflight;
 pub mod preview;
+pub mod profile_store;
 pub mod sim_bridge;
 
 use crate::engine::EngineTelemetry;
 use crate::preflight::PreflightReport;
 use crate::preview::JobPreviewDto;
+use crate::profile_store::{
+    lifecycle_stage_label, ProfileDocumentDto, ProfileSummaryDto, ProfileValidationDto,
+    SaveProfileOutcome,
+};
 use crate::sim_bridge::SimSession;
 use fabsbp_core::{
     ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
     MachineState, ProgramState, ZEstablishmentMethod, ZReferenceSurface,
 };
 use fabsbp_journal::RecoveryPlan;
+use fabsbp_profile::{validate_profile, JobSetupOverride, JobSetupRequirements, MachineProfile};
 use fabsbp_protocol::live_readonly::{list_shopbot_usb_devices, ShopBotUsbRole};
 use fabsbp_protocol::{ControllerTransport, OfflineNullTransport};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -55,6 +62,13 @@ pub struct DaemonSnapshot {
     pub dust_active: bool,
     pub completed_event_index: usize,
     pub has_job_preview: bool,
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_revision: u32,
+    pub active_profile_lifecycle: String,
+    pub active_profile_placeholder_count: usize,
+    pub active_job_override: Option<JobSetupOverride>,
+    pub resolved_requirements: JobSetupRequirements,
     pub program_state: ProgramState,
     pub controller_state: ControllerState,
     pub machine_state: MachineState,
@@ -125,6 +139,25 @@ pub enum DaemonRequest {
         fault: String,
     },
     SimResetFault,
+    ListProfiles,
+    GetActiveProfile,
+    LoadProfile {
+        path: String,
+    },
+    SelectProfile {
+        path: String,
+    },
+    ValidateProfile {
+        profile: Box<MachineProfile>,
+    },
+    SaveProfile {
+        profile: Box<MachineProfile>,
+        create_new: bool,
+        activate: bool,
+    },
+    SetJobOverride {
+        job_override: Option<JobSetupOverride>,
+    },
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -141,6 +174,22 @@ pub enum DaemonResponse {
     JobLoaded {
         snapshot: Box<DaemonSnapshot>,
         preview: Box<JobPreviewDto>,
+    },
+    ProfileList(Vec<ProfileSummaryDto>),
+    ProfileDocument(Box<ProfileDocumentDto>),
+    ProfileValidation(ProfileValidationDto),
+    ProfileSelected {
+        snapshot: Box<DaemonSnapshot>,
+        document: Box<ProfileDocumentDto>,
+    },
+    ProfileSaved {
+        snapshot: Box<DaemonSnapshot>,
+        document: Box<ProfileDocumentDto>,
+        list: Vec<ProfileSummaryDto>,
+    },
+    ProfileValidationError {
+        validation: ProfileValidationDto,
+        message: String,
     },
     HeartbeatAck,
     JogStoppedOnBlur {
@@ -178,6 +227,18 @@ impl MachineDaemon<OfflineNullTransport> {
             HardwareAuthorityLevel::Level0OfflineOnly,
             OfflineNullTransport,
         )
+    }
+
+    /// Creates a strictly offline (`LEVEL 0`) daemon anchored to a custom profiles directory.
+    pub fn new_offline_with_profiles_dir(profiles_dir: PathBuf) -> Self {
+        Self {
+            started_at: Instant::now(),
+            authority: HardwareAuthorityLevel::Level0OfflineOnly,
+            transport: OfflineNullTransport,
+            blur_stop_count: 0,
+            heartbeat_count: 0,
+            sim: SimSession::with_profiles_dir(profiles_dir),
+        }
     }
 }
 
@@ -230,6 +291,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
 
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let tel = self.sim.telemetry();
+        let active_profile = self.sim.engine.profile();
+        let active_validation = validate_profile(active_profile);
         DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
@@ -243,6 +306,13 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             dust_active: self.sim.dust_active,
             completed_event_index: self.sim.engine.completed_event_index(),
             has_job_preview: self.sim.preview.is_some(),
+            active_profile_id: active_profile.id.clone(),
+            active_profile_name: active_profile.name.clone(),
+            active_profile_revision: active_profile.revision,
+            active_profile_lifecycle: lifecycle_stage_label(&active_profile.lifecycle).to_owned(),
+            active_profile_placeholder_count: active_validation.placeholder_fields.len(),
+            active_job_override: self.sim.active_job_override.clone(),
+            resolved_requirements: self.sim.resolved_requirements(),
             program_state: tel.program_state.clone(),
             controller_state: tel.controller_state.clone(),
             machine_state: tel.machine_state.clone(),
@@ -302,7 +372,70 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     preview: Box::new(preview),
                 })
             }
+            DaemonRequest::ListProfiles
+            | DaemonRequest::GetActiveProfile
+            | DaemonRequest::LoadProfile { .. }
+            | DaemonRequest::SelectProfile { .. }
+            | DaemonRequest::ValidateProfile { .. }
+            | DaemonRequest::SaveProfile { .. }
+            | DaemonRequest::SetJobOverride { .. } => self.handle_profile_action(&envelope.payload),
             other => self.handle_sim_action(other),
+        }
+    }
+
+    fn handle_profile_action(
+        &mut self,
+        req: &DaemonRequest,
+    ) -> Result<DaemonResponse, DaemonError> {
+        match req {
+            DaemonRequest::ListProfiles => {
+                Ok(DaemonResponse::ProfileList(self.sim.list_profiles()))
+            }
+            DaemonRequest::GetActiveProfile => Ok(DaemonResponse::ProfileDocument(Box::new(
+                self.sim.active_profile_document(),
+            ))),
+            DaemonRequest::LoadProfile { path } => Ok(DaemonResponse::ProfileDocument(Box::new(
+                self.sim.load_profile(path)?,
+            ))),
+            DaemonRequest::SelectProfile { path } => {
+                let document = self.sim.select_profile(path)?;
+                Ok(DaemonResponse::ProfileSelected {
+                    snapshot: Box::new(self.snapshot()),
+                    document: Box::new(document),
+                })
+            }
+            DaemonRequest::ValidateProfile { profile } => {
+                let report = validate_profile(profile);
+                Ok(DaemonResponse::ProfileValidation(
+                    ProfileValidationDto::from(&report),
+                ))
+            }
+            DaemonRequest::SaveProfile {
+                profile,
+                create_new,
+                activate,
+            } => match self
+                .sim
+                .save_profile((**profile).clone(), *create_new, *activate)?
+            {
+                SaveProfileOutcome::Saved(document) => Ok(DaemonResponse::ProfileSaved {
+                    snapshot: Box::new(self.snapshot()),
+                    document,
+                    list: self.sim.list_profiles(),
+                }),
+                SaveProfileOutcome::Invalid {
+                    validation,
+                    message,
+                } => Ok(DaemonResponse::ProfileValidationError {
+                    validation,
+                    message,
+                }),
+            },
+            DaemonRequest::SetJobOverride { job_override } => {
+                self.sim.set_job_override(job_override.clone());
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            _ => unreachable!("non-profile request routed to handle_profile_action"),
         }
     }
 
@@ -928,5 +1061,181 @@ mod tests {
             neg_jog.is_err(),
             "jogging into negative machine X must be refused"
         );
+    }
+
+    #[test]
+    fn ipc_profile_wizard_save_reload_rejects_invalid_and_bumps_revision() {
+        let dir = std::env::temp_dir().join(format!("fabsbp-m93-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp profiles dir");
+
+        let mut daemon = MachineDaemon::new_offline_with_profiles_dir(dir.clone());
+        let active_resp = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::GetActiveProfile,
+            })
+            .expect("get active profile");
+        let DaemonResponse::ProfileDocument(mut doc) = active_resp else {
+            panic!("expected ProfileDocument");
+        };
+
+        // 1. Create a brand new profile via wizard flow (create_new = true).
+        doc.profile.id = "Atelier Test M93".to_owned();
+        doc.profile.name = "ShopBot Test M9.3".to_owned();
+        let save_resp = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::SaveProfile {
+                    profile: Box::new(doc.profile.clone()),
+                    create_new: true,
+                    activate: true,
+                },
+            })
+            .expect("save new profile");
+        let DaemonResponse::ProfileSaved {
+            snapshot,
+            document: saved_doc,
+            list,
+        } = save_resp
+        else {
+            panic!("expected ProfileSaved");
+        };
+        assert_eq!(saved_doc.profile.id, "atelier-test-m93");
+        assert_eq!(saved_doc.profile.revision, 1);
+        assert_eq!(snapshot.active_profile_id, "atelier-test-m93");
+        assert_eq!(list.len(), 1);
+
+        // Reload from disk with a fresh parse and confirm exact roundtrip + validation.
+        let disk_raw = std::fs::read_to_string(&saved_doc.path).expect("read saved toml");
+        let reparsed = fabsbp_profile::parse_profile_toml(&disk_raw).expect("valid toml");
+        assert_eq!(reparsed, saved_doc.profile);
+        assert!(validate_profile(&reparsed).is_valid());
+
+        // 2. Reject invalid promotion while placeholders remain (PROF-008) & negative X (PROF-003).
+        let mut bad = saved_doc.profile.clone();
+        bad.capabilities.envelope_mm.x_max_mm =
+            fabsbp_profile::MeasuredValue::Confirmed { value: -50.0 };
+        bad.lifecycle = fabsbp_profile::ProfileLifecycle::SoftwareValidated;
+        let bad_resp = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 3,
+                payload: DaemonRequest::SaveProfile {
+                    profile: Box::new(bad),
+                    create_new: false,
+                    activate: true,
+                },
+            })
+            .expect("returns validation error variant");
+        match bad_resp {
+            DaemonResponse::ProfileValidationError { validation, .. } => {
+                assert!(!validation.is_valid);
+                assert!(validation.errors.iter().any(|e| e.code == "PROF-003"));
+                assert!(validation.errors.iter().any(|e| e.code == "PROF-008"));
+            }
+            other => panic!("expected ProfileValidationError, got {other:?}"),
+        }
+        // Disk file MUST remain untouched at revision 1!
+        let still_disk = std::fs::read_to_string(&saved_doc.path).expect("disk unchanged");
+        assert_eq!(still_disk, disk_raw);
+
+        // 3. Valid edit (dust output pin OUT5 -> OUT6) increments revision to 2.
+        let mut updated = saved_doc.profile.clone();
+        updated.workshop.dust_extraction.wired = true;
+        updated.workshop.dust_extraction.mode = fabsbp_profile::DustExtractionMode::OutputRelay;
+        updated.workshop.dust_extraction.output_pin =
+            Some(fabsbp_profile::MeasuredValue::Confirmed { value: 6 });
+        let upd_resp = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 4,
+                payload: DaemonRequest::SaveProfile {
+                    profile: Box::new(updated),
+                    create_new: false,
+                    activate: true,
+                },
+            })
+            .expect("update succeeds");
+        let DaemonResponse::ProfileSaved {
+            document: upd_doc, ..
+        } = upd_resp
+        else {
+            panic!("expected ProfileSaved");
+        };
+        assert_eq!(upd_doc.profile.revision, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_job_override_never_mutates_base_profile_on_disk() {
+        let dir = std::env::temp_dir().join(format!("fabsbp-m93-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut daemon = MachineDaemon::new_offline_with_profiles_dir(dir.clone());
+        let DaemonResponse::ProfileDocument(doc) = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::GetActiveProfile,
+            })
+            .unwrap()
+        else {
+            panic!("expected ProfileDocument");
+        };
+        let DaemonResponse::ProfileSaved {
+            document: saved_doc,
+            ..
+        } = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::SaveProfile {
+                    profile: Box::new(doc.profile),
+                    create_new: true,
+                    activate: true,
+                },
+            })
+            .unwrap()
+        else {
+            panic!("expected ProfileSaved");
+        };
+        let before_toml = std::fs::read_to_string(&saved_doc.path).expect("read before");
+
+        // Apply temporary per-job override (Spoilboard instead of StockTop).
+        let DaemonResponse::Snapshot(snap) = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 3,
+                payload: DaemonRequest::SetJobOverride {
+                    job_override: Some(JobSetupOverride {
+                        required_z_surface: Some(ZReferenceSurface::Spoilboard),
+                        ..Default::default()
+                    }),
+                },
+            })
+            .unwrap()
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(
+            snap.resolved_requirements.required_z_surface,
+            ZReferenceSurface::Spoilboard
+        );
+        assert!(snap.active_job_override.is_some());
+
+        // Base profile file on disk and active profile default_z_surface MUST remain untouched!
+        let after_toml = std::fs::read_to_string(&saved_doc.path).expect("read after");
+        assert_eq!(before_toml, after_toml);
+        assert_eq!(
+            daemon.sim.engine.profile().workflow.default_z_surface,
+            ZReferenceSurface::StockTop
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

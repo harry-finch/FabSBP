@@ -15,6 +15,11 @@ import {
   type RecoveryPlanDto,
   type RuntimeEtaSnapshotDto,
 } from './daemonClient.svelte';
+import type {
+  JobSetupOverrideDto,
+  JobSetupRequirementsDto,
+  JobSetupStateDto,
+} from './profileTypes';
 
 export const TABLE_X_MM = 600;
 export const TABLE_Y_MM = 1200;
@@ -106,6 +111,23 @@ class MockMachine {
   blocksBuffered = $state(0);
   blocksConfirmed = $state(0);
   spindleRpmConfirmed = $state<number | null>(null);
+
+  // Profil actif, exigences résolues et surcharge ponctuelle de tâche (`M9.3` / `R-025`).
+  activeProfileId = $state('shopbot-prs-atelier');
+  activeProfileName = $state('ShopBot PRS — Atelier (600 × 1200 mm)');
+  activeProfileRevision = $state(3);
+  activeProfileLifecycle = $state('draft');
+  activeProfilePlaceholderCount = $state(4);
+  activeJobOverride = $state.raw<JobSetupOverrideDto | null>(null);
+  resolvedRequirements = $state.raw<JobSetupRequirementsDto>({
+    required_homing_axes: ['X', 'Y'],
+    require_xy_origin: true,
+    required_z_surface: 'stock_top',
+    required_z_method: 'motorized_z_plate',
+    require_tool_and_fixture_check: true,
+    require_dust_extraction_ready: false,
+  });
+  jobSetupState = $state.raw<JobSetupStateDto | null>(null);
 
   // Confiance physique granulaire (XY Home, X0, Y0, Z0 + surface Z0).
   xyHomed = $state(!daemon.isTauri);
@@ -223,6 +245,14 @@ class MockMachine {
     this.livePreview = preview;
     this.completedEventIndex = snap.completed_event_index;
     this.dustActive = snap.dust_active;
+    this.activeProfileId = snap.active_profile_id;
+    this.activeProfileName = snap.active_profile_name;
+    this.activeProfileRevision = snap.active_profile_revision;
+    this.activeProfileLifecycle = snap.active_profile_lifecycle;
+    this.activeProfilePlaceholderCount = snap.active_profile_placeholder_count;
+    this.activeJobOverride = snap.active_job_override;
+    this.resolvedRequirements = snap.resolved_requirements;
+    this.jobSetupState = snap.job_setup_state;
     this.preflightBlockers = snap.preflight?.blockers ?? [];
     this.recoveryPlan = snap.recovery_plan;
 
@@ -328,6 +358,45 @@ class MockMachine {
     } catch (err) {
       ui.toast(String(err));
     }
+  }
+
+  async setJobOverride(override: JobSetupOverrideDto | null) {
+    const isEmpty =
+      !override ||
+      (!override.required_z_surface &&
+        !override.required_z_method &&
+        override.require_dust_extraction_ready == null &&
+        !override.required_homing_axes);
+    const normalized = isEmpty ? null : override;
+
+    if (daemon.isTauri) {
+      try {
+        await daemon.setJobOverride(normalized);
+        ui.toast(
+          normalized
+            ? 'Surcharge ponctuelle de tâche appliquée (profil de base inchangé).'
+            : 'Surcharge ponctuelle réinitialisée — retour aux valeurs du profil.',
+        );
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+
+    this.activeJobOverride = normalized;
+    this.resolvedRequirements = {
+      required_homing_axes: normalized?.required_homing_axes ?? ['X', 'Y'],
+      require_xy_origin: true,
+      required_z_surface: normalized?.required_z_surface ?? 'stock_top',
+      required_z_method: normalized?.required_z_method ?? 'motorized_z_plate',
+      require_tool_and_fixture_check: true,
+      require_dust_extraction_ready: normalized?.require_dust_extraction_ready ?? false,
+    };
+    ui.toast(
+      normalized
+        ? 'Surcharge ponctuelle de tâche appliquée (profil de base inchangé).'
+        : 'Surcharge ponctuelle réinitialisée.',
+    );
   }
 
   selectScenario(next: ScenarioId) {

@@ -5,6 +5,15 @@
 // cleanly to browser mockup mode when running outside Tauri (`npm run dev`).
 
 import { invoke } from '@tauri-apps/api/core';
+import type {
+  JobSetupOverrideDto,
+  JobSetupRequirementsDto,
+  JobSetupStateDto,
+  MachineProfileDto,
+  ProfileDocumentDto,
+  ProfileSummaryDto,
+  ProfileValidationDto,
+} from './profileTypes';
 
 export interface PreviewSegmentDto {
   x0: number;
@@ -104,6 +113,13 @@ export interface DaemonSnapshotDto {
   dust_active: boolean;
   completed_event_index: number;
   has_job_preview: boolean;
+  active_profile_id: string;
+  active_profile_name: string;
+  active_profile_revision: number;
+  active_profile_lifecycle: string;
+  active_profile_placeholder_count: number;
+  active_job_override: JobSetupOverrideDto | null;
+  resolved_requirements: JobSetupRequirementsDto;
   controller_state: {
     connection: string;
     firmware_version: string | null;
@@ -120,6 +136,7 @@ export interface DaemonSnapshotDto {
     tool_confirmed: boolean;
     fixture_confirmed: boolean;
   };
+  job_setup_state: JobSetupStateDto;
   execution_state: {
     lifecycle: string;
     last_confirmed_event: number | null;
@@ -295,6 +312,91 @@ class DaemonClientStore {
     } catch {
       // Non-fatal if daemon is restarting; UI local jog already stopped.
     }
+  }
+
+  async listProfiles(): Promise<ProfileSummaryDto[]> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'list_profiles' },
+    });
+    if (resp.kind === 'profile_list' && Array.isArray(resp.data)) {
+      return resp.data as ProfileSummaryDto[];
+    }
+    throw new Error('Réponse IPC inattendue lors du listage des profils');
+  }
+
+  async getActiveProfile(): Promise<ProfileDocumentDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'get_active_profile' },
+    });
+    if (resp.kind === 'profile_document' && resp.data) {
+      return resp.data as ProfileDocumentDto;
+    }
+    throw new Error('Réponse IPC inattendue lors de la lecture du profil actif');
+  }
+
+  async loadProfile(path: string): Promise<ProfileDocumentDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'load_profile', path },
+    });
+    if (resp.kind === 'profile_document' && resp.data) {
+      return resp.data as ProfileDocumentDto;
+    }
+    throw new Error('Réponse IPC inattendue lors de la lecture du profil');
+  }
+
+  async selectProfile(path: string): Promise<ProfileDocumentDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'select_profile', path },
+    });
+    if (resp.kind === 'profile_selected' && resp.data && typeof resp.data === 'object') {
+      const data = resp.data as { snapshot: DaemonSnapshotDto; document: ProfileDocumentDto };
+      this.snapshot = data.snapshot;
+      this.emitSync();
+      return data.document;
+    }
+    throw new Error('Réponse IPC inattendue lors de la sélection du profil');
+  }
+
+  async validateProfile(profile: MachineProfileDto): Promise<ProfileValidationDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'validate_profile', profile },
+    });
+    if (resp.kind === 'profile_validation' && resp.data) {
+      return resp.data as ProfileValidationDto;
+    }
+    throw new Error('Réponse IPC inattendue lors de la validation du profil');
+  }
+
+  async saveProfile(
+    profile: MachineProfileDto,
+    createNew: boolean,
+    activate: boolean,
+  ): Promise<
+    | { ok: true; document: ProfileDocumentDto; list: ProfileSummaryDto[] }
+    | { ok: false; validation: ProfileValidationDto; message: string }
+  > {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'save_profile', profile, create_new: createNew, activate },
+    });
+    if (resp.kind === 'profile_saved' && resp.data && typeof resp.data === 'object') {
+      const data = resp.data as {
+        snapshot: DaemonSnapshotDto;
+        document: ProfileDocumentDto;
+        list: ProfileSummaryDto[];
+      };
+      this.snapshot = data.snapshot;
+      this.emitSync();
+      return { ok: true, document: data.document, list: data.list };
+    }
+    if (resp.kind === 'profile_validation_error' && resp.data && typeof resp.data === 'object') {
+      const data = resp.data as { validation: ProfileValidationDto; message: string };
+      return { ok: false, validation: data.validation, message: data.message };
+    }
+    throw new Error('Réponse IPC inattendue lors de l’enregistrement du profil');
+  }
+
+  async setJobOverride(jobOverride: JobSetupOverrideDto | null): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'set_job_override', job_override: jobOverride });
   }
 }
 

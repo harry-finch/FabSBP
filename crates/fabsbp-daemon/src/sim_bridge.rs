@@ -4,14 +4,18 @@
 use crate::engine::{EngineTelemetry, SimulationEngine};
 use crate::preflight::PreflightReport;
 use crate::preview::{build_job_preview, JobPreviewDto};
+use crate::profile_store::{
+    build_profile_document, default_profiles_dir, list_profiles, load_profile_document,
+    save_profile_to_dir, ProfileDocumentDto, ProfileSummaryDto, SaveProfileOutcome,
+};
 use crate::DaemonError;
 use fabsbp_core::{Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
 use fabsbp_journal::{FailureClass, RecoveryPlan};
 use fabsbp_profile::{
-    parse_profile_toml, DustExtractionConfig, DustExtractionMode, HomingConfig,
-    MachineCapabilities, MachineProfile, MeasuredValue, MotionLimitsMmMin, ProfileLifecycle,
-    SpindleConfig, SpindleKind, WorkflowPolicy, WorkingEnvelopeMm, WorkshopSetup, XyOriginStrategy,
-    ZPlateConfig, PROFILE_FORMAT_VERSION,
+    parse_profile_toml, DustExtractionConfig, DustExtractionMode, HomingConfig, JobSetupOverride,
+    JobSetupRequirements, MachineCapabilities, MachineProfile, MeasuredValue, MotionLimitsMmMin,
+    ProfileLifecycle, SpindleConfig, SpindleKind, WorkflowPolicy, WorkingEnvelopeMm, WorkshopSetup,
+    XyOriginStrategy, ZPlateConfig, PROFILE_FORMAT_VERSION,
 };
 use fabsbp_protocol::fake::InjectedFault;
 use fabsbp_sbp::compile_sbp;
@@ -20,6 +24,9 @@ use std::path::{Path, PathBuf};
 /// Active offline simulation session owned by `MachineDaemon` (`LEVEL 0 — OFFLINE ONLY`).
 pub struct SimSession {
     pub engine: SimulationEngine,
+    pub profiles_dir: PathBuf,
+    pub active_profile_path: PathBuf,
+    pub active_job_override: Option<JobSetupOverride>,
     pub preview: Option<JobPreviewDto>,
     pub last_preflight: Option<PreflightReport>,
     pub last_recovery_plan: Option<RecoveryPlan>,
@@ -30,17 +37,90 @@ pub struct SimSession {
 impl SimSession {
     /// Creates a new simulation session initialized with the workshop ShopBot PRS profile.
     pub fn new() -> Self {
-        let profile = load_default_workshop_profile();
+        Self::with_profiles_dir(default_profiles_dir())
+    }
+
+    /// Creates a simulation session anchored to an explicit profiles directory (useful in tests).
+    pub fn with_profiles_dir(profiles_dir: PathBuf) -> Self {
+        let (profile, active_profile_path) = load_default_workshop_profile(&profiles_dir);
         let journal_path =
             std::env::temp_dir().join(format!("fabsbp-daemon-job-{}.ndjson", std::process::id()));
         Self {
             engine: SimulationEngine::new(profile),
+            profiles_dir,
+            active_profile_path,
+            active_job_override: None,
             preview: None,
             last_preflight: None,
             last_recovery_plan: None,
             journal_path,
             dust_active: false,
         }
+    }
+
+    /// Lists all profiles discovered in the daemon's profiles directory.
+    #[must_use]
+    pub fn list_profiles(&self) -> Vec<ProfileSummaryDto> {
+        list_profiles(&self.profiles_dir, &self.engine.profile().id)
+    }
+
+    /// Returns the active profile document including validation report and deterministic TOML.
+    #[must_use]
+    pub fn active_profile_document(&self) -> ProfileDocumentDto {
+        build_profile_document(self.engine.profile(), &self.active_profile_path)
+    }
+
+    /// Loads any profile file from disk for inspection without activating it.
+    pub fn load_profile(&self, path_str: &str) -> Result<ProfileDocumentDto, DaemonError> {
+        load_profile_document(Path::new(path_str))
+    }
+
+    /// Loads, validates, and activates a profile from disk on the live simulation engine.
+    pub fn select_profile(&mut self, path_str: &str) -> Result<ProfileDocumentDto, DaemonError> {
+        let path = PathBuf::from(path_str);
+        let doc = load_profile_document(&path)?;
+        if !doc.validation.is_valid {
+            return Err(DaemonError::Ipc(format!(
+                "impossible d'activer un profil invalide ({} erreur(s))",
+                doc.validation.errors.len()
+            )));
+        }
+        self.active_profile_path = path;
+        self.active_job_override = None;
+        self.engine.set_profile(doc.profile.clone());
+        self.refresh_preflight();
+        Ok(doc)
+    }
+
+    /// Validates and persists a `MachineProfile` to disk, optionally activating it on the engine.
+    pub fn save_profile(
+        &mut self,
+        profile: MachineProfile,
+        create_new: bool,
+        activate: bool,
+    ) -> Result<SaveProfileOutcome, DaemonError> {
+        let outcome = save_profile_to_dir(&self.profiles_dir, profile, create_new)?;
+        if let SaveProfileOutcome::Saved(ref doc) = outcome {
+            if activate || doc.profile.id == self.engine.profile().id {
+                self.active_profile_path = PathBuf::from(&doc.path);
+                self.engine.set_profile(doc.profile.clone());
+                self.refresh_preflight();
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Sets or clears a temporary per-job setup override without mutating the base profile.
+    pub fn set_job_override(&mut self, job_override: Option<JobSetupOverride>) {
+        self.active_job_override = job_override;
+        self.refresh_preflight();
+    }
+
+    /// Resolves effective setup requirements for the active profile + temporary job override.
+    #[must_use]
+    pub fn resolved_requirements(&self) -> JobSetupRequirements {
+        self.engine
+            .resolved_requirements(self.active_job_override.as_ref())
     }
 
     /// Compiles and loads an `.sbp` file from disk into `SimulationEngine` + preview cache.
@@ -78,7 +158,9 @@ impl SimSession {
     }
 
     pub fn refresh_preflight(&mut self) {
-        if let Ok(rep) = self.engine.run_preflight(None) {
+        self.engine
+            .refresh_setup_state(self.active_job_override.as_ref());
+        if let Ok(rep) = self.engine.run_preflight(self.active_job_override.as_ref()) {
             self.last_preflight = Some(rep);
         }
     }
@@ -110,7 +192,7 @@ impl SimSession {
     pub fn start_job(&mut self) -> Result<(), DaemonError> {
         self.last_recovery_plan = None;
         self.engine
-            .start_job(None)
+            .start_job(self.active_job_override.as_ref())
             .map_err(|e| DaemonError::Ipc(e.to_string()))
     }
 
@@ -222,8 +304,10 @@ impl Default for SimSession {
     }
 }
 
-fn load_default_workshop_profile() -> MachineProfile {
+fn load_default_workshop_profile(profiles_dir: &Path) -> (MachineProfile, PathBuf) {
+    let default_path = profiles_dir.join("shopbot-prs-atelier.toml");
     let candidates = [
+        default_path.clone(),
         PathBuf::from("profiles/shopbot-prs-atelier.toml"),
         PathBuf::from("../profiles/shopbot-prs-atelier.toml"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles/shopbot-prs-atelier.toml"),
@@ -231,11 +315,11 @@ fn load_default_workshop_profile() -> MachineProfile {
     for candidate in candidates {
         if let Ok(raw) = std::fs::read_to_string(&candidate) {
             if let Ok(profile) = parse_profile_toml(&raw) {
-                return profile;
+                return (profile, candidate);
             }
         }
     }
-    fallback_workshop_profile()
+    (fallback_workshop_profile(), default_path)
 }
 
 fn fallback_workshop_profile() -> MachineProfile {

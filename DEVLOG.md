@@ -383,3 +383,36 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Vérification visuelle interactive 3D par l’utilisateur dans l’application bureau macOS (`A-021`).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9.3` (`R-025`) : assistant initial, inspecteur de profil TOML et surcharge ponctuelle de tâche
+
+### Entrées
+
+- Validation utilisateur de `M9.4` (`R-030` passé à `livree`, clôture `A-021`, push sur `origin/research/v2xx-protocol` jusqu’à `c4c15fb`) et accord explicite pour enchaîner sur `M9.3` (`R-025`).
+
+### Choix
+
+- **Dépôt de profils & contrat IPC dans `fabsbp-daemon`** :
+  - Ajout de `crates/fabsbp-daemon/src/profile_store.rs` (`list_profiles`, `load_profile_document`, `save_profile_to_dir` avec écriture atomique temporaire + renommage, incrément déterministe de `revision` et refus structuré `PROF-001`..`PROF-009` sans jamais écrire un profil invalide).
+  - Extension de `SimulationEngine` (`profile()`, `set_profile()`, `refresh_setup_state()`, `resolved_requirements()`), `SimSession` (`active_job_override: Option<JobSetupOverride>`) et du contrat IPC (`ListProfiles`, `GetActiveProfile`, `LoadProfile`, `SelectProfile`, `ValidateProfile`, `SaveProfile`, `SetJobOverride`) ainsi que du `DaemonSnapshot` (`active_profile_*`, `active_job_override`, `resolved_requirements`).
+- **Assistant initial & inspecteur quotidien (`ui/src/`)** :
+  - `ui/src/lib/profileTypes.ts` + méthodes typées dans `daemonClient.svelte.ts` et synchronisation dans `mockMachine.svelte.ts`.
+  - `ui/src/components/ProfileWizardModal.svelte` : assistant guidé en 5 étapes courtes par tuiles visuelles et divulgation conditionnelle, illustré par les schémas vectoriels `TechnicalDiagram` (`axes`, `z_plate`, `z_reference`) et validé en direct par `fabsbp-profile`.
+  - `ui/src/components/ProfileManager.svelte` : sélecteur des profils `.toml`, inspecteur compact distinguant visuellement `Confirmé` vs `Provisoire (placeholder)` sur chaque paramètre physique, refus bloquant immédiat (ex. `PROF-003`, `PROF-006`, `PROF-008`, `PROF-009`), aperçu TOML pliable, et encadré distinct **Surcharge ponctuelle de tâche (`JobSetupOverride`)** qui ne modifie jamais le fichier `.toml` de base.
+  - Intégration permanente dans `AppBar.svelte` (chip `Profil · rév. N · N prov.`) et `TrustStrip.svelte` (résumé permanent des exigences du profil actif + badge `Surcharge job`).
+
+### Vérification
+
+- `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **38/38 verts** (dont `ipc_profile_wizard_save_reload_rejects_invalid_and_bumps_revision` et `ipc_job_override_never_mutates_base_profile_on_disk`).
+- `cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml` : OK.
+- `cargo check --manifest-path ui/src-tauri/Cargo.toml` & `cargo build -p fabsbp-daemon --bin fabsbp-daemon` : OK.
+- `cd ui && npm run check && npm run build` : **0 erreur, 0 avertissement**, build en 1,14 s.
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+
+### Non fait
+
+- Test interactif `M9.3` par l’utilisateur dans l’app bureau macOS (`A-022`).
+- Routines atelier guidées (`R-012` / `M9A`) et essais réels atelier (`M4.1`+).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

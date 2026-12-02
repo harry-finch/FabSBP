@@ -21,7 +21,8 @@ use fabsbp_journal::{
     JournalRecordKind, RecoveryPlan,
 };
 use fabsbp_profile::{
-    apply_invalidation, JobSetupOverride, MachineProfile, TrustInvalidationEvent,
+    apply_invalidation, evaluate_job_setup, resolve_requirements, JobSetupOverride,
+    JobSetupRequirements, MachineProfile, TrustInvalidationEvent,
 };
 use fabsbp_protocol::fake::{
     FakeSpindleModbus, FakeV2xxController, InjectedFault, V2xxByteTransport,
@@ -165,8 +166,45 @@ impl SimulationEngine {
             spindle_rpm_confirmed: None,
             last_fault_class: None,
         };
+        engine.refresh_setup_state(None);
         engine.sync_controller_status_from_fake();
         engine
+    }
+
+    /// Returns a reference to the active `MachineProfile`.
+    #[must_use]
+    pub fn profile(&self) -> &MachineProfile {
+        &self.profile
+    }
+
+    /// Resolves effective setup requirements for the active profile and optional per-job override.
+    #[must_use]
+    pub fn resolved_requirements(
+        &self,
+        job_override: Option<&JobSetupOverride>,
+    ) -> JobSetupRequirements {
+        resolve_requirements(&self.profile, job_override)
+    }
+
+    /// Re-evaluates `JobSetupState` against the active profile and optional per-job override.
+    pub fn refresh_setup_state(&mut self, job_override: Option<&JobSetupOverride>) {
+        let req = resolve_requirements(&self.profile, job_override);
+        self.job_setup_state = evaluate_job_setup(&self.profile, &req, &self.machine_state);
+    }
+
+    /// Replaces the active `MachineProfile`, updating soft limits and invalidating physical trust
+    /// if the profile identity or revision changed.
+    pub fn set_profile(&mut self, profile: MachineProfile) {
+        let changed = self.profile.id != profile.id || self.profile.revision != profile.revision;
+        self.limits = SoftLimitsConfig::from_profile(&profile);
+        self.profile = profile;
+        if changed {
+            apply_invalidation(
+                &mut self.machine_state,
+                TrustInvalidationEvent::ProfileRevisionChanged,
+            );
+        }
+        self.refresh_setup_state(None);
     }
 
     /// Loads an `ExecutionPlan` and optionally opens an on-disk durable `AppendJournal`.

@@ -2,7 +2,7 @@
   // Pastilles de confiance physique séparées (XY Home, X0/Y0, Z0 Brut vs Plateau),
   // état broche HSD et bouton manuel d'activation/désactivation de l'aspiration
   // sur sortie contrôleur (OUT5 par défaut, configurable).
-  import { AlertTriangle, CheckCircle2, CircleDashed, Fan, Power, Wind } from '@lucide/svelte';
+  import { AlertTriangle, CheckCircle2, CircleDashed, Fan, Power, SlidersHorizontal, Wind } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
@@ -10,6 +10,14 @@
   const zSurfaceShort = $derived(
     mock.establishedZSurface === 'spoilboard' ? t('trust.zSurfaceSpoilboard') : t('trust.zSurfaceStock'),
   );
+
+  const reqZSurfaceShort = $derived(
+    mock.resolvedRequirements.required_z_surface === 'spoilboard'
+      ? t('trust.zSurfaceSpoilboard')
+      : t('trust.zSurfaceStock'),
+  );
+
+  const hasJobOverride = $derived(mock.activeJobOverride !== null);
 </script>
 
 <div class="trust-block">
@@ -71,6 +79,36 @@
         : t('trust.dustOffBtn', { pin: `OUT${mock.dustOutputPin}` })}
     </span>
   </button>
+
+  <!-- Résumé permanent des exigences du profil actif + surcharge ponctuelle éventuelle (`M9.3`) -->
+  <div class="setup-summary" class:overridden={hasJobOverride}>
+    <div class="ss-head">
+      <span class="ss-title">
+        Profil : <strong>{mock.activeProfileId}</strong>
+        <span class="tabular">· rév. {mock.activeProfileRevision}</span>
+      </span>
+      {#if hasJobOverride}
+        <span class="ov-pill">Surcharge job</span>
+      {/if}
+      <button
+        type="button"
+        class="ss-link"
+        onclick={() => mock.selectScenario('profile')}
+        use:tip={'Inspecter le profil machine ou ajuster une surcharge ponctuelle'}
+      >
+        <SlidersHorizontal size={11} />Profil
+      </button>
+    </div>
+    <div class="ss-reqs">
+      <span>Z requis : <strong>{reqZSurfaceShort}</strong></span>
+      <span>·</span>
+      <span>Méthode : <strong>{mock.resolvedRequirements.required_z_method === 'motorized_z_plate' ? 'Platine Z' : 'Manuel'}</strong></span>
+      {#if mock.resolvedRequirements.require_dust_extraction_ready}
+        <span>·</span>
+        <span>Aspi exigée</span>
+      {/if}
+    </div>
+  </div>
 </div>
 
 <style>
@@ -161,5 +199,79 @@
   .dstate {
     font-size: var(--fs-xs);
     font-weight: 600;
+  }
+
+  .setup-summary {
+    display: grid;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    font-size: var(--fs-xs);
+  }
+
+  .setup-summary.overridden {
+    border-style: dashed;
+    border-color: var(--accent);
+    background: var(--accent-tint);
+  }
+
+  .ss-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ss-title {
+    color: var(--text-secondary);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ss-title strong {
+    color: var(--text-primary);
+  }
+
+  .ov-pill {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .ss-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ss-link:hover {
+    background: var(--bg-hover);
+  }
+
+  .ss-reqs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    color: var(--text-secondary);
+  }
+
+  .ss-reqs strong {
+    color: var(--text-primary);
   }
 </style>

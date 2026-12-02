@@ -2,7 +2,7 @@
   // Barre d'application FabSBP : liseré d'identité #38BDF8 (2 px), logo portique,
   // sélecteur rapide de fichier .sbp réel (tr9 / contour-1 / trophee),
   // bascule Guidé / Expert, unités, langue, thème et aide.
-  import { ChevronDown, CircleHelp, FileCode2, FolderOpen, Monitor, Moon, Sun } from '@lucide/svelte';
+  import { ChevronDown, CircleHelp, FileCode2, FolderOpen, Monitor, Moon, SlidersHorizontal, Sun } from '@lucide/svelte';
   import Popover from './Popover.svelte';
   import { theme, THEMES } from '../lib/theme.svelte';
   import { ui } from '../lib/ui.svelte';
@@ -70,6 +70,21 @@
       </button>
     {/snippet}
   </Popover>
+
+  <button
+    class="file-chip prof-btn"
+    class:open={mock.scenario === 'profile'}
+    type="button"
+    use:tip={`Profil actif : ${mock.activeProfileName} (rév. ${mock.activeProfileRevision}, ${mock.activeProfilePlaceholderCount} provisoire(s))`}
+    onclick={() => mock.selectScenario(mock.scenario === 'profile' ? (mock.loadedJob ? 'setup' : 'empty') : 'profile')}
+  >
+    <SlidersHorizontal size={13} />
+    <span class="fname">{mock.activeProfileId}</span>
+    <span class="fmeta tabular">rév. {mock.activeProfileRevision}</span>
+    {#if mock.activeProfilePlaceholderCount > 0}
+      <span class="ph-badge tabular">{mock.activeProfilePlaceholderCount} prov.</span>
+    {/if}
+  </button>
 
   <div class="right">
     <div class="units" role="radiogroup" aria-label={t('app.modeLabel')}>
@@ -305,5 +320,19 @@
     display: grid;
     place-items: center;
     padding: 0 6px;
+  }
+
+  .prof-btn {
+    max-width: 240px;
+  }
+
+  .ph-badge {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--warning-tint);
+    border: 1px solid var(--warning-border);
+    color: var(--warning);
+    font-size: 10px;
+    font-weight: 600;
   }
 </style>
