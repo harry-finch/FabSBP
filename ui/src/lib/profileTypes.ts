@@ -304,7 +304,6 @@ export function createStarterProfile(id = 'nouvelle-shopbot', name = 'ShopBot PR
         { action: 'verify_xy_origin' },
         { action: 'establish_z_reference', method: 'motorized_z_plate' },
         { action: 'confirm_tool_and_fixtures' },
-        { action: 'start_dust_extraction' },
       ],
       tool_change_actions: [
         { action: 'stop_spindle_vfd' },

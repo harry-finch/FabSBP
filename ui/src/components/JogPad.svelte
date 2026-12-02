@@ -3,21 +3,25 @@
   // +Z haut / -Z bas), sélecteur de pas + mode Continu (maintien homme-mort)
   // et arrêt immédiat au relâchement ou perte de focus fenêtre.
   import { onDestroy } from 'svelte';
-  import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, KeyboardOff } from '@lucide/svelte';
+  import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Keyboard, KeyboardOff } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
+  import { ui } from '../lib/ui.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
   const steps = [0.5, 1, 10, 50];
   const disabled = $derived(mock.situation === 'running' || mock.situation === 'alarm');
+  let activeKeyCode = $state<string | null>(null);
 
   function selectStep(s: number) {
+    activeKeyCode = null;
     mock.stopContinuousJog();
     mock.jogContinuous = false;
     mock.jogStepMm = s;
   }
 
   function selectContinuous() {
+    activeKeyCode = null;
     mock.stopContinuousJog();
     mock.jogContinuous = true;
   }
@@ -39,10 +43,57 @@
     mock.nudge(axis, dir);
   }
 
+  function resolveJogKey(e: KeyboardEvent): { axis: 'x' | 'y' | 'z'; dir: 1 | -1 } | null {
+    if (e.code === 'ArrowLeft') return { axis: 'x', dir: -1 };
+    if (e.code === 'ArrowRight') return { axis: 'x', dir: 1 };
+    if (e.code === 'PageUp' || (e.shiftKey && e.code === 'ArrowUp')) return { axis: 'z', dir: 1 };
+    if (e.code === 'PageDown' || (e.shiftKey && e.code === 'ArrowDown')) return { axis: 'z', dir: -1 };
+    if (e.code === 'ArrowUp') return { axis: 'y', dir: 1 };
+    if (e.code === 'ArrowDown') return { axis: 'y', dir: -1 };
+    return null;
+  }
+
+  function onWindowKeydown(e: KeyboardEvent) {
+    if (!mock.jogContinuous || disabled || ui.help) return;
+    const el = e.target as HTMLElement | null;
+    if (
+      el &&
+      (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
+    ) {
+      return;
+    }
+    if (document.querySelector('dialog[open]')) return;
+
+    if (e.key === 'Escape' || e.code === 'Space') {
+      if (activeKeyCode !== null) {
+        activeKeyCode = null;
+        mock.stopContinuousJog();
+      }
+      return;
+    }
+
+    const mapping = resolveJogKey(e);
+    if (!mapping) return;
+    e.preventDefault();
+    if (e.repeat || activeKeyCode === e.code) return;
+    activeKeyCode = e.code;
+    mock.startContinuousJog(mapping.axis, mapping.dir);
+  }
+
+  function onWindowKeyup(e: KeyboardEvent) {
+    if (activeKeyCode !== null && (e.code === activeKeyCode || e.key === 'Shift')) {
+      activeKeyCode = null;
+      mock.stopContinuousJog();
+    }
+  }
+
   onDestroy(() => {
+    activeKeyCode = null;
     mock.stopContinuousJog();
   });
 </script>
+
+<svelte:window onkeydown={onWindowKeydown} onkeyup={onWindowKeyup} />
 
 <div class="jog" use:tip={t('panels.jogTip')}>
   <div class="step-row">
@@ -171,15 +222,14 @@
     </div>
   </div>
 
-  <div class="kbd-state">
-    <KeyboardOff size={12} />
-    <span>
-      {#if mock.jogContinuous}
-        Maintenir un bouton pour déplacer en continu — arrêt au relâchement.
-      {:else}
-        {t('panels.jogArmed')} (pas en mm)
-      {/if}
-    </span>
+  <div class="kbd-state" class:armed={mock.jogContinuous && !disabled}>
+    {#if mock.jogContinuous && !disabled}
+      <Keyboard size={12} />
+      <span>Clavier actif : ← → (X) · ↑ ↓ (Y) · PgUp/PgDn ou Maj+↑↓ (Z) — arrêt au relâchement.</span>
+    {:else}
+      <KeyboardOff size={12} />
+      <span>{t('panels.jogArmed')} (pas en mm)</span>
+    {/if}
   </div>
 </div>
 
@@ -273,5 +323,10 @@
     gap: 6px;
     font-size: var(--fs-xs);
     color: var(--text-muted);
+  }
+
+  .kbd-state.armed {
+    color: var(--accent-text);
+    font-weight: 500;
   }
 </style>

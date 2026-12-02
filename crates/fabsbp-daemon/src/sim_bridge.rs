@@ -480,13 +480,40 @@ impl SimSession {
         }
         self.engine
             .start_job(self.active_job_override.as_ref())
-            .map_err(|e| DaemonError::Ipc(e.to_string()))
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+
+        // Allumage automatique de l'aspiration au démarrage si exigée/câblée dans le profil.
+        if self.resolved_requirements().require_dust_extraction_ready && !self.dust_active {
+            self.dust_active = true;
+            let pin = self
+                .engine
+                .profile()
+                .workshop
+                .dust_extraction
+                .output_pin
+                .as_ref()
+                .map_or(5, MeasuredValue::value);
+            let detail = format!("Aspiration allumée automatiquement au démarrage (OUT{pin})");
+            let ts = self
+                .engine
+                .log_workflow_step("pre_job", 0, "start_dust_extraction", &detail);
+            self.workflow
+                .record_event("pre_job", "start_dust_extraction", detail, ts);
+        }
+        Ok(())
     }
 
     pub fn step_batch(&mut self, max_events: usize) -> Result<(), DaemonError> {
         let count = max_events.clamp(1, 64);
         match self.engine.run_until_stop(count) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if self.engine.telemetry().lifecycle == ExecutionLifecycle::Completed
+                    && self.dust_active
+                {
+                    self.dust_active = false;
+                }
+                Ok(())
+            }
             Err(err) => {
                 let failure = self
                     .engine
@@ -690,7 +717,6 @@ fn fallback_workshop_profile() -> MachineProfile {
                     method: ZEstablishmentMethod::MotorizedZPlate,
                 },
                 WorkflowAction::ConfirmToolAndFixtures,
-                WorkflowAction::StartDustExtraction,
             ],
             tool_change_actions: default_tool_change_actions(),
             post_job_actions: vec![

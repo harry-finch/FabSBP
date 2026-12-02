@@ -357,17 +357,9 @@ class MockMachine {
   async loadDiskSbpFile(path: string) {
     try {
       const preview = await daemon.loadSbpPath(path);
-      // Configure une préparation initiale simulée réaliste dès le chargement si pas encore faite.
-      if (!this.xyHomed) {
-        await daemon.sendAction({ kind: 'sim_home_xy' });
-        await daemon.sendAction({ kind: 'sim_set_work_origin', x_mm: 10, y_mm: 10 });
-        await daemon.sendAction({
-          kind: 'sim_set_z_reference',
-          surface: preview.declared_z_surface ?? 'stock_top',
-          method: 'motorized_z_plate',
-        });
-        await daemon.sendAction({ kind: 'sim_confirm_tool_fixture' });
-      }
+      // Les références établies (XY Home, X0/Y0, Z0, outil) sont conservées toute la session
+      // entre les fichiers ; au premier chargement de la session, le bandeau guidé accompagne
+      // l'opérateur une seule fois.
       this.scenario = 'setup';
       ui.toast(t('empty.loadedToast', { file: preview.source_file }));
     } catch (err) {

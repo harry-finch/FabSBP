@@ -1293,9 +1293,9 @@ mod tests {
             "start must be blocked while pre-job steps are incomplete"
         );
 
-        // 2. Run every pre-job step in order (including StartDustExtraction), plus valid origin (10, 10).
+        // 2. Run every pre-job step in order (dust is NOT in the checklist — auto-starts on SimStartJob!).
         let pre_count = daemon.snapshot().workflow.pre_job_steps.len();
-        assert!(pre_count >= 5);
+        assert_eq!(pre_count, 4);
         for idx in 0..pre_count {
             daemon
                 .handle_request(&DaemonRequestEnvelope {
@@ -1322,7 +1322,48 @@ mod tests {
         }
         let ready_snap = daemon.snapshot();
         assert!(ready_snap.workflow.pre_job_ready);
-        assert!(ready_snap.dust_active);
+        assert!(
+            !ready_snap.dust_active,
+            "dust stays off until SimStartJob turns it on automatically"
+        );
+
+        // Reloading another job in the same session preserves all trusted setup!
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 25,
+                payload: DaemonRequest::LoadSbpFile {
+                    path: tr9_path.to_string_lossy().into_owned(),
+                },
+            })
+            .expect("reload second job in same session");
+        assert!(
+            daemon.snapshot().workflow.pre_job_ready,
+            "session trust must persist across files without redoing the checklist"
+        );
+
+        // Starting the job automatically turns on dust extraction!
+        let DaemonResponse::Snapshot(started) = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 26,
+                payload: DaemonRequest::SimStartJob,
+            })
+            .expect("start job succeeds")
+        else {
+            panic!("expected Snapshot");
+        };
+        assert!(
+            started.dust_active,
+            "dust extraction must turn on automatically on SimStartJob"
+        );
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 27,
+                payload: DaemonRequest::SimRequestPause,
+            })
+            .expect("pause before tool change");
 
         // 3. Trigger tool change -> MUST invalidate Z0 ONLY while preserving XY trust!
         let DaemonResponse::Snapshot(after_tc) = daemon

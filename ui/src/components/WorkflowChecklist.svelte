@@ -64,16 +64,6 @@
             : { state: 'satisfied' },
         executed_at_ms: null,
       },
-      {
-        index: 3,
-        action_kind: 'start_dust_extraction',
-        title: `Allumer l’aspiration (OUT${mock.dustOutputPin})`,
-        detail: 'Mettre l’aspiration en route avant la découpe',
-        required_authority: 'Level7SpindleOutputControl',
-        diagram_kind: null,
-        status: mock.dustActive ? { state: 'satisfied' } : { state: 'pending' },
-        executed_at_ms: null,
-      },
     ];
   });
 
