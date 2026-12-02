@@ -355,3 +355,31 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 - Vérification visuelle interactive `M9.2` par l’utilisateur (`A-020`).
 - Vue 3D WebGL (`R-030` / `M9.4`), assistant profil (`R-025` / `M9.3`), séquences guidées (`R-012` / `M9A`) et essais réels atelier (`M4.1`+).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9.4` (`R-030`) : prévisualisation 3D WebGL des trajectoires, bascule 2D/3D et contrôle visuel Z
+
+### Entrées
+
+- Validation utilisateur de `M9.2` (`R-024` passé à `livree`, clôture `A-020`) et du correctif `ec822b0` (préservation de la position physique de la fraise via `0x81` lors de la définition `X0`/`Y0`), et accord explicite pour enchaîner sur `M9.4` (`R-030`).
+
+### Choix
+
+- **Isolation graphique stricte** : intégration de `three` + `@types/three` uniquement dans `ui/` (`ToolpathViewport3D.svelte`), chargé paresseusement à la demande via `import()` dans `ToolpathCanvas.svelte` afin de préserver un chargement 2D initial léger (`index.js` ~63 kB gzip) et zéro dépendance graphique/WebGL dans les 7 crates Rust du workspace.
+- **Scène 3D CNC Z-haut (`ui/src/components/ToolpathViewport3D.svelte`)** :
+  - Plateau martyr `600 × 1200 mm` à `Z = 0`, grille graduée `100 mm`, trièdre machine `M0`, repère travail `W0`, volume translucide du brut (`Z ∈ [0, épaisseur]`), plan `SafeZ` et cône outil temps réel (plein si position mesurée, filaire si estimée).
+  - Réutilisation directe de `JobPreviewDto` (`x0, y0, z0, x1, y1, z1, is_rapid, event_index`) sans modification du démon ni du protocole IPC : 4 `LineSegments` GPU (`done`, `planned`, `rapid`, `oob`) mettant immédiatement en **rouge** tout segment hors plateau `600 × 1200 mm` ou plongeant sous le martyr (`Z < -1,0 mm`), avec compteur d’alerte dédié pour détecter visuellement une erreur `Dessus du brut` vs `Plateau / martyr`.
+  - Vues rapides (`Iso`, `Dessus`, `Face XZ`, `Côté YZ`, `Recadrer`), `OrbitControls` amortis, bascules `Brut` et `Rapides`, synchronisation dynamique au thème actif (`theme.applied` sombre/clair/système), libération complète des buffers/matériaux WebGL au démontage et repli automatique en 2D si WebGL est indisponible.
+- **Bascule `2D / 3D` (`ui/src/components/ToolpathCanvas.svelte`)** : sélecteur segmenté (`role="radiogroup"`) dans l’en-tête du canevas trajectoire, préservant exactement l’aperçu 2D SVG par défaut.
+
+### Vérification
+
+- `cd ui && npm run check && npm run build` : **0 erreur, 0 avertissement**, build scindé (`index.js` 194,6 kB + chunk paresseux `ToolpathViewport3D.js` 564,2 kB) en 1,08 s.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**36/36 verts**) et `cargo tree --workspace --depth 1` (zéro dépendance UI/WebGL).
+- `cargo check --manifest-path ui/src-tauri/Cargo.toml` : OK.
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+
+### Non fait
+
+- Vérification visuelle interactive 3D par l’utilisateur dans l’application bureau macOS (`A-021`).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

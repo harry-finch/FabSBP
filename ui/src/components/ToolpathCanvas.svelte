@@ -6,6 +6,8 @@
   import { mock, TABLE_X_MM, TABLE_Y_MM } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
 
+  let viewMode = $state<'2d' | '3d'>('2d');
+
   // Plateau X=600 × Y=1200 mm mappé proprement dans un viewBox portrait 440×680.
   const X0 = 60;
   const Y_TOP = 32;
@@ -86,7 +88,31 @@
 
 <div class="canvas-wrap">
   <div class="canvas-head">
-    <span class="ctitle">{t('canvas.title')}</span>
+    <div class="head-left">
+      <span class="ctitle">{t('canvas.title')}</span>
+      <div class="view-toggle" role="radiogroup" aria-label="Mode de vue 2D ou 3D">
+        <button
+          type="button"
+          class="vt-btn"
+          class:active={viewMode === '2d'}
+          role="radio"
+          aria-checked={viewMode === '2d'}
+          onclick={() => (viewMode = '2d')}
+        >
+          2D
+        </button>
+        <button
+          type="button"
+          class="vt-btn"
+          class:active={viewMode === '3d'}
+          role="radio"
+          aria-checked={viewMode === '3d'}
+          onclick={() => (viewMode = '3d')}
+        >
+          3D
+        </button>
+      </div>
+    </div>
     <div class="legend">
       <span class="leg"><i class="sw done"></i>{t('canvas.done')}</span>
       <span class="leg"><i class="sw planned"></i>{t('canvas.planned')}</span>
@@ -96,7 +122,19 @@
     </div>
   </div>
 
-  <div class="stage">
+  <div class="stage" class:stage-3d={viewMode === '3d'}>
+    {#if viewMode === '3d'}
+      {#await import('./ToolpathViewport3D.svelte')}
+        <div class="loading-3d">Chargement de la vue 3D…</div>
+      {:then { default: ToolpathViewport3D }}
+        <ToolpathViewport3D onFallback2d={() => (viewMode = '2d')} />
+      {:catch}
+        <div class="loading-3d">
+          <span>Impossible de charger la vue 3D.</span>
+          <button type="button" class="vt-btn active" onclick={() => (viewMode = '2d')}>Revenir en 2D</button>
+        </div>
+      {/await}
+    {:else}
     <svg viewBox="0 0 440 684" role="img" aria-label={t('canvas.title')}>
       <title>{t('canvas.title')}</title>
 
@@ -196,6 +234,7 @@
         {/if}
       </g>
     </svg>
+    {/if}
   </div>
 </div>
 
@@ -222,10 +261,48 @@
     flex-wrap: wrap;
   }
 
+  .head-left {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+
   .ctitle {
     font-size: var(--fs-sm);
     font-weight: 600;
     color: var(--text-primary);
+  }
+
+  .view-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .vt-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: calc(var(--radius) - 2px);
+    cursor: pointer;
+    line-height: 1.3;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .vt-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .vt-btn.active {
+    background: var(--accent);
+    color: #fff;
   }
 
   .legend {
@@ -275,6 +352,23 @@
     min-height: 0;
     padding: var(--s2);
     overflow: hidden;
+  }
+
+  .stage.stage-3d {
+    display: block;
+    padding: 0;
+    height: 100%;
+  }
+
+  .loading-3d {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--s2);
+    font-size: var(--fs-sm);
+    color: var(--text-secondary);
   }
 
   svg {
