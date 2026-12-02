@@ -2,11 +2,11 @@
 id: R-010
 titre: "M8 — Moteur d’exécution et harnais CLI sur faux matériel"
 resume: "Tester le cycle complet d’exécution et le harnais CLI supervisé sur le contrôleur simulé en consommant les contrats de profil, journal et chronologie."
-statut: a-tester
+statut: livree
 jalon: M8
 cree: 2026-11-29
 maj: 2026-12-02
-livree:
+livree: 2026-12-02
 ---
 ## But
 
