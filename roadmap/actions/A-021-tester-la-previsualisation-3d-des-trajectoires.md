@@ -3,10 +3,10 @@ id: A-021
 type: tester
 titre: "Tester la prévisualisation 3D des trajectoires (M9.4)"
 element: R-030
-statut: a-faire
+statut: fait
 cree: 2026-12-02
 par: agent
-fait:
+fait: 2026-12-02
 ---
 
 Dans l'application bureau macOS (cd ui && npm run tauri dev) :

@@ -2,11 +2,11 @@
 id: R-030
 titre: "M9.4 — Prévisualisation 3D des trajectoires (bascule 2D/3D et contrôle visuel Z)"
 resume: "Ajouter une vue 3D filaire WebGL en complément de la vue 2D pour inspecter les profondeurs Z, SafeZ, le volume du brut et les dépassements hors plateau sans impacter le démon."
-statut: a-tester
+statut: livree
 jalon: M9
 cree: 2026-12-02
 maj: 2026-12-02
-livree:
+livree: 2026-12-02
 ---
 ## But
 
