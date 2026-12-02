@@ -417,6 +417,10 @@ class DaemonClientStore {
   async triggerToolChange(): Promise<DaemonSnapshotDto> {
     return await this.sendAction({ kind: 'trigger_tool_change' });
   }
+
+  async goToToolChange(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'sim_go_to_tool_change' });
+  }
 }
 
 export const daemon = new DaemonClientStore();

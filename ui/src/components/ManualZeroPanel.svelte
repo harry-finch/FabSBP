@@ -2,7 +2,7 @@
   // Définition manuelle séparée de X0, Y0 et Z0, référencement XY (IN2/IN3),
   // palpage Z (platine 3,2 mm) et choix explicite de la surface de référence Z
   // (Dessus du brut vs Plateau / martyr) avec alerte de discordance immédiate.
-  import { AlertTriangle, BookOpen, CheckCircle2, Crosshair, Home, Target } from '@lucide/svelte';
+  import { AlertTriangle, BookOpen, CheckCircle2, Crosshair, Home, Target, Wrench } from '@lucide/svelte';
   import { mock, type ZSurface } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
@@ -91,6 +91,16 @@
       <Target size={13} />{t('zero.probeZ')}
     </button>
   </div>
+
+  <button
+    class="btn"
+    type="button"
+    {disabled}
+    onclick={() => void mock.goToToolChangePosition()}
+    use:tip={t('zero.toolChangeTip')}
+  >
+    <Wrench size={13} />{t('zero.toolChangeBtn')}
+  </button>
 
   <button class="link-btn left-align" type="button" onclick={() => onOpenDiagram('z_plate')}>
     <BookOpen size={11} />{t('zero.plateDiagramBtn')}

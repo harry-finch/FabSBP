@@ -231,7 +231,10 @@ class MockMachine {
   spindleRunning = $derived(this.situation === 'running');
   feedOverridePct = $state(100);
   jogStepMm = $state(10);
+  jogContinuous = $state(false);
   jogActiveAxis = $state<string | null>(null);
+  private continuousTimer: ReturnType<typeof setInterval> | null = null;
+  private continuousInFlight = false;
 
   canStart = $derived(
     this.loadedJob !== null &&
@@ -450,6 +453,83 @@ class MockMachine {
     }
     this.zRefTrusted = false;
     ui.toast('Changement d’outil simulé : Z0 invalidé, X0/Y0 conservés.');
+  }
+
+  async goToToolChangePosition() {
+    if (this.situation === 'running') return;
+    if (daemon.isTauri) {
+      try {
+        await daemon.goToToolChange();
+        ui.toast('Position changement d’outil atteinte (Z0 invalidé, X0/Y0 conservés).');
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    this.zRefTrusted = false;
+    this.workX = 300 - this.originOffsetX;
+    this.workY = 80 - this.originOffsetY;
+    this.workZ = 120 - this.originOffsetZ;
+    ui.toast('Position changement d’outil simulée (Z0 invalidé, X0/Y0 conservés).');
+  }
+
+  startContinuousJog(axis: 'x' | 'y' | 'z', dir: 1 | -1) {
+    if (this.situation === 'running' || this.situation === 'alarm') return;
+    this.stopContinuousJog();
+    const label = `${dir > 0 ? '+' : '-'}${axis.toUpperCase()}`;
+    this.jogActiveAxis = label;
+    const stepMm = axis === 'z' ? 1.5 : 5.0;
+
+    const tick = () => {
+      if (this.continuousInFlight) return;
+      if (this.situation === 'running' || this.situation === 'alarm') {
+        this.stopContinuousJog();
+        return;
+      }
+      this.continuousInFlight = true;
+      void this.nudgeDelta(axis, dir * stepMm).finally(() => {
+        this.continuousInFlight = false;
+      });
+    };
+
+    tick();
+    this.continuousTimer = setInterval(tick, 90);
+  }
+
+  stopContinuousJog() {
+    if (this.continuousTimer !== null) {
+      clearInterval(this.continuousTimer);
+      this.continuousTimer = null;
+    }
+    this.jogActiveAxis = null;
+  }
+
+  async nudgeDelta(axis: 'x' | 'y' | 'z', delta: number) {
+    if (this.situation === 'running' || this.situation === 'alarm') return;
+    if (daemon.isTauri) {
+      const dx_mm = axis === 'x' ? delta : 0;
+      const dy_mm = axis === 'y' ? delta : 0;
+      const dz_mm = axis === 'z' ? delta : 0;
+      try {
+        await daemon.sendAction({ kind: 'sim_manual_jog', dx_mm, dy_mm, dz_mm });
+      } catch {
+        this.stopContinuousJog();
+      }
+      return;
+    }
+    if (axis === 'x') {
+      const nextMachine = Math.min(TABLE_X_MM, Math.max(0, this.machineX + delta));
+      this.workX = Number((nextMachine - this.originOffsetX).toFixed(2));
+    } else if (axis === 'y') {
+      const nextMachine = Math.min(TABLE_Y_MM, Math.max(0, this.machineY + delta));
+      this.workY = Number((nextMachine - this.originOffsetY).toFixed(2));
+    } else {
+      const nextMachine = Math.min(TABLE_Z_MM, Math.max(0, this.machineZ + delta));
+      this.workZ = Number((nextMachine - this.originOffsetZ).toFixed(2));
+    }
+    if (this.situation === 'paused') {
+      this.joggedDuringPause = true;
+    }
   }
 
   setExpertMode(enabled: boolean) {
@@ -862,8 +942,8 @@ class MockMachine {
   }
 
   stopJogOnBlur() {
-    if (this.jogActiveAxis) {
-      this.jogActiveAxis = null;
+    if (this.jogActiveAxis || this.continuousTimer !== null) {
+      this.stopContinuousJog();
       ui.toast(t('safety.blurToast'));
     }
   }

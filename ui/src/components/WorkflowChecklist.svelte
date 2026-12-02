@@ -1,407 +1,412 @@
 <script lang="ts">
-  // Parcours guidé actif Avant tâche · Changement d’outil · Fin de tâche (`M9A` / `R-012`).
-  // Chaque étape est couplée à la vraie confiance machine (`MachineState`) — jamais de
-  // cases cochées aveuglément — avec schémas techniques directs et journal horodaté.
+  // Bandeau compact de préparation guidée (`M9A` / `R-012`) affiché UNIQUEMENT
+  // en mode « Guidé » au-dessus de la prévisualisation 2D/3D.
+  // Affiche une étape restante à la fois ; chaque étape validée (depuis ce bandeau
+  // ou depuis le panneau gauche) disparaît automatiquement. Cliquer sur le bandeau
+  // déroule toutes les étapes restantes pour les réaliser dans n'importe quel ordre.
   import {
     AlertTriangle,
     BookOpen,
     CheckCircle2,
+    ChevronDown,
+    ChevronUp,
     CircleDashed,
-    Clock,
-    Play,
     ShieldAlert,
-    Wrench,
   } from '@lucide/svelte';
+  import { daemon } from '../lib/daemonClient.svelte';
   import { mock } from '../lib/mockMachine.svelte';
-  import {
-    authorityShortBadge,
-    type WorkflowSequenceKind,
-    type WorkflowStepDto,
-  } from '../lib/profileTypes';
+  import type { WorkflowStepDto } from '../lib/profileTypes';
   import type { DiagramKind } from './TechnicalDiagram.svelte';
 
   let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
-  let activeTab = $state<WorkflowSequenceKind>('pre_job');
-  let showLog = $state(false);
+  let expanded = $state(false);
 
-  const preSteps = $derived(mock.workflow.pre_job_steps);
-  const tcSteps = $derived(mock.workflow.tool_change_steps);
-  const postSteps = $derived(mock.workflow.post_job_steps);
+  // En mode bureau Tauri, utilise directement les étapes évaluées par `fabsbp-daemon`.
+  // En mode maquette navigateur, dérive les mêmes étapes depuis `mock` pour garder la démo cohérente.
+  const allPreSteps = $derived.by<WorkflowStepDto[]>(() => {
+    if (daemon.isTauri && mock.workflow.pre_job_steps.length > 0) {
+      return mock.workflow.pre_job_steps;
+    }
+    const surfaceLbl = mock.loadedJob?.declaredZSurface === 'stock_top' ? 'Dessus du brut' : 'Plateau / martyr';
+    return [
+      {
+        index: 0,
+        action_kind: 'verify_homing_xy',
+        title: 'Référencement machine XY',
+        detail: 'Fins de course X (IN2) et Y (IN3)',
+        required_authority: 'Level0OfflineOnly',
+        diagram_kind: 'axes',
+        status: mock.xyHomed ? { state: 'satisfied' } : { state: 'pending' },
+        executed_at_ms: null,
+      },
+      {
+        index: 1,
+        action_kind: 'verify_xy_origin',
+        title: 'Origine travail X0 / Y0',
+        detail: 'Définir X0 et Y0 indépendamment de Z0',
+        required_authority: 'Level0OfflineOnly',
+        diagram_kind: 'xy_origin',
+        status: mock.xOriginTrusted && mock.yOriginTrusted ? { state: 'satisfied' } : { state: 'pending' },
+        executed_at_ms: null,
+      },
+      {
+        index: 2,
+        action_kind: 'establish_z_reference',
+        title: `Référence Z0 (${surfaceLbl})`,
+        detail: `Palper ou définir Z0 sur ${surfaceLbl}`,
+        required_authority: 'Level5ManualMotion',
+        diagram_kind: 'z_plate',
+        status: !mock.zRefTrusted
+          ? { state: 'invalidated', reason: 'Z0 à établir ou re-palper' }
+          : mock.zSurfaceMismatch
+            ? { state: 'blocked', reason: `Le fichier attend Z0 sur « ${surfaceLbl} »` }
+            : { state: 'satisfied' },
+        executed_at_ms: null,
+      },
+      {
+        index: 3,
+        action_kind: 'start_dust_extraction',
+        title: `Allumer l’aspiration (OUT${mock.dustOutputPin})`,
+        detail: 'Mettre l’aspiration en route avant la découpe',
+        required_authority: 'Level7SpindleOutputControl',
+        diagram_kind: null,
+        status: mock.dustActive ? { state: 'satisfied' } : { state: 'pending' },
+        executed_at_ms: null,
+      },
+    ];
+  });
 
-  const preDoneCount = $derived(preSteps.filter((s) => s.status.state === 'satisfied').length);
-  const visibleSteps = $derived<WorkflowStepDto[]>(
-    activeTab === 'pre_job' ? preSteps : activeTab === 'tool_change' ? tcSteps : postSteps,
-  );
+  const remainingSteps = $derived(allPreSteps.filter((s) => s.status.state !== 'satisfied'));
 
-  function formatMs(ms: number): string {
-    const s = Math.floor(ms / 1000);
-    const rem = ms % 1000;
-    return `${String(s).padStart(2, '0')}.${String(Math.floor(rem / 100))}s`;
-  }
+  // Met en avant d'abord une étape bloquée ou invalidée (ex. discordance Z0 ou après changement d'outil).
+  const headlineStep = $derived.by<WorkflowStepDto | null>(() => {
+    if (remainingSteps.length === 0) return null;
+    return (
+      remainingSteps.find((s) => s.status.state === 'blocked') ??
+      remainingSteps.find((s) => s.status.state === 'invalidated') ??
+      remainingSteps[0]
+    );
+  });
 
-  function stepStatusReason(step: WorkflowStepDto): string | null {
+  $effect(() => {
+    if (remainingSteps.length === 0 && expanded) {
+      expanded = false;
+    }
+  });
+
+  function stepReason(step: WorkflowStepDto): string | null {
     if (step.status.state === 'blocked' || step.status.state === 'invalidated') {
       return step.status.reason;
     }
     return null;
   }
+
+  function runStep(step: WorkflowStepDto, e: MouseEvent) {
+    e.stopPropagation();
+    if (daemon.isTauri) {
+      void mock.runWorkflowStep('pre_job', step.index);
+      return;
+    }
+    if (step.action_kind === 'verify_homing_xy') mock.homeXY();
+    else if (step.action_kind === 'verify_xy_origin') {
+      mock.setManualZero('x');
+      mock.setManualZero('y');
+    } else if (step.action_kind === 'establish_z_reference') {
+      if (mock.loadedJob) mock.setZSurface(mock.loadedJob.declaredZSurface);
+      mock.probeZPlate();
+    } else if (step.action_kind === 'start_dust_extraction') {
+      if (!mock.dustActive) mock.toggleDust();
+    }
+  }
 </script>
 
-<div class="wf">
-  <div class="wf-tabs" role="tablist" aria-label="Séquences atelier">
-    <button
-      type="button"
-      role="tab"
-      aria-selected={activeTab === 'pre_job'}
-      class="wtab"
-      class:on={activeTab === 'pre_job'}
-      onclick={() => (activeTab = 'pre_job')}
+{#if !mock.expertMode && mock.loadedJob !== null && mock.situation !== 'running'}
+  {#if headlineStep}
+    {@const hReason = stepReason(headlineStep)}
+    <div
+      class="guide-wrap"
+      class:bad={headlineStep.status.state === 'blocked'}
+      class:inv={headlineStep.status.state === 'invalidated'}
     >
-      <span>Avant tâche</span>
-      <span class="cnt tabular" class:ok={mock.workflow.pre_job_ready && preSteps.length > 0}>
-        {preDoneCount}/{preSteps.length}
-      </span>
-    </button>
+      <div
+        class="guide-bar"
+        role="button"
+        tabindex="0"
+        aria-expanded={expanded}
+        onclick={() => (expanded = !expanded)}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            expanded = !expanded;
+          }
+        }}
+      >
+        <div class="g-icon">
+          {#if headlineStep.status.state === 'blocked'}
+            <ShieldAlert size={15} />
+          {:else if headlineStep.status.state === 'invalidated'}
+            <AlertTriangle size={15} />
+          {:else}
+            <CircleDashed size={15} />
+          {/if}
+        </div>
 
-    <button
-      type="button"
-      role="tab"
-      aria-selected={activeTab === 'tool_change'}
-      class="wtab"
-      class:on={activeTab === 'tool_change'}
-      onclick={() => (activeTab = 'tool_change')}
-    >
-      <span>Outil</span>
-    </button>
+        <span class="g-count tabular">
+          {remainingSteps.length === 1 ? '1 étape restante' : `${remainingSteps.length} étapes restantes`}
+        </span>
 
-    <button
-      type="button"
-      role="tab"
-      aria-selected={activeTab === 'post_job'}
-      class="wtab"
-      class:on={activeTab === 'post_job'}
-      onclick={() => (activeTab = 'post_job')}
-    >
-      <span>Fin</span>
-    </button>
-  </div>
+        <div class="g-copy">
+          <strong>{headlineStep.title}</strong>
+          <span class="g-sub">{hReason ?? headlineStep.detail}</span>
+        </div>
 
-  {#if activeTab === 'tool_change'}
-    <button
-      type="button"
-      class="btn sm full tc-btn"
-      disabled={mock.situation === 'running'}
-      onclick={() => void mock.triggerToolChange()}
-    >
-      <Wrench size={12} />Déclarer un changement d’outil (invalide Z0 seul)
-    </button>
-  {:else if activeTab === 'post_job'}
-    <button
-      type="button"
-      class="btn sm primary full"
-      disabled={mock.situation === 'running'}
-      onclick={() => void mock.runPostJobSequence()}
-    >
-      <Play size={12} />Exécuter toute la séquence fin de tâche
-    </button>
-  {/if}
+        <div class="g-actions">
+          {#if headlineStep.diagram_kind}
+            <button
+              type="button"
+              class="btn sm quiet"
+              onclick={(e) => {
+                e.stopPropagation();
+                onOpenDiagram(headlineStep.diagram_kind as DiagramKind);
+              }}
+            >
+              <BookOpen size={12} />Schéma
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn sm primary"
+            onclick={(e) => runStep(headlineStep, e)}
+          >
+            Exécuter
+          </button>
+          <span class="chev" aria-hidden="true">
+            {#if expanded}<ChevronUp size={14} />{:else}<ChevronDown size={14} />{/if}
+          </span>
+        </div>
+      </div>
 
-  {#if visibleSteps.length === 0}
-    <p class="empty-note">Aucune étape définie dans le profil actif pour cette séquence.</p>
-  {:else}
-    <ol class="step-list">
-      {#each visibleSteps as step (activeTab + ':' + step.index)}
-        {@const reason = stepStatusReason(step)}
-        <li
-          class="step-item"
-          class:ok={step.status.state === 'satisfied'}
-          class:bad={step.status.state === 'blocked'}
-          class:inv={step.status.state === 'invalidated'}
-        >
-          <div class="s-icon">
-            {#if step.status.state === 'satisfied'}
-              <CheckCircle2 size={14} />
-            {:else if step.status.state === 'blocked'}
-              <ShieldAlert size={14} />
-            {:else if step.status.state === 'invalidated'}
-              <AlertTriangle size={14} />
-            {:else}
-              <CircleDashed size={14} />
-            {/if}
+      {#if expanded}
+        <div class="guide-drawer">
+          <div class="drawer-hint">
+            À faire avant de démarrer (dans l’ordre de ton choix — chaque étape validée disparaît automatiquement) :
           </div>
-
-          <div class="s-body">
-            <div class="s-top">
-              <strong>{step.title}</strong>
-              <span class="auth-tag">{authorityShortBadge(step.required_authority)}</span>
-            </div>
-            <p class="s-desc">{step.detail}</p>
-            {#if reason}
-              <p class="s-reason">{reason}</p>
-            {/if}
-            <div class="s-actions">
-              <button
-                type="button"
-                class="btn sm"
-                class:primary={step.status.state !== 'satisfied'}
-                disabled={mock.situation === 'running'}
-                onclick={() => void mock.runWorkflowStep(activeTab, step.index)}
+          <ul class="rem-list">
+            {#each remainingSteps as step (step.index)}
+              {@const r = stepReason(step)}
+              <li
+                class="rem-item"
+                class:bad={step.status.state === 'blocked'}
+                class:inv={step.status.state === 'invalidated'}
               >
-                {step.status.state === 'satisfied' ? 'Refaire' : 'Exécuter'}
-              </button>
-              {#if step.diagram_kind}
-                <button
-                  type="button"
-                  class="btn sm quiet"
-                  onclick={() => onOpenDiagram(step.diagram_kind as DiagramKind)}
-                >
-                  <BookOpen size={11} />Schéma
-                </button>
-              {/if}
-            </div>
-          </div>
-        </li>
-      {/each}
-    </ol>
-  {/if}
-
-  <div class="wf-foot">
-    <span class="retract-hint">
-      Post-palpage Z :
-      <strong>{mock.workflow.post_probe_retract === 'top_limit_switch' ? 'Fin de course Z haut' : 'Hauteur SafeZ'}</strong>
-    </span>
-    <button type="button" class="log-toggle" onclick={() => (showLog = !showLog)}>
-      <Clock size={11} />
-      Journal ({mock.workflow.recent_log.length})
-    </button>
-  </div>
-
-  {#if showLog}
-    <div class="log-box">
-      {#if mock.workflow.recent_log.length === 0}
-        <span class="empty-note">Aucune étape exécutée pour l’instant.</span>
-      {:else}
-        {#each [...mock.workflow.recent_log].reverse().slice(0, 8) as entry, i (entry.timestamp_ms + '-' + i)}
-          <div class="log-row">
-            <span class="ltime tabular">{formatMs(entry.timestamp_ms)}</span>
-            <span class="ldetail">{entry.detail}</span>
-          </div>
-        {/each}
+                <div class="rem-copy">
+                  <strong>{step.title}</strong>
+                  <span>{r ?? step.detail}</span>
+                </div>
+                <div class="rem-btns">
+                  {#if step.diagram_kind}
+                    <button
+                      type="button"
+                      class="btn sm quiet"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        onOpenDiagram(step.diagram_kind as DiagramKind);
+                      }}
+                    >
+                      <BookOpen size={11} />Schéma
+                    </button>
+                  {/if}
+                  <button type="button" class="btn sm primary" onclick={(e) => runStep(step, e)}>
+                    Exécuter
+                  </button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        </div>
       {/if}
     </div>
+  {:else}
+    <div class="guide-ready">
+      <CheckCircle2 size={14} />
+      <span>Prêt à démarrer — toutes les vérifications avant découpe sont validées.</span>
+    </div>
   {/if}
-</div>
+{/if}
 
 <style>
-  .wf {
-    display: grid;
-    gap: 8px;
+  .guide-wrap {
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    overflow: hidden;
   }
 
-  .wf-tabs {
-    display: grid;
-    grid-template-columns: 1.4fr 1fr 1fr;
-    gap: 3px;
-    padding: 2px;
-    background: var(--bg-inset);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-  }
-
-  .wtab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    padding: 4px 6px;
-    border: 0;
-    border-radius: calc(var(--radius) - 2px);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .wtab.on {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    box-shadow: inset 0 0 0 1px var(--border-strong);
-  }
-
-  .cnt {
-    padding: 0 5px;
-    border-radius: 999px;
-    font-size: 10px;
-    background: var(--warning-tint);
-    color: var(--warning);
-  }
-
-  .cnt.ok {
-    background: var(--success-tint);
-    color: var(--success);
-  }
-
-  .full {
-    width: 100%;
-    justify-content: center;
-  }
-
-  .tc-btn {
-    border-color: var(--warning-border);
-    background: var(--warning-tint);
-    color: var(--warning);
-  }
-
-  .step-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    gap: 6px;
-  }
-
-  .step-item {
-    display: grid;
-    grid-template-columns: 18px 1fr;
-    gap: 6px;
-    padding: 7px 8px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--bg-inset);
-  }
-
-  .step-item.ok {
-    border-color: var(--success-border);
-    background: var(--success-tint);
-  }
-
-  .step-item.inv {
+  .guide-wrap.inv {
     border-color: var(--warning-border);
     background: var(--warning-tint);
   }
 
-  .step-item.bad {
+  .guide-wrap.bad {
     border-color: var(--danger-border);
     background: var(--danger-tint);
   }
 
-  .s-icon {
-    padding-top: 2px;
-    color: var(--text-muted);
+  .guide-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    padding: 7px var(--s3);
+    cursor: pointer;
+    user-select: none;
   }
 
-  .step-item.ok .s-icon {
-    color: var(--success);
+  .guide-bar:hover {
+    background: var(--bg-hover);
   }
 
-  .step-item.inv .s-icon {
-    color: var(--warning);
-  }
-
-  .step-item.bad .s-icon {
-    color: var(--danger-text);
-  }
-
-  .s-body {
+  .g-icon {
     display: grid;
-    gap: 3px;
-    min-width: 0;
+    place-items: center;
+    color: var(--accent-text);
   }
 
-  .s-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: var(--fs-xs);
-  }
-
-  .auth-tag {
-    padding: 0 5px;
-    border-radius: 999px;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-panel);
-    color: var(--text-muted);
-    font-size: 9.5px;
-    font-weight: 700;
-  }
-
-  .s-desc {
-    margin: 0;
-    font-size: 11px;
-    color: var(--text-secondary);
-    line-height: 1.35;
-  }
-
-  .s-reason {
-    margin: 0;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--danger-text);
-  }
-
-  .step-item.inv .s-reason {
+  .guide-wrap.inv .g-icon {
     color: var(--warning);
   }
 
-  .s-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 2px;
+  .guide-wrap.bad .g-icon {
+    color: var(--danger-text);
   }
 
-  .wf-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+  .g-count {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--accent-tint);
+    color: var(--accent-text);
     font-size: 10.5px;
-    color: var(--text-secondary);
+    font-weight: 700;
+    white-space: nowrap;
   }
 
-  .log-toggle {
+  .guide-wrap.inv .g-count {
+    background: var(--bg-panel);
+    color: var(--warning);
+  }
+
+  .guide-wrap.bad .g-count {
+    background: var(--bg-panel);
+    color: var(--danger-text);
+  }
+
+  .g-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: var(--fs-sm);
+  }
+
+  .g-sub {
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .guide-wrap.bad .g-sub {
+    color: var(--danger-text);
+    font-weight: 500;
+  }
+
+  .g-actions {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    border: 1px solid var(--border);
-    background: var(--bg-inset);
-    color: var(--text-secondary);
-    border-radius: var(--radius);
-    padding: 2px 6px;
-    font-size: 10.5px;
-    cursor: pointer;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
-  .log-box {
+  .chev {
     display: grid;
-    gap: 4px;
+    place-items: center;
+    color: var(--text-muted);
+  }
+
+  .guide-drawer {
+    display: grid;
+    gap: 6px;
+    padding: 8px var(--s3) 10px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-inset);
+  }
+
+  .drawer-hint {
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+  }
+
+  .rem-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 5px;
+  }
+
+  .rem-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
     padding: 6px 8px;
     border-radius: var(--radius);
     border: 1px solid var(--border);
-    background: var(--bg-inset);
-    max-height: 120px;
-    overflow: auto;
-    font-size: 10.5px;
+    background: var(--bg-panel);
   }
 
-  .log-row {
+  .rem-item.inv {
+    border-color: var(--warning-border);
+  }
+
+  .rem-item.bad {
+    border-color: var(--danger-border);
+  }
+
+  .rem-copy {
     display: grid;
-    grid-template-columns: 44px 1fr;
-    gap: 6px;
-    color: var(--text-primary);
-  }
-
-  .ltime {
-    color: var(--text-muted);
-    font-family: var(--font-mono);
-  }
-
-  .empty-note {
-    margin: 0;
+    gap: 2px;
+    min-width: 0;
     font-size: var(--fs-xs);
-    color: var(--text-muted);
+  }
+
+  .rem-copy span {
+    color: var(--text-secondary);
+  }
+
+  .rem-item.bad .rem-copy span {
+    color: var(--danger-text);
+  }
+
+  .rem-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .guide-ready {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px var(--s3);
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--success-border);
+    background: var(--success-tint);
+    color: var(--success);
+    font-size: var(--fs-xs);
+    font-weight: 600;
   }
 </style>

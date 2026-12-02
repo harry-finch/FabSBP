@@ -167,6 +167,7 @@ pub enum DaemonRequest {
     },
     RunPostJobSequence,
     TriggerToolChange,
+    SimGoToToolChange,
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -493,6 +494,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             } => self.sim.run_workflow_step(*sequence, *step_index)?,
             DaemonRequest::RunPostJobSequence => self.sim.run_post_job_sequence()?,
             DaemonRequest::TriggerToolChange => self.sim.trigger_tool_change()?,
+            DaemonRequest::SimGoToToolChange => self.sim.go_to_tool_change_position()?,
             _ => {}
         }
         Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))

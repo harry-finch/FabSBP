@@ -9,10 +9,14 @@
   import ToolpathCanvas from './ToolpathCanvas.svelte';
   import ProgressFooter from './ProgressFooter.svelte';
   import ProfileManager from './ProfileManager.svelte';
+  import WorkflowChecklist from './WorkflowChecklist.svelte';
   import { made } from '../lib/figures';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, RotateCcw, ShieldAlert } from '@lucide/svelte';
+  import type { DiagramKind } from './TechnicalDiagram.svelte';
+
+  let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
   const gantryFigure = made('gantry');
 </script>
@@ -109,6 +113,7 @@
   </div>
 {:else}
   <div class="canvas-col">
+    <WorkflowChecklist {onOpenDiagram} />
     {#if mock.situation === 'paused' && mock.joggedDuringPause}
       <div class="intervention-banner" role="alert">
         <AlertTriangle size={16} />
@@ -129,15 +134,16 @@
 
 <style>
   .canvas-col {
-    display: grid;
-    grid-template-rows: 1fr auto;
+    display: flex;
+    flex-direction: column;
     gap: var(--s2);
     height: 100%;
     min-height: 0;
   }
 
-  .canvas-col:has(.intervention-banner) {
-    grid-template-rows: auto 1fr auto;
+  .canvas-col > :global(.canvas-wrap) {
+    flex: 1;
+    min-height: 0;
   }
 
   .intervention-banner {

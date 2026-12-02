@@ -208,6 +208,31 @@ impl SimSession {
         Ok(())
     }
 
+    /// Safe one-click tool-change move: stops spindle, invalidates Z0 (preserving XY),
+    /// lifts Z safely, and moves the simulated head to `tool_change_position_mm`.
+    pub fn go_to_tool_change_position(&mut self) -> Result<(), DaemonError> {
+        self.trigger_tool_change()?;
+        let profile = self.engine.profile().clone();
+        let target = effective_tool_change_position(&profile);
+        self.engine
+            .move_to_machine_pose(target)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        let detail = format!(
+            "Position changement d’outil atteinte en X={:.0}, Y={:.0}, Z={:.0} mm (Z0 à re-palper)",
+            target.x, target.y, target.z
+        );
+        let ts = self.engine.log_workflow_step(
+            "tool_change",
+            0,
+            "move_to_tool_change_position",
+            &detail,
+        );
+        self.workflow
+            .record_event("tool_change", "move_to_tool_change_position", detail, ts);
+        self.refresh_preflight();
+        Ok(())
+    }
+
     /// Executes one step of a structured workshop sequence on the offline `FakeV2xxController`.
     pub fn run_workflow_step(
         &mut self,
