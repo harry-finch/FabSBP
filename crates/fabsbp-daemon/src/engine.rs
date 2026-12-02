@@ -216,7 +216,8 @@ impl SimulationEngine {
         Ok(())
     }
 
-    /// Simulates XY machine homing (`IN2`/`IN3` switches) updating `MachineState` trust.
+    /// Simulates XY machine homing (`IN2`/`IN3` switches): moves physical head to machine `(0, 0)`
+    /// while preserving any active XY work origin offset.
     pub fn simulate_machine_homing_xy(&mut self) {
         self.machine_state
             .homed_axes
@@ -226,16 +227,45 @@ impl SimulationEngine {
             .insert(Axis::Y, TrustLevel::Trusted);
         self.machine_state.estop_active = Some(false);
         self.machine_state.spindle_physically_stopped_known = true;
+
+        let cur_z = steps_to_mm(self.current_work_steps).z;
+        let work_at_home = Point3Mm {
+            x: -self.work_origin_machine_mm.x,
+            y: -self.work_origin_machine_mm.y,
+            z: cur_z,
+        };
+        self.write_controller_work_steps(mm_to_steps(work_at_home));
     }
 
-    /// Sets the active XY work origin in absolute machine coordinates (`mm`).
+    /// Sets the active XY work origin in absolute machine coordinates (`mm`) while keeping
+    /// the physical spindle head strictly immobile (updates controller work registers via `0x81`).
     pub fn set_work_origin_xy(&mut self, origin_machine_mm: Point3Mm) {
+        let cur_work = steps_to_mm(self.current_work_steps);
+        let phys_machine_x = self.work_origin_machine_mm.x + cur_work.x;
+        let phys_machine_y = self.work_origin_machine_mm.y + cur_work.y;
+
         self.work_origin_machine_mm = Point3Mm {
             x: origin_machine_mm.x,
             y: origin_machine_mm.y,
             z: 0.0,
         };
         self.machine_state.xy_work_origin_trust = TrustLevel::Trusted;
+
+        let next_work = Point3Mm {
+            x: phys_machine_x - self.work_origin_machine_mm.x,
+            y: phys_machine_y - self.work_origin_machine_mm.y,
+            z: cur_work.z,
+        };
+        self.write_controller_work_steps(mm_to_steps(next_work));
+    }
+
+    fn write_controller_work_steps(&mut self, steps: [i32; 3]) {
+        let cmd =
+            V2xxControlCommand::WriteAxisPositions([steps[0], steps[1], steps[2], 0, 0, 0, 0, 0])
+                .encode();
+        let _ = self.controller.exchange_control(&cmd);
+        self.current_work_steps = steps;
+        self.sync_controller_status_from_fake();
     }
 
     /// Sets the explicit Z reference surface (`StockTop` vs `Spoilboard`) and method.
@@ -285,10 +315,6 @@ impl SimulationEngine {
                 blockers: report.blockers,
             });
         }
-        // Reset controller logical step origin to current work steps (`0x81`).
-        let zero_cmd = V2xxControlCommand::WriteAxisPositions([0; 8]).encode();
-        let _ = self.controller.exchange_control(&zero_cmd)?;
-        self.current_work_steps = [0, 0, 0];
         self.execution_state.lifecycle = ExecutionLifecycle::Running;
         self.sync_controller_status_from_fake();
         Ok(())

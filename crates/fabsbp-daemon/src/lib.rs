@@ -859,4 +859,74 @@ mod tests {
             other => panic!("expected Snapshot, got {other:?}"),
         }
     }
+
+    #[test]
+    fn setting_x0_or_y0_preserves_physical_machine_position_and_zeroes_only_that_axis() {
+        let mut daemon = MachineDaemon::new_offline();
+
+        // 1. Home XY -> physical head at Machine (0, 0).
+        // 2. Set initial work origin (10, 10) -> head still at Machine (0, 0), Work (-10, -10).
+        // 3. Jog +50 X, +35 Y -> head at Machine (50, 35), Work (40, 25).
+        for payload in [
+            DaemonRequest::SimHomeXy,
+            DaemonRequest::SimSetWorkOrigin {
+                x_mm: 10.0,
+                y_mm: 10.0,
+            },
+            DaemonRequest::SimManualJog {
+                dx_mm: 50.0,
+                dy_mm: 35.0,
+                dz_mm: 0.0,
+            },
+        ] {
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 1,
+                    payload,
+                })
+                .unwrap();
+        }
+
+        // Now user clicks "Définir X0" at current Machine X = 50 (keeping Y origin at 10):
+        let resp = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::SimSetWorkOrigin {
+                    x_mm: 50.0,
+                    y_mm: 10.0,
+                },
+            })
+            .unwrap();
+        let DaemonResponse::Snapshot(snap) = resp else {
+            panic!("expected Snapshot");
+        };
+        let work = snap.controller_state.reported_position_mm.unwrap();
+        let origin = snap.engine_telemetry.unwrap().work_origin_machine_mm;
+        let machine_x = origin.x + work.x;
+        let machine_y = origin.y + work.y;
+
+        // Physical head MUST NOT move!
+        assert!((machine_x - 50.0).abs() < 0.05, "machine_x={machine_x}");
+        assert!((machine_y - 35.0).abs() < 0.05, "machine_y={machine_y}");
+        // Work X is now 0.00 mm while Work Y remains 25.00 mm!
+        assert!(work.x.abs() < 0.05, "work.x={}", work.x);
+        assert!((work.y - 25.0).abs() < 0.05, "work.y={}", work.y);
+
+        // Soft limit must still forbid jogging below Machine X = 0!
+        let neg_jog = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 3,
+            payload: DaemonRequest::SimManualJog {
+                dx_mm: -60.0,
+                dy_mm: 0.0,
+                dz_mm: 0.0,
+            },
+        });
+        assert!(
+            neg_jog.is_err(),
+            "jogging into negative machine X must be refused"
+        );
+    }
 }
