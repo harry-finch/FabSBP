@@ -1206,14 +1206,14 @@ mod tests {
         };
         let before_toml = std::fs::read_to_string(&saved_doc.path).expect("read before");
 
-        // Apply temporary per-job override (Spoilboard instead of StockTop).
+        // Apply temporary per-job override (StockTop instead of Spoilboard).
         let DaemonResponse::Snapshot(snap) = daemon
             .handle_request(&DaemonRequestEnvelope {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 request_id: 3,
                 payload: DaemonRequest::SetJobOverride {
                     job_override: Some(JobSetupOverride {
-                        required_z_surface: Some(ZReferenceSurface::Spoilboard),
+                        required_z_surface: Some(ZReferenceSurface::StockTop),
                         ..Default::default()
                     }),
                 },
@@ -1224,7 +1224,7 @@ mod tests {
         };
         assert_eq!(
             snap.resolved_requirements.required_z_surface,
-            ZReferenceSurface::Spoilboard
+            ZReferenceSurface::StockTop
         );
         assert!(snap.active_job_override.is_some());
 
@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(before_toml, after_toml);
         assert_eq!(
             daemon.sim.engine.profile().workflow.default_z_surface,
-            ZReferenceSurface::StockTop
+            ZReferenceSurface::Spoilboard
         );
 
         let _ = std::fs::remove_dir_all(&dir);

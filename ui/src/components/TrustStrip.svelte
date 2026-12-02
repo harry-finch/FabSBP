@@ -88,13 +88,13 @@
         <span class="tabular">· rév. {mock.activeProfileRevision}</span>
       </span>
       {#if hasJobOverride}
-        <span class="ov-pill">Surcharge job</span>
+        <span class="ov-pill">Réglage temporaire</span>
       {/if}
       <button
         type="button"
         class="ss-link"
         onclick={() => mock.selectScenario('profile')}
-        use:tip={'Inspecter le profil machine ou ajuster une surcharge ponctuelle'}
+        use:tip={'Inspecter le profil machine ou ajuster des réglages temporaires'}
       >
         <SlidersHorizontal size={11} />Profil
       </button>

@@ -241,9 +241,9 @@ export function createStarterProfile(id = 'nouvelle-shopbot', name = 'ShopBot PR
         approach_feed_mm_min: placeholder(300, 'Vitesse d’approche palpage Z à confirmer'),
       },
       dust_extraction: {
-        wired: false,
-        mode: 'manual',
-        output_pin: confirmed(5),
+        wired: true,
+        mode: 'output_relay',
+        output_pin: placeholder(5, 'Sortie libre OUT5–OUT12 à confirmer lors du câblage de l’aspiration'),
         input_pin: null,
         spinup_delay_seconds: 3,
       },
@@ -254,7 +254,7 @@ export function createStarterProfile(id = 'nouvelle-shopbot', name = 'ShopBot PR
       guided_setup_by_default: true,
       require_xy_homing: true,
       default_xy_origin: { kind: 'stock_front_left' },
-      default_z_surface: 'stock_top',
+      default_z_surface: 'spoilboard',
       default_z_method: 'motorized_z_plate',
       pre_job_actions: [
         { action: 'verify_homing_xy' },

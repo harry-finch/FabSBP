@@ -280,7 +280,7 @@ mod tests {
         m.homed_axes.insert(Axis::Y, TrustLevel::Trusted);
         m.xy_work_origin_trust = TrustLevel::Trusted;
         m.z_reference_trust = TrustLevel::Trusted;
-        m.z_reference_surface = Some(ZReferenceSurface::StockTop);
+        m.z_reference_surface = Some(ZReferenceSurface::Spoilboard);
         m.z_establishment_method = Some(ZEstablishmentMethod::MotorizedZPlate);
         m.tool_confirmed = true;
         m.fixture_confirmed = true;
@@ -345,14 +345,14 @@ mod tests {
         let snapshot_before = to_profile_toml(&profile).expect("serialize before");
 
         let ov = JobSetupOverride {
-            required_z_surface: Some(ZReferenceSurface::Spoilboard),
+            required_z_surface: Some(ZReferenceSurface::StockTop),
             ..Default::default()
         };
         let req = resolve_requirements(&profile, Some(&ov));
-        assert_eq!(req.required_z_surface, ZReferenceSurface::Spoilboard);
+        assert_eq!(req.required_z_surface, ZReferenceSurface::StockTop);
         assert_eq!(
             profile.workflow.default_z_surface,
-            ZReferenceSurface::StockTop
+            ZReferenceSurface::Spoilboard
         );
         assert_eq!(
             snapshot_before,

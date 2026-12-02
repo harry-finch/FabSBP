@@ -748,48 +748,48 @@
       </section>
     </div>
 
-    <!-- Encadré distinct : Surcharge ponctuelle de tâche (`JobSetupOverride`) -->
+    <!-- Encadré distinct : Réglages temporaires pour le fichier en cours -->
     <section class="box override-box">
       <div class="ov-head">
         <div>
-          <h3>Surcharge ponctuelle pour la tâche en cours (JobSetupOverride)</h3>
+          <h3>Réglages temporaires (pour ce fichier uniquement)</h3>
           <p class="sub">
-            Modifie uniquement les exigences de préparation du job actif — <strong>ne modifie jamais</strong> le fichier
-            <code>{currentPath}</code>.
+            Modifie uniquement les vérifications pour la découpe en cours — <strong>ne modifie jamais</strong> ton
+            profil machine <code>{currentPath}</code>.
           </p>
         </div>
         {#if hasOverride}
           <button class="btn sm" type="button" onclick={() => void clearJobOverride()}>
-            <RotateCcw size={12} />Réinitialiser la surcharge
+            <RotateCcw size={12} />Revenir aux réglages du profil
           </button>
         {/if}
       </div>
 
       <div class="ov-grid">
         <label class="row-field">
-          <span>Surface Z0 requise (ce job)</span>
+          <span>Surface Z0 requise (ce fichier)</span>
           <select class="input" bind:value={ovZSurface} onchange={() => void applyJobOverride()}>
-            <option value="">Défaut profil ({edited.workflow.default_z_surface === 'spoilboard' ? 'Plateau' : 'Dessus brut'})</option>
-            <option value="stock_top">Surcharge : Dessus du brut</option>
-            <option value="spoilboard">Surcharge : Plateau / martyr</option>
+            <option value="">Défaut profil ({edited.workflow.default_z_surface === 'spoilboard' ? 'Plateau / martyr' : 'Dessus du brut'})</option>
+            <option value="spoilboard">Temporaire : Plateau / martyr</option>
+            <option value="stock_top">Temporaire : Dessus du brut</option>
           </select>
         </label>
 
         <label class="row-field">
-          <span>Méthode Z0 requise (ce job)</span>
+          <span>Méthode Z0 requise (ce fichier)</span>
           <select class="input" bind:value={ovZMethod} onchange={() => void applyJobOverride()}>
             <option value="">Défaut profil ({edited.workflow.default_z_method === 'motorized_z_plate' ? 'Platine Z' : 'Manuel'})</option>
-            <option value="motorized_z_plate">Surcharge : Platine Z motorisée</option>
-            <option value="manual_paper_touch">Surcharge : Papier / manuel</option>
+            <option value="motorized_z_plate">Temporaire : Platine Z motorisée</option>
+            <option value="manual_paper_touch">Temporaire : Papier / manuel</option>
           </select>
         </label>
 
         <label class="row-field">
-          <span>Aspiration requise (ce job)</span>
+          <span>Aspiration requise (ce fichier)</span>
           <select class="input" bind:value={ovDust} onchange={() => void applyJobOverride()}>
             <option value="">Défaut profil ({edited.workshop.dust_extraction.wired ? 'Exigée' : 'Non exigée'})</option>
-            <option value="yes">Surcharge : Aspiration exigée</option>
-            <option value="no">Surcharge : Non exigée</option>
+            <option value="yes">Temporaire : Aspiration exigée</option>
+            <option value="no">Temporaire : Non exigée</option>
           </select>
         </label>
       </div>

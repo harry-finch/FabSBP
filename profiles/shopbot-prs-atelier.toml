@@ -9,7 +9,7 @@
 format_version = 1
 id = "shopbot-prs-atelier"
 name = "ShopBot PRS — Atelier (600 × 1200 mm)"
-revision = 3
+revision = 4
 
 [lifecycle]
 stage = "draft"
@@ -57,15 +57,16 @@ input_pin = { status = "confirmed", value = 1 }
 approach_feed_mm_min = { status = "placeholder", value = 300.0, note = "Vitesse d'approche prudente à valider lors de la qualification palpage Z (M12.2)" }
 
 [workshop.dust_extraction]
-# Asservissement prévu prochainement sur entrée/sortie libre du contrôleur ; désactivé tant que non câblé.
-wired = false
-mode = "manual"
+# Aspiration exigée par défaut à l'atelier (sortie libre OUT5–OUT12 à confirmer au câblage).
+wired = true
+mode = "output_relay"
+output_pin = { status = "placeholder", value = 5, note = "Sortie libre OUT5–OUT12 à confirmer lors du câblage de l'aspiration" }
 spinup_delay_seconds = 3
 
 [workflow]
 guided_setup_by_default = true
 require_xy_homing = true
-default_z_surface = "stock_top"
+default_z_surface = "spoilboard"
 default_z_method = "motorized_z_plate"
 
 [workflow.default_xy_origin]

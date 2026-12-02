@@ -112,20 +112,20 @@ class MockMachine {
   blocksConfirmed = $state(0);
   spindleRpmConfirmed = $state<number | null>(null);
 
-  // Profil actif, exigences résolues et surcharge ponctuelle de tâche (`M9.3` / `R-025`).
+  // Profil actif, exigences résolues et réglages temporaires de tâche (`M9.3` / `R-025`).
   activeProfileId = $state('shopbot-prs-atelier');
   activeProfileName = $state('ShopBot PRS — Atelier (600 × 1200 mm)');
-  activeProfileRevision = $state(3);
+  activeProfileRevision = $state(4);
   activeProfileLifecycle = $state('draft');
-  activeProfilePlaceholderCount = $state(4);
+  activeProfilePlaceholderCount = $state(5);
   activeJobOverride = $state.raw<JobSetupOverrideDto | null>(null);
   resolvedRequirements = $state.raw<JobSetupRequirementsDto>({
     required_homing_axes: ['X', 'Y'],
     require_xy_origin: true,
-    required_z_surface: 'stock_top',
+    required_z_surface: 'spoilboard',
     required_z_method: 'motorized_z_plate',
     require_tool_and_fixture_check: true,
-    require_dust_extraction_ready: false,
+    require_dust_extraction_ready: true,
   });
   jobSetupState = $state.raw<JobSetupStateDto | null>(null);
 
@@ -374,8 +374,8 @@ class MockMachine {
         await daemon.setJobOverride(normalized);
         ui.toast(
           normalized
-            ? 'Surcharge ponctuelle de tâche appliquée (profil de base inchangé).'
-            : 'Surcharge ponctuelle réinitialisée — retour aux valeurs du profil.',
+            ? 'Réglages temporaires appliqués pour ce fichier (profil machine inchangé).'
+            : 'Retour aux réglages par défaut du profil machine.',
         );
       } catch (err) {
         ui.toast(String(err));
@@ -387,15 +387,15 @@ class MockMachine {
     this.resolvedRequirements = {
       required_homing_axes: normalized?.required_homing_axes ?? ['X', 'Y'],
       require_xy_origin: true,
-      required_z_surface: normalized?.required_z_surface ?? 'stock_top',
+      required_z_surface: normalized?.required_z_surface ?? 'spoilboard',
       required_z_method: normalized?.required_z_method ?? 'motorized_z_plate',
       require_tool_and_fixture_check: true,
-      require_dust_extraction_ready: normalized?.require_dust_extraction_ready ?? false,
+      require_dust_extraction_ready: normalized?.require_dust_extraction_ready ?? true,
     };
     ui.toast(
       normalized
-        ? 'Surcharge ponctuelle de tâche appliquée (profil de base inchangé).'
-        : 'Surcharge ponctuelle réinitialisée.',
+        ? 'Réglages temporaires appliqués pour ce fichier (profil machine inchangé).'
+        : 'Retour aux réglages par défaut du profil machine.',
     );
   }
 

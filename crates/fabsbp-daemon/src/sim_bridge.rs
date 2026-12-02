@@ -367,11 +367,15 @@ fn fallback_workshop_profile() -> MachineProfile {
                 approach_feed_mm_min: MeasuredValue::Confirmed { value: 300.0 },
             }),
             dust_extraction: DustExtractionConfig {
-                wired: false,
-                mode: DustExtractionMode::Manual,
-                output_pin: Some(MeasuredValue::Confirmed { value: 5 }),
+                wired: true,
+                mode: DustExtractionMode::OutputRelay,
+                output_pin: Some(MeasuredValue::Placeholder {
+                    value: 5,
+                    note: "Sortie libre OUT5–OUT12 à confirmer lors du câblage de l'aspiration"
+                        .to_owned(),
+                }),
                 input_pin: None,
-                spinup_delay_seconds: 2,
+                spinup_delay_seconds: 3,
             },
             park_position_mm: None,
             fixed_stops: Vec::new(),
@@ -380,7 +384,7 @@ fn fallback_workshop_profile() -> MachineProfile {
             guided_setup_by_default: true,
             require_xy_homing: true,
             default_xy_origin: XyOriginStrategy::StockFrontLeft,
-            default_z_surface: ZReferenceSurface::StockTop,
+            default_z_surface: ZReferenceSurface::Spoilboard,
             default_z_method: ZEstablishmentMethod::MotorizedZPlate,
             pre_job_actions: Vec::new(),
             post_job_actions: Vec::new(),
