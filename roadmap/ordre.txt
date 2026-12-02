@@ -1,6 +1,5 @@
 # Un identifiant par ligne, du plus prioritaire au moins prioritaire.
 R-005
-R-012
 R-023
 R-014
 R-015

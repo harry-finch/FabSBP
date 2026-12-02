@@ -451,3 +451,21 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 - Test interactif `M9A` par l’utilisateur dans l’app bureau macOS (`A-023`).
 - Essais réels sur contrôleur ShopBot (`M4.1` / `A-017` et suite `M4.2`–`M17`).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9A` (`R-012`) : ajustements ergonomiques atelier et validation finale
+
+### Entrées
+
+- Retours directs de l’opérateur lors du test interactif `A-023` dans l’app macOS.
+
+### Choix
+
+- **Verrouillage du profil machine en mode `Expert` (`3552c2e`)** : aucun bouton d’édition de profil en mode `Guidé` (résumé lecture seule uniquement) pour éviter toute modification involontaire en atelier partagé.
+- **Bandeau de préparation guidée compact au-dessus de la vue 2D/3D (`079b6b8`, `bc9fda0`)** : retrait du panneau latéral « Routines atelier » ; le bandeau n’apparaît qu’en mode `Guidé`, affiche une étape restante à la fois avec des verbes explicites (`Confirmer`, `Référencer XY`, `Valider X0/Y0`, `Palper Z`), déroule au clic toutes les étapes restantes réalisables dans n’importe quel ordre et conserve les références établies toute la session entre les fichiers (`99c3533`).
+- **Aspiration automatique, jog continu clavier et changement d’outil (`079b6b8`, `99c3533`)** : allumage automatique de l’aspiration sur `Démarrer` (coupure en fin/abandon, profil `rev 6`), mode `Continu` homme-mort souris + clavier (`← →`, `↑ ↓`, `PageUp/PageDown` ou `Maj+↑↓`, arrêt immédiat au relâchement / focus perdu), et bouton `Changement outil` dans la section Zéro Z0 (`SimGoToToolChange` : arrêt broche, invalidation Z0 seul, déplacement vers `tool_change_position_mm`).
+- **Clôture & publication** : validation utilisateur de `M9A` (`R-012` → `livree`, clôture `A-023`) et push sur `origin/research/v2xx-protocol`.
+
+### Vérification
+
+- `cargo test --workspace` (**40/40 verts**), `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `fabsbp profile validate` (`rev 6`, OK), `cd ui && npm run check && npm run build` (**0 erreur, 0 avertissement**), `fabboard roadmap lint` & `fabboard doctor .` conformes.

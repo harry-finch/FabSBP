@@ -3,10 +3,10 @@ id: A-023
 type: tester
 titre: "Tester les routines atelier avant tâche, changement d'outil et fin de tâche (M9A)"
 element: R-012
-statut: a-faire
+statut: fait
 cree: 2026-12-02
 par: agent
-fait:
+fait: 2026-12-02
 ---
 
 Redémarrer le démon compilé puis lancer l'app bureau macOS :

@@ -2,11 +2,11 @@
 id: R-012
 titre: "M9A — Préparation guidée et séquences avant et après tâche"
 resume: "Exécuter pas à pas sur faux matériel les séquences structurées de préparation avant tâche et de dégagement/stationnement après tâche issues du profil."
-statut: a-tester
+statut: livree
 jalon: M9A
 cree: 2026-11-29
 maj: 2026-12-02
-livree:
+livree: 2026-12-02
 ---
 ## But
 
