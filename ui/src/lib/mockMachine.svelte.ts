@@ -1,9 +1,20 @@
-// État simulé hors machine (LEVEL 0) pour la maquette complète M7B (Variante A).
+// État du poste de conduite FabSBP (M7B + M9.2).
+// - En mode bureau Tauri v2 (`daemon.isTauri`), toutes les actions et coordonnées
+//   sont pilotées par le processus isolé `fabsbp-daemon` (`SimulationEngine` M8)
+//   sur socket Unix NDJSON (LEVEL 0 — faux contrôleur).
+// - En mode navigateur hors Tauri (`npm run dev`), le simulateur en mémoire reste
+//   pleinement fonctionnel pour la revue UX.
 // Dimensions réelles confirmées par l'opérateur : X = 600 mm, Y = 1200 mm, Z = 152.4 mm.
-// Respecte la séparation des 5 domaines d'état FabSBP.
 
 import { ui } from './ui.svelte';
 import { t } from './i18n.svelte';
+import {
+  daemon,
+  type DaemonSnapshotDto,
+  type JobPreviewDto,
+  type RecoveryPlanDto,
+  type RuntimeEtaSnapshotDto,
+} from './daemonClient.svelte';
 
 export const TABLE_X_MM = 600;
 export const TABLE_Y_MM = 1200;
@@ -38,7 +49,7 @@ export const WORKSHOP_JOBS: WorkshopJob[] = [
     declaredZSurface: 'spoilboard',
     events: 2944,
     arcs: 72,
-    durationStr: '09:49',
+    durationStr: '05:34',
   },
   {
     id: 'contour-1',
@@ -50,7 +61,7 @@ export const WORKSHOP_JOBS: WorkshopJob[] = [
     declaredZSurface: 'stock_top',
     events: 98,
     arcs: 0,
-    durationStr: '02:14',
+    durationStr: '04:26',
   },
   {
     id: 'trophee',
@@ -62,24 +73,45 @@ export const WORKSHOP_JOBS: WorkshopJob[] = [
     declaredZSurface: 'stock_top',
     events: 671,
     arcs: 0,
-    durationStr: '04:35',
+    durationStr: '01:58',
   },
 ];
 
+export function formatSecondsHms(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function isTrustTrusted(val: unknown): boolean {
+  return val === 'Trusted';
+}
+
 class MockMachine {
-  scenario = $state<ScenarioId>('setup');
-  situation = $state<SimSituation>('ready');
-  telemetryMode = $state<TelemetryMode>('estimated');
+  scenario = $state<ScenarioId>(daemon.isTauri ? 'empty' : 'setup');
+  situation = $state<SimSituation>(daemon.isTauri ? 'idle' : 'ready');
+  telemetryMode = $state<TelemetryMode>(daemon.isTauri ? 'measured' : 'estimated');
   expertMode = $state(false);
 
-  // Programme chargé (null en scénario 'empty').
-  loadedJob = $state<WorkshopJob | null>(WORKSHOP_JOBS[0]);
+  // Programme chargé + géométrie réelle issue de `fabsbp-sbp` côté démon (M9.2).
+  loadedJob = $state<WorkshopJob | null>(daemon.isTauri ? null : WORKSHOP_JOBS[0]);
+  livePreview = $state.raw<JobPreviewDto | null>(null);
+  completedEventIndex = $state(0);
+  preflightBlockers = $state<string[]>([]);
+  recoveryPlan = $state.raw<RecoveryPlanDto | null>(null);
+  etaSnapshot = $state.raw<RuntimeEtaSnapshotDto | null>(null);
+  blocksBuffered = $state(0);
+  blocksConfirmed = $state(0);
+  spindleRpmConfirmed = $state<number | null>(null);
 
   // Confiance physique granulaire (XY Home, X0, Y0, Z0 + surface Z0).
-  xyHomed = $state(true);
-  xOriginTrusted = $state(true);
-  yOriginTrusted = $state(true);
-  zRefTrusted = $state(true);
+  xyHomed = $state(!daemon.isTauri);
+  xOriginTrusted = $state(!daemon.isTauri);
+  yOriginTrusted = $state(!daemon.isTauri);
+  zRefTrusted = $state(!daemon.isTauri);
   establishedZSurface = $state<ZSurface>('spoilboard');
 
   // Sorties accessoires (aspiration manuelle sur sortie libre OUT5..OUT12).
@@ -100,10 +132,10 @@ class MockMachine {
   machineY = $derived(this.workY + this.originOffsetY);
   machineZ = $derived(this.workZ + this.originOffsetZ);
 
-  // Pause & intervention manuelle (scénario 5).
+  // Pause & intervention manuelle.
   joggedDuringPause = $state(false);
 
-  // Reprise guidée (scénario 6).
+  // Reprise guidée.
   recoveryChecks = $state({
     tool: false,
     stock: false,
@@ -123,10 +155,45 @@ class MockMachine {
     this.loadedJob !== null && this.zRefTrusted && this.establishedZSurface !== this.loadedJob.declaredZSurface,
   );
 
-  progressPct = $derived(
-    this.scenario === 'running' || this.scenario === 'paused' || this.scenario === 'recovery' || this.scenario === 'alarm'
+  // Vérification de débordement plateau 600 × 1200 mm selon l'origine travail active.
+  envelopeOutOfBounds = $derived.by(() => {
+    if (this.livePreview) {
+      const minX = this.originOffsetX + this.livePreview.bounds_min_mm[0];
+      const maxX = this.originOffsetX + this.livePreview.bounds_max_mm[0];
+      const minY = this.originOffsetY + this.livePreview.bounds_min_mm[1];
+      const maxY = this.originOffsetY + this.livePreview.bounds_max_mm[1];
+      return minX < -0.01 || maxX > TABLE_X_MM + 0.01 || minY < -0.01 || maxY > TABLE_Y_MM + 0.01;
+    }
+    return false;
+  });
+
+  progressPct = $derived.by(() => {
+    if (this.etaSnapshot) return this.etaSnapshot.progress_pct;
+    return this.scenario === 'running' || this.scenario === 'paused' || this.scenario === 'recovery' || this.scenario === 'alarm'
       ? 64.2
-      : 0,
+      : 0;
+  });
+
+  elapsedFormatted = $derived(
+    this.etaSnapshot
+      ? formatSecondsHms(this.etaSnapshot.elapsed_active_s)
+      : this.situation === 'ready'
+        ? '00:00'
+        : '06:18',
+  );
+
+  remainingFormatted = $derived(
+    this.etaSnapshot
+      ? formatSecondsHms(this.etaSnapshot.remaining_adjusted_s)
+      : this.situation === 'ready'
+        ? (this.loadedJob?.durationStr ?? '09:49')
+        : '03:31',
+  );
+
+  plannedFormatted = $derived(
+    this.etaSnapshot
+      ? formatSecondsHms(this.etaSnapshot.planned_total_s)
+      : (this.loadedJob?.durationStr ?? '09:49'),
   );
 
   spindleRunning = $derived(this.situation === 'running');
@@ -142,6 +209,8 @@ class MockMachine {
       this.yOriginTrusted &&
       this.zRefTrusted &&
       !this.zSurfaceMismatch &&
+      !this.envelopeOutOfBounds &&
+      this.preflightBlockers.length === 0 &&
       !this.joggedDuringPause &&
       (this.scenario !== 'recovery' || this.recoveryReady),
   );
@@ -149,8 +218,125 @@ class MockMachine {
   canPause = $derived(this.situation === 'running');
   canStop = $derived(this.situation === 'running' || this.situation === 'paused');
 
+  // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
+  syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
+    this.livePreview = preview;
+    this.completedEventIndex = snap.completed_event_index;
+    this.dustActive = snap.dust_active;
+    this.preflightBlockers = snap.preflight?.blockers ?? [];
+    this.recoveryPlan = snap.recovery_plan;
+
+    if (preview) {
+      const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
+      const sizeY = Math.max(0, Math.round(preview.bounds_max_mm[1] - preview.bounds_min_mm[1]));
+      this.loadedJob = {
+        id: preview.source_file,
+        name: preview.source_file,
+        sizeXMm: sizeX,
+        sizeYMm: sizeY,
+        thicknessMm: preview.declared_material_thickness_mm ?? 18,
+        safeZMm: preview.declared_safe_z_mm ?? 20,
+        declaredZSurface: preview.declared_z_surface ?? 'stock_top',
+        events: preview.total_events,
+        arcs: 0,
+        durationStr: formatSecondsHms(preview.planned_duration_s),
+      };
+    }
+
+    const ms = snap.machine_state;
+    this.xyHomed = isTrustTrusted(ms.homed_axes['X']) && isTrustTrusted(ms.homed_axes['Y']);
+    const xyOk = isTrustTrusted(ms.xy_work_origin_trust);
+    this.xOriginTrusted = xyOk;
+    this.yOriginTrusted = xyOk;
+    this.zRefTrusted = isTrustTrusted(ms.z_reference_trust);
+    if (ms.z_reference_surface) {
+      this.establishedZSurface = ms.z_reference_surface;
+    }
+
+    const tel = snap.engine_telemetry;
+    if (tel) {
+      this.feedOverridePct = tel.feed_override_pct;
+      this.joggedDuringPause = tel.manual_jog_during_pause && !tel.reentry_verified;
+      this.blocksBuffered = tel.blocks_buffered_total;
+      this.blocksConfirmed = tel.blocks_confirmed_total;
+      this.spindleRpmConfirmed = tel.spindle_rpm_confirmed;
+      this.originOffsetX = tel.work_origin_machine_mm.x;
+      this.originOffsetY = tel.work_origin_machine_mm.y;
+      this.etaSnapshot = tel.eta;
+    }
+
+    const reported = snap.controller_state.reported_position_mm;
+    if (reported) {
+      this.workX = reported.x;
+      this.workY = reported.y;
+      this.workZ = reported.z;
+    }
+
+    const lc = snap.execution_state.lifecycle;
+    if (lc === 'Running') {
+      this.situation = 'running';
+      if (this.scenario !== 'profile') this.scenario = 'running';
+    } else if (lc === 'PauseRequested' || lc === 'PauseConfirmed' || lc === 'ManualIntervention' || lc === 'ResumePreparation') {
+      this.situation = 'paused';
+      if (this.scenario !== 'profile') this.scenario = 'paused';
+    } else if (lc === 'Faulted') {
+      this.situation = 'alarm';
+      if (this.scenario !== 'profile') {
+        this.scenario = snap.recovery_plan ? 'recovery' : 'alarm';
+      }
+    } else if (preview) {
+      this.situation = 'ready';
+      if (this.scenario === 'empty' || this.scenario === 'running' || this.scenario === 'paused') {
+        this.scenario = 'setup';
+      }
+    } else {
+      this.situation = 'idle';
+      if (this.scenario !== 'profile') this.scenario = 'empty';
+    }
+  }
+
+  async openNativeSbpFile() {
+    if (!daemon.isTauri) {
+      this.loadJob(WORKSHOP_JOBS[0]);
+      return;
+    }
+    try {
+      const picked = await daemon.pickSbpFile();
+      if (!picked) return;
+      await this.loadDiskSbpFile(picked);
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
+  async loadDiskSbpFile(path: string) {
+    try {
+      const preview = await daemon.loadSbpPath(path);
+      // Configure une préparation initiale simulée réaliste dès le chargement si pas encore faite.
+      if (!this.xyHomed) {
+        await daemon.sendAction({ kind: 'sim_home_xy' });
+        await daemon.sendAction({ kind: 'sim_set_work_origin', x_mm: 10, y_mm: 10 });
+        await daemon.sendAction({
+          kind: 'sim_set_z_reference',
+          surface: preview.declared_z_surface ?? 'stock_top',
+          method: 'motorized_z_plate',
+        });
+        await daemon.sendAction({ kind: 'sim_confirm_tool_fixture' });
+      }
+      this.scenario = 'setup';
+      ui.toast(t('empty.loadedToast', { file: preview.source_file }));
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
   selectScenario(next: ScenarioId) {
     this.scenario = next;
+    if (daemon.isTauri) {
+      // En mode bureau Tauri, les onglets empty/profile/setup/recovery naviguent sans écraser l'état réel du démon.
+      return;
+    }
+
     this.joggedDuringPause = false;
     if (next === 'empty') {
       this.loadedJob = null;
@@ -158,16 +344,11 @@ class MockMachine {
       this.dustActive = false;
       return;
     }
-
-    if (!this.loadedJob) {
-      this.loadedJob = WORKSHOP_JOBS[0];
-    }
-
+    if (!this.loadedJob) this.loadedJob = WORKSHOP_JOBS[0];
     if (next === 'profile') {
       this.situation = 'ready';
       return;
     }
-
     if (next === 'setup') {
       this.situation = 'ready';
       this.xyHomed = true;
@@ -180,7 +361,6 @@ class MockMachine {
       this.workZ = this.loadedJob.safeZMm;
       return;
     }
-
     if (next === 'running') {
       this.situation = 'running';
       this.xyHomed = true;
@@ -189,12 +369,11 @@ class MockMachine {
       this.zRefTrusted = true;
       this.establishedZSurface = this.loadedJob.declaredZSurface;
       this.workX = Math.min(this.loadedJob.sizeXMm * 0.55, 312.45);
-      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.10);
+      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.1);
       this.workZ = 6.0;
       this.dustActive = true;
       return;
     }
-
     if (next === 'paused') {
       this.situation = 'paused';
       this.xyHomed = true;
@@ -203,11 +382,10 @@ class MockMachine {
       this.zRefTrusted = true;
       this.establishedZSurface = this.loadedJob.declaredZSurface;
       this.workX = Math.min(this.loadedJob.sizeXMm * 0.55, 312.45);
-      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.10);
+      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.1);
       this.workZ = this.loadedJob.safeZMm;
       return;
     }
-
     if (next === 'recovery') {
       this.situation = 'paused';
       this.xyHomed = false;
@@ -218,7 +396,6 @@ class MockMachine {
       this.recoveryChecks = { tool: false, stock: false, rehome: false, clearPath: false };
       return;
     }
-
     if (next === 'alarm') {
       this.situation = 'alarm';
       this.xOriginTrusted = false;
@@ -229,6 +406,13 @@ class MockMachine {
   }
 
   loadJob(job: WorkshopJob) {
+    if (daemon.isTauri) {
+      const found = daemon.workshopFixtures.find((f) => f.name === job.name);
+      if (found) {
+        void this.loadDiskSbpFile(found.path);
+        return;
+      }
+    }
     this.loadedJob = job;
     this.scenario = 'setup';
     this.situation = 'ready';
@@ -240,6 +424,10 @@ class MockMachine {
 
   homeXY() {
     if (this.situation === 'running') return;
+    if (daemon.isTauri) {
+      void daemon.sendAction({ kind: 'sim_home_xy' }).then(() => ui.toast(t('zero.homeToast')));
+      return;
+    }
     this.xyHomed = true;
     this.workX = -this.originOffsetX;
     this.workY = -this.originOffsetY;
@@ -248,6 +436,29 @@ class MockMachine {
 
   setManualZero(axis: 'x' | 'y' | 'z') {
     if (this.situation === 'running') return;
+    if (daemon.isTauri) {
+      if (axis === 'x' || axis === 'y') {
+        const nextX = axis === 'x' ? Math.max(0, Math.min(TABLE_X_MM, this.machineX)) : this.originOffsetX;
+        const nextY = axis === 'y' ? Math.max(0, Math.min(TABLE_Y_MM, this.machineY)) : this.originOffsetY;
+        void daemon
+          .sendAction({ kind: 'sim_set_work_origin', x_mm: nextX, y_mm: nextY })
+          .then(() => ui.toast(axis === 'x' ? t('zero.x0Toast') : t('zero.y0Toast')));
+      } else {
+        void daemon
+          .sendAction({
+            kind: 'sim_set_z_reference',
+            surface: this.establishedZSurface,
+            method: 'manual_shim_or_paper',
+          })
+          .then(() => {
+            const surfaceLabel =
+              this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
+            ui.toast(t('zero.z0ManualToast', { surface: surfaceLabel }));
+          });
+      }
+      return;
+    }
+
     if (axis === 'x') {
       this.originOffsetX = Math.max(0, Math.min(TABLE_X_MM, this.machineX));
       this.workX = 0;
@@ -270,10 +481,31 @@ class MockMachine {
 
   setZSurface(surface: ZSurface) {
     this.establishedZSurface = surface;
+    if (daemon.isTauri && this.zRefTrusted) {
+      void daemon.sendAction({
+        kind: 'sim_set_z_reference',
+        surface,
+        method: 'motorized_z_plate',
+      });
+    }
   }
 
   probeZPlate() {
     if (this.situation === 'running') return;
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({
+          kind: 'sim_set_z_reference',
+          surface: this.establishedZSurface,
+          method: 'motorized_z_plate',
+        })
+        .then(() => {
+          const surfaceLabel =
+            this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
+          ui.toast(t('zero.z0ProbeToast', { surface: surfaceLabel }));
+        });
+      return;
+    }
     this.zRefTrusted = true;
     this.workZ = 25.0;
     const surfaceLabel =
@@ -283,7 +515,18 @@ class MockMachine {
 
   toggleDust() {
     if (this.situation === 'alarm') return;
-    this.dustActive = !this.dustActive;
+    const next = !this.dustActive;
+    if (daemon.isTauri) {
+      void daemon.sendAction({ kind: 'sim_toggle_dust', active: next }).then(() => {
+        ui.toast(
+          next
+            ? t('trust.dustOnToast', { pin: `OUT${this.dustOutputPin}` })
+            : t('trust.dustOffToast', { pin: `OUT${this.dustOutputPin}` }),
+        );
+      });
+      return;
+    }
+    this.dustActive = next;
     ui.toast(
       this.dustActive
         ? t('trust.dustOnToast', { pin: `OUT${this.dustOutputPin}` })
@@ -293,6 +536,25 @@ class MockMachine {
 
   goToCoordinates(frame: 'work' | 'machine', x: number, y: number, z: number, safeZFirst: boolean) {
     if (this.situation === 'running' || this.situation === 'alarm') return;
+    if (daemon.isTauri) {
+      const wx = frame === 'work' ? x : x - this.originOffsetX;
+      const wy = frame === 'work' ? y : y - this.originOffsetY;
+      const wz = frame === 'work' ? z : z - this.originOffsetZ;
+      void daemon
+        .sendAction({ kind: 'sim_go_to', x_mm: wx, y_mm: wy, z_mm: wz, safe_z_first: safeZFirst })
+        .then(() =>
+          ui.toast(
+            t('goto.movedToast', {
+              x: x.toFixed(2),
+              y: y.toFixed(2),
+              z: z.toFixed(2),
+              safe: safeZFirst ? ' (Z sécu)' : '',
+            }),
+          ),
+        )
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     if (frame === 'work') {
       this.workX = x;
       this.workY = y;
@@ -302,9 +564,7 @@ class MockMachine {
       this.workY = y - this.originOffsetY;
       this.workZ = z - this.originOffsetZ;
     }
-    if (this.situation === 'paused') {
-      this.joggedDuringPause = true;
-    }
+    if (this.situation === 'paused') this.joggedDuringPause = true;
     ui.toast(
       t('goto.movedToast', {
         x: x.toFixed(2),
@@ -318,6 +578,17 @@ class MockMachine {
   nudge(axis: 'x' | 'y' | 'z', sign: 1 | -1) {
     if (this.situation === 'running' || this.situation === 'alarm') return;
     const delta = this.jogStepMm * sign;
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({
+          kind: 'sim_manual_jog',
+          dx_mm: axis === 'x' ? delta : 0,
+          dy_mm: axis === 'y' ? delta : 0,
+          dz_mm: axis === 'z' ? delta : 0,
+        })
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     if (axis === 'x') {
       const nextMachine = Math.max(0, Math.min(TABLE_X_MM, this.machineX + delta));
       this.workX = nextMachine - this.originOffsetX;
@@ -328,16 +599,29 @@ class MockMachine {
       const nextMachine = Math.max(0, Math.min(TABLE_Z_MM, this.machineZ + delta));
       this.workZ = nextMachine - this.originOffsetZ;
     }
-    if (this.situation === 'paused') {
-      this.joggedDuringPause = true;
+    if (this.situation === 'paused') this.joggedDuringPause = true;
+  }
+
+  setFeedOverride(pct: number) {
+    const clamped = Math.max(20, Math.min(150, pct));
+    this.feedOverridePct = clamped;
+    if (daemon.isTauri) {
+      void daemon.sendAction({ kind: 'sim_set_feed_override', pct: clamped }).catch(() => {});
     }
   }
 
   prepareResumeAfterIntervention() {
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({ kind: 'sim_prepare_reentry' })
+        .then(() => ui.toast(t('pause.reentryReadyToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     this.joggedDuringPause = false;
     if (this.loadedJob) {
       this.workX = Math.min(this.loadedJob.sizeXMm * 0.55, 312.45);
-      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.10);
+      this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.1);
       this.workZ = this.loadedJob.safeZMm;
     }
     ui.toast(t('pause.reentryReadyToast'));
@@ -345,13 +629,31 @@ class MockMachine {
 
   completeGuidedRecovery() {
     if (!this.recoveryReady) return;
+    if (daemon.isTauri) {
+      void (async () => {
+        await daemon.sendAction({ kind: 'sim_reset_fault' });
+        await daemon.sendAction({ kind: 'sim_home_xy' });
+        await daemon.sendAction({
+          kind: 'sim_set_work_origin',
+          x_mm: this.originOffsetX,
+          y_mm: this.originOffsetY,
+        });
+        await daemon.sendAction({
+          kind: 'sim_set_z_reference',
+          surface: this.loadedJob?.declaredZSurface ?? 'stock_top',
+          method: 'motorized_z_plate',
+        });
+        await daemon.sendAction({ kind: 'sim_confirm_tool_fixture' });
+        this.scenario = 'setup';
+        ui.toast(t('recovery.startedToast'));
+      })();
+      return;
+    }
     this.xyHomed = true;
     this.xOriginTrusted = true;
     this.yOriginTrusted = true;
     this.zRefTrusted = true;
-    if (this.loadedJob) {
-      this.establishedZSurface = this.loadedJob.declaredZSurface;
-    }
+    if (this.loadedJob) this.establishedZSurface = this.loadedJob.declaredZSurface;
     this.scenario = 'running';
     this.situation = 'running';
     ui.toast(t('recovery.startedToast'));
@@ -360,6 +662,14 @@ class MockMachine {
   requestStartOrResume() {
     if (!this.canStart) return;
     const wasPaused = this.situation === 'paused';
+    if (daemon.isTauri) {
+      const kind = wasPaused ? 'sim_resume_job' : 'sim_start_job';
+      void daemon
+        .sendAction({ kind })
+        .then(() => ui.toast(wasPaused ? t('safety.resumeToast') : t('safety.startToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     this.scenario = 'running';
     this.situation = 'running';
     this.workZ = 6.0;
@@ -369,6 +679,13 @@ class MockMachine {
 
   requestPause() {
     if (this.situation !== 'running') return;
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({ kind: 'sim_request_pause' })
+        .then(() => ui.toast(t('safety.pauseToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     this.scenario = 'paused';
     this.situation = 'paused';
     this.workZ = this.loadedJob?.safeZMm ?? 24.0;
@@ -377,11 +694,38 @@ class MockMachine {
 
   requestStop() {
     if (!this.canStop) return;
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({ kind: 'sim_abort_job' })
+        .then(() => ui.toast(t('safety.stopToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     this.scenario = 'setup';
     this.situation = 'ready';
     this.joggedDuringPause = false;
     this.workZ = this.loadedJob?.safeZMm ?? 25.0;
     ui.toast(t('safety.stopToast'));
+  }
+
+  injectFault(fault: 'disconnect' | 'in4') {
+    if (!daemon.isTauri) {
+      this.selectScenario(fault === 'in4' ? 'alarm' : 'recovery');
+      return;
+    }
+    void daemon
+      .sendAction({ kind: 'sim_inject_fault', fault })
+      .then(() => ui.toast(`Panne injectée (${fault}) — sera déclenchée au prochain pas`))
+      .catch((err) => ui.toast(String(err)));
+  }
+
+  resetAlarm() {
+    if (daemon.isTauri) {
+      void daemon.sendAction({ kind: 'sim_reset_fault' });
+      this.scenario = 'setup';
+      return;
+    }
+    this.selectScenario('setup');
   }
 
   stopJogOnBlur() {

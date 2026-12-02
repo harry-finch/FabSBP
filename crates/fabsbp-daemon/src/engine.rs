@@ -592,6 +592,106 @@ impl SimulationEngine {
         self.last_fault_class
     }
 
+    /// Returns the number of events confirmed so far in the loaded plan.
+    pub const fn completed_event_index(&self) -> usize {
+        self.next_event_idx
+    }
+
+    /// Returns the active compiled timeline if a job is loaded.
+    pub fn timeline(&self) -> Option<&JobTimeline> {
+        self.timeline.as_ref()
+    }
+
+    /// Moves to explicit work coordinates (outside active cutting), respecting soft limits.
+    pub fn go_to_work(
+        &mut self,
+        target_work_mm: Point3Mm,
+        safe_z_first: bool,
+    ) -> Result<Point3Mm, EngineError> {
+        if matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::Running | ExecutionLifecycle::PauseRequested
+        ) {
+            return Err(EngineError::InvalidTransition {
+                lifecycle: self.execution_state.lifecycle,
+                reason: "GoTo refusé pendant une exécution active".to_owned(),
+            });
+        }
+        let target_mach = self.work_to_machine(target_work_mm);
+        check_machine_target_soft_limits(target_mach, &self.machine_state, self.limits)
+            .map_err(EngineError::SoftLimit)?;
+
+        if safe_z_first {
+            let safe_z = self
+                .plan
+                .as_ref()
+                .and_then(|p| p.metadata_hints.declared_safe_z_mm)
+                .unwrap_or(20.0)
+                .max(target_work_mm.z);
+            let cur = steps_to_mm(self.current_work_steps);
+            self.jog_work_to(Point3Mm { z: safe_z, ..cur })?;
+            self.jog_work_to(Point3Mm {
+                x: target_work_mm.x,
+                y: target_work_mm.y,
+                z: safe_z,
+            })?;
+        }
+        self.jog_work_to(target_work_mm)?;
+        if matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::PauseConfirmed | ExecutionLifecycle::ManualIntervention
+        ) {
+            self.execution_state.lifecycle = ExecutionLifecycle::ManualIntervention;
+            self.manual_jog_during_pause = true;
+            self.reentry_verified = false;
+            self.append_journal(JournalRecordKind::ManualInterventionDuringPause, true)?;
+        }
+        self.sync_controller_status_from_fake();
+        Ok(steps_to_mm(self.current_work_steps))
+    }
+
+    /// Performs a bounded manual jog when idle/loaded or during a confirmed pause.
+    pub fn manual_jog(&mut self, delta_mm: Point3Mm) -> Result<Point3Mm, EngineError> {
+        if matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::PauseConfirmed | ExecutionLifecycle::ManualIntervention
+        ) {
+            return self.manual_jog_while_paused(delta_mm);
+        }
+        if matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::Running | ExecutionLifecycle::PauseRequested
+        ) {
+            return Err(EngineError::InvalidTransition {
+                lifecycle: self.execution_state.lifecycle,
+                reason: "jog manuel refusé pendant une exécution active".to_owned(),
+            });
+        }
+        let cur = steps_to_mm(self.current_work_steps);
+        let target = Point3Mm {
+            x: cur.x + delta_mm.x,
+            y: cur.y + delta_mm.y,
+            z: cur.z + delta_mm.z,
+        };
+        self.jog_work_to(target)?;
+        self.sync_controller_status_from_fake();
+        Ok(steps_to_mm(self.current_work_steps))
+    }
+
+    /// Clears a faulted state after operator acknowledgement (physical trust stays degraded until re-established).
+    pub fn clear_fault_state(&mut self) {
+        self.controller.inputs_low &= !fabsbp_protocol::v2xx::input_bits::IN4_STOP;
+        self.controller.lifecycle = fabsbp_protocol::fake::DriverLifecycleState::ConnectedIdle;
+        self.machine_state.estop_active = Some(false);
+        self.last_fault_class = None;
+        self.execution_state.lifecycle = if self.plan.is_some() {
+            ExecutionLifecycle::Loaded
+        } else {
+            ExecutionLifecycle::Idle
+        };
+        self.sync_controller_status_from_fake();
+    }
+
     fn execute_single_event(
         &mut self,
         ev: &fabsbp_sbp::ExecutionEvent,

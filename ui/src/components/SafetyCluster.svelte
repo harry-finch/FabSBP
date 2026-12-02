@@ -14,6 +14,8 @@
     if (!mock.loadedJob) return t('safety.startBlockedNoFile');
     if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
     if (mock.zSurfaceMismatch) return t('safety.startBlockedZMismatch');
+    if (mock.preflightBlockers.length > 0) return mock.preflightBlockers[0];
+    if (mock.envelopeOutOfBounds) return 'Le dessin sort du plateau 600 × 1200 mm depuis cette origine XY.';
     if (mock.joggedDuringPause) return t('safety.startBlockedIntervention');
     if (mock.scenario === 'recovery' && !mock.recoveryReady) return t('safety.startBlockedRecovery');
     if (!mock.xyHomed || !mock.xOriginTrusted || !mock.yOriginTrusted || !mock.zRefTrusted) {

@@ -6,6 +6,91 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
+export interface PreviewSegmentDto {
+  x0: number;
+  y0: number;
+  z0: number;
+  x1: number;
+  y1: number;
+  z1: number;
+  is_rapid: boolean;
+  event_index: number;
+}
+
+export interface JobPreviewDto {
+  source_file: string;
+  source_path: string | null;
+  compiler_version: string;
+  total_events: number;
+  declared_z_surface: 'stock_top' | 'spoilboard' | null;
+  declared_safe_z_mm: number | null;
+  declared_material_thickness_mm: number | null;
+  bounds_min_mm: [number, number, number];
+  bounds_max_mm: [number, number, number];
+  planned_duration_s: number;
+  cutting_distance_mm: number;
+  rapid_distance_mm: number;
+  segments: PreviewSegmentDto[];
+}
+
+export interface RuntimeEtaSnapshotDto {
+  progress_pct: number;
+  planned_total_s: number;
+  elapsed_active_s: number;
+  paused_s: number;
+  remaining_planned_s: number;
+  remaining_adjusted_s: number;
+  feed_override_pct: number;
+  calibration_factor: number;
+  current_operation: string | null;
+  next_operation: string | null;
+}
+
+export interface PreflightReportDto {
+  passed: boolean;
+  blockers: string[];
+  warnings: string[];
+}
+
+export interface RecoveryCheckItemDto {
+  id: string;
+  label: string;
+  mandatory: boolean;
+}
+
+export interface ReentryStepDto {
+  order: number;
+  description: string;
+}
+
+export interface RecoveryPlanDto {
+  strategy: 'fast_resume' | 'guided_recovery';
+  failure_class: string;
+  resume_event_id: number;
+  resume_source_line: number;
+  reentry_steps: ReentryStepDto[];
+  required_operator_checks: RecoveryCheckItemDto[];
+  warnings: string[];
+}
+
+export interface Point3MmDto {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface EngineTelemetryDto {
+  lifecycle: string;
+  feed_override_pct: number;
+  manual_jog_during_pause: boolean;
+  reentry_verified: boolean;
+  blocks_buffered_total: number;
+  blocks_confirmed_total: number;
+  spindle_rpm_confirmed: number | null;
+  work_origin_machine_mm: Point3MmDto;
+  eta: RuntimeEtaSnapshotDto | null;
+}
+
 export interface DaemonSnapshotDto {
   protocol_version: number;
   daemon_pid: number;
@@ -16,18 +101,46 @@ export interface DaemonSnapshotDto {
   spindle_usb_present: boolean;
   blur_stop_count: number;
   heartbeat_count: number;
+  dust_active: boolean;
+  completed_event_index: number;
+  has_job_preview: boolean;
   controller_state: {
     connection: string;
     firmware_version: string | null;
+    reported_position_mm: Point3MmDto | null;
+    reported_inputs: Record<string, boolean>;
+    reported_outputs: Record<string, boolean>;
     buffer_depth: number | null;
+  };
+  machine_state: {
+    homed_axes: Record<string, unknown>;
+    xy_work_origin_trust: unknown;
+    z_reference_trust: unknown;
+    z_reference_surface: 'stock_top' | 'spoilboard' | null;
+    tool_confirmed: boolean;
+    fixture_confirmed: boolean;
   };
   execution_state: {
     lifecycle: string;
+    last_confirmed_event: number | null;
     total_events: number;
   };
+  engine_telemetry: EngineTelemetryDto | null;
+  preflight: PreflightReportDto | null;
+  recovery_plan: RecoveryPlanDto | null;
+}
+
+export interface WorkshopFixtureInfo {
+  name: string;
+  path: string;
 }
 
 export type DaemonLinkState = 'browser_mockup' | 'connecting' | 'connected' | 'disconnected';
+
+interface DaemonResponseEnvelope {
+  kind: string;
+  data?: unknown;
+}
 
 function detectTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -37,9 +150,14 @@ class DaemonClientStore {
   readonly isTauri: boolean = detectTauriRuntime();
   linkState = $state<DaemonLinkState>(detectTauriRuntime() ? 'connecting' : 'browser_mockup');
   snapshot = $state.raw<DaemonSnapshotDto | null>(null);
+  preview = $state.raw<JobPreviewDto | null>(null);
+  workshopFixtures = $state.raw<WorkshopFixtureInfo[]>([]);
   lastError = $state<string | null>(null);
 
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private stepTimer: ReturnType<typeof setInterval> | null = null;
+  private stepInFlight = false;
+  private onSnapshotCallback: ((snap: DaemonSnapshotDto, preview: JobPreviewDto | null) => void) | null = null;
 
   get daemonPid(): number | null {
     return this.snapshot?.daemon_pid ?? null;
@@ -53,30 +171,66 @@ class DaemonClientStore {
     return this.snapshot?.spindle_usb_present ?? false;
   }
 
-  startPolling(): () => void {
+  startPolling(onSnapshot?: (snap: DaemonSnapshotDto, preview: JobPreviewDto | null) => void): () => void {
+    this.onSnapshotCallback = onSnapshot ?? null;
     if (!this.isTauri) {
       this.linkState = 'browser_mockup';
       return () => {};
     }
-    void this.refresh();
-    this.timer = setInterval(() => {
-      void this.refresh();
-    }, 2000);
-    return () => {
-      if (this.timer !== null) {
-        clearInterval(this.timer);
-        this.timer = null;
+
+    void this.loadFixtures();
+    void this.refresh(true);
+
+    this.pollTimer = setInterval(() => {
+      void this.refresh(false);
+    }, 1500);
+
+    // Smoothly advance simulated M8 execution when daemon lifecycle is `Running`.
+    this.stepTimer = setInterval(() => {
+      if (this.snapshot?.execution_state.lifecycle === 'Running' && !this.stepInFlight) {
+        void this.tickSimulationStep();
       }
+    }, 180);
+
+    return () => {
+      if (this.pollTimer !== null) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.stepTimer !== null) {
+        clearInterval(this.stepTimer);
+        this.stepTimer = null;
+      }
+      this.onSnapshotCallback = null;
     };
   }
 
-  async refresh(): Promise<void> {
+  private async loadFixtures(): Promise<void> {
+    try {
+      this.workshopFixtures = await invoke<WorkshopFixtureInfo[]>('list_workshop_fixtures');
+    } catch {
+      this.workshopFixtures = [];
+    }
+  }
+
+  private emitSync() {
+    if (this.snapshot && this.onSnapshotCallback) {
+      this.onSnapshotCallback(this.snapshot, this.preview);
+    }
+  }
+
+  async refresh(fetchPreviewIfMissing = false): Promise<void> {
     if (!this.isTauri) return;
     try {
       const snap = await invoke<DaemonSnapshotDto>('daemon_snapshot');
       this.snapshot = snap;
       this.linkState = 'connected';
       this.lastError = null;
+      if ((fetchPreviewIfMissing || !this.preview) && snap.has_job_preview) {
+        const prev = await invoke<JobPreviewDto | null>('daemon_get_preview');
+        if (prev) this.preview = prev;
+      }
+      this.emitSync();
       void invoke('daemon_heartbeat').catch(() => {});
     } catch (err) {
       this.linkState = 'disconnected';
@@ -84,13 +238,62 @@ class DaemonClientStore {
     }
   }
 
+  async pickSbpFile(): Promise<string | null> {
+    if (!this.isTauri) return null;
+    return await invoke<string | null>('pick_sbp_file');
+  }
+
+  async loadSbpPath(path: string): Promise<JobPreviewDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'load_sbp_file', path },
+    });
+    if (resp.kind === 'job_loaded' && resp.data && typeof resp.data === 'object') {
+      const payload = resp.data as { snapshot: DaemonSnapshotDto; preview: JobPreviewDto };
+      this.snapshot = payload.snapshot;
+      this.preview = payload.preview;
+      this.linkState = 'connected';
+      this.lastError = null;
+      this.emitSync();
+      return payload.preview;
+    }
+    throw new Error('Réponse IPC inattendue lors du chargement .sbp');
+  }
+
+  async sendAction(payload: Record<string, unknown>): Promise<DaemonSnapshotDto> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', { payload });
+    if (resp.kind === 'snapshot' && resp.data) {
+      this.snapshot = resp.data as DaemonSnapshotDto;
+      this.linkState = 'connected';
+      this.lastError = null;
+      this.emitSync();
+      return this.snapshot;
+    }
+    await this.refresh(false);
+    if (!this.snapshot) {
+      throw new Error('Démon injoignable');
+    }
+    return this.snapshot;
+  }
+
+  private async tickSimulationStep(): Promise<void> {
+    this.stepInFlight = true;
+    try {
+      await this.sendAction({ kind: 'sim_step_batch', max_events: 16 });
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      await this.refresh(false);
+    } finally {
+      this.stepInFlight = false;
+    }
+  }
+
   async notifyWindowBlur(): Promise<void> {
     if (!this.isTauri) return;
     try {
       await invoke('daemon_window_blur');
-      await this.refresh();
+      await this.refresh(false);
     } catch {
-      // Non-fatal if daemon is temporarily restarting; UI local jog already stopped.
+      // Non-fatal if daemon is restarting; UI local jog already stopped.
     }
   }
 }

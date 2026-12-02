@@ -18,7 +18,7 @@
   import WorkspaceScenarios from './components/WorkspaceScenarios.svelte';
   import TechnicalDiagram, { type DiagramKind } from './components/TechnicalDiagram.svelte';
   import { onMount } from 'svelte';
-  import { BookOpen, FlaskConical, RotateCcw } from '@lucide/svelte';
+  import { BookOpen, FlaskConical, FolderOpen, RotateCcw, ZapOff } from '@lucide/svelte';
   import { ui } from './lib/ui.svelte';
   import { t } from './lib/i18n.svelte';
   import { tip } from './lib/tip';
@@ -30,7 +30,7 @@
 
   let openDiagram = $state<DiagramKind | null>(null);
 
-  onMount(() => daemon.startPolling());
+  onMount(() => daemon.startPolling((snap, prev) => mock.syncFromDaemon(snap, prev)));
 
   const daemonStatusLabel = $derived.by(() => {
     if (!daemon.isTauri) return 'Navigateur (maquette)';
@@ -51,10 +51,13 @@
   const activeAlerts = $derived.by(() => {
     const list: { code: string; severity: 'error' | 'warning' | 'info'; message: string }[] = [];
     if (mock.situation === 'alarm') {
-      list.push({ code: 'IN4_STOP', severity: 'error', message: t('panels.alarmMsg') });
+      list.push({ code: 'FAULT', severity: 'error', message: daemon.lastError ?? t('panels.alarmMsg') });
     }
     if (mock.zSurfaceMismatch) {
       list.push({ code: 'Z_SURFACE_MISMATCH', severity: 'error', message: t('panels.mismatchMsg') });
+    }
+    for (const blocker of mock.preflightBlockers) {
+      list.push({ code: 'PREFLIGHT', severity: 'error', message: blocker });
     }
     if (mock.situation === 'paused' && mock.scenario !== 'recovery') {
       list.push({ code: 'HOLD_CONFIRMED', severity: 'warning', message: t('panels.pausedMsg') });
@@ -122,6 +125,11 @@
     </div>
 
     <div class="right-tools">
+      <button class="btn primary sm" type="button" onclick={() => void mock.openNativeSbpFile()}>
+        <FolderOpen size={12} />
+        Ouvrir .sbp…
+      </button>
+
       <button class="btn sm" type="button" onclick={() => (openDiagram = 'z_reference')}>
         <BookOpen size={12} />
         {t('mockup.diagramsBtn')}
@@ -209,7 +217,7 @@
         <Section id="a.alerts" title={t('panels.secMessages')}>
           <Alerts alerts={activeAlerts} />
           {#if mock.situation === 'alarm'}
-            <button class="btn primary mt8" type="button" onclick={() => mock.selectScenario('setup')}>
+            <button class="btn primary mt8" type="button" onclick={() => mock.resetAlarm()}>
               <RotateCcw size={13} />{t('panels.btnResetAlarm')}
             </button>
           {/if}
@@ -218,15 +226,41 @@
               <div class="sec-kicker">{t('panels.expertHeader')}</div>
               <dl class="kv mono">
                 <dt>{t('panels.expertCom6')}</dt><dd>CP210x 10C4:83C4</dd>
-                <dt>{t('panels.expertCom7')}</dt><dd>{mock.spindleRunning ? 'RUN 14000' : 'IDLE'}</dd>
-                <dt>{t('panels.expertInputs')}</dt><dd>{mock.situation === 'alarm' ? 'IN4=OPEN' : 'IN1=0 IN2=1 IN3=1 IN4=1'}</dd>
+                <dt>{t('panels.expertCom7')}</dt>
+                <dd>
+                  {mock.spindleRpmConfirmed !== null
+                    ? `${mock.spindleRpmConfirmed} tr/min`
+                    : mock.spindleRunning
+                      ? 'RUN 14000'
+                      : 'IDLE'}
+                </dd>
+                <dt>{t('panels.expertInputs')}</dt>
+                <dd>
+                  {#if daemon.snapshot}
+                    IN1={daemon.snapshot.controller_state.reported_inputs['1'] ? '1' : '0'}
+                    IN2={daemon.snapshot.controller_state.reported_inputs['2'] ? '1' : '0'}
+                    IN3={daemon.snapshot.controller_state.reported_inputs['3'] ? '1' : '0'}
+                    IN4={daemon.snapshot.controller_state.reported_inputs['4'] ? '1' : '0'}
+                  {:else}
+                    {mock.situation === 'alarm' ? 'IN4=OPEN' : 'IN1=0 IN2=1 IN3=1 IN4=1'}
+                  {/if}
+                </dd>
                 <dt>{t('panels.expertOutputs')}</dt><dd>OUT1={mock.spindleRunning ? '1' : '0'} OUT{mock.dustOutputPin}={mock.dustActive ? '1' : '0'}</dd>
-                <dt>{t('panels.expertJournal')}</dt><dd>E001890 · L1942</dd>
+                <dt>Tampon / Blocs</dt><dd>{daemon.snapshot?.controller_state.buffer_depth ?? 0}/8 · {mock.blocksConfirmed} ST50</dd>
+                <dt>{t('panels.expertJournal')}</dt><dd>Ev {mock.completedEventIndex}/{mock.loadedJob?.events ?? 0}</dd>
                 {#if daemon.snapshot}
                   <dt>Démon IPC</dt><dd>PID {daemon.snapshot.daemon_pid} · {daemon.snapshot.transport_name}</dd>
                   <dt>Arrêts blur</dt><dd>{daemon.snapshot.blur_stop_count} · HB {daemon.snapshot.heartbeat_count}</dd>
                 {/if}
               </dl>
+              <div class="fault-row">
+                <button class="btn sm" type="button" onclick={() => mock.injectFault('disconnect')}>
+                  <ZapOff size={11} />Panne USB
+                </button>
+                <button class="btn sm" type="button" onclick={() => mock.injectFault('in4')}>
+                  <ZapOff size={11} />Panne IN4
+                </button>
+              </div>
             </div>
           {/if}
         </Section>
@@ -437,6 +471,13 @@
     margin-top: var(--s3);
     padding-top: var(--s2);
     border-top: 1px solid var(--divider);
+  }
+
+  .fault-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin-top: var(--s2);
   }
 
   .mt8 {

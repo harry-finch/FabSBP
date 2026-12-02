@@ -1,18 +1,21 @@
-//! Thin Tauri v2 desktop bridge for FabSBP (`M9.1` / `R-011`, `ADR-0001`).
+//! Thin Tauri v2 desktop bridge for FabSBP (`M9.1` / `M9.2`, `ADR-0001`).
 //!
 //! This process NEVER owns the motion engine or direct USB hardware access.
 //! Instead, it ensures the isolated `fabsbp-daemon` child process is running on the
 //! local `0600` Unix socket and forwards strictly typed `DaemonRequest` / `DaemonResponse`
 //! NDJSON envelopes on behalf of the Svelte 5 frontend.
 
+use fabsbp_daemon::preview::JobPreviewDto;
 use fabsbp_daemon::{
     DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonSnapshot, IPC_PROTOCOL_VERSION,
 };
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::State;
+use tauri_plugin_dialog::DialogExt;
 
 struct BridgeState {
     socket_path: PathBuf,
@@ -37,6 +40,17 @@ impl BridgeState {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct WorkshopFixtureInfo {
+    name: String,
+    path: String,
+}
+
+fn repo_root_dir() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
 fn find_daemon_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("FABSBP_DAEMON_BIN") {
         let p = PathBuf::from(explicit);
@@ -45,7 +59,6 @@ fn find_daemon_binary() -> Option<PathBuf> {
         }
     }
 
-    // 1. Sibling of current executable (bundled app or target/debug).
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("fabsbp-daemon");
@@ -55,9 +68,7 @@ fn find_daemon_binary() -> Option<PathBuf> {
         }
     }
 
-    // 2. Workspace target/debug or target/release during macOS development.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
+    if let Some(repo_root) = repo_root_dir() {
         for profile in ["debug", "release"] {
             let candidate = repo_root
                 .join("target")
@@ -82,7 +93,6 @@ fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
         "binaire fabsbp-daemon introuvable (exécuter `cargo build -p fabsbp-daemon` ou définir FABSBP_DAEMON_BIN)".to_owned()
     })?;
 
-    // Spawn `fabsbp-daemon` as an independent process so it survives UI close or crash (ADR-0001).
     let _child = Command::new(&bin)
         .arg("--socket")
         .arg(socket_path)
@@ -126,7 +136,7 @@ fn send_to_daemon(
     _state: &BridgeState,
     _payload: DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    Err("IPC Named Pipe Windows non encore activé en M9.1 (cible macOS v1)".to_owned())
+    Err("IPC Named Pipe Windows non encore activé en M9.2 (cible macOS v1)".to_owned())
 }
 
 #[tauri::command]
@@ -144,6 +154,27 @@ fn daemon_snapshot(state: State<'_, BridgeState>) -> Result<DaemonSnapshot, Stri
 }
 
 #[tauri::command]
+fn daemon_get_preview(state: State<'_, BridgeState>) -> Result<Option<JobPreviewDto>, String> {
+    match send_to_daemon(&state, DaemonRequest::GetJobPreview)? {
+        DaemonResponse::JobPreview(preview) => Ok(*preview),
+        DaemonResponse::Error { message, .. } => Err(message),
+        other => Err(format!("réponse IPC inattendue : {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn daemon_request(
+    state: State<'_, BridgeState>,
+    payload: DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    let resp = send_to_daemon(&state, payload)?;
+    if let DaemonResponse::Error { message, .. } = resp {
+        return Err(message);
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
 fn daemon_heartbeat(state: State<'_, BridgeState>) -> Result<DaemonResponse, String> {
     send_to_daemon(&state, DaemonRequest::ClientHeartbeat)
 }
@@ -158,23 +189,75 @@ fn daemon_shutdown_if_idle(state: State<'_, BridgeState>) -> Result<DaemonRespon
     send_to_daemon(&state, DaemonRequest::ShutdownIfIdle)
 }
 
+#[tauri::command]
+async fn pick_sbp_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Ouvrir un fichier OpenSBP (.sbp)")
+        .add_filter("Fichiers OpenSBP", &["sbp", "SBP"]);
+
+    if let Some(root) = repo_root_dir() {
+        let atelier = root.join("tests/fixtures/sbp/atelier");
+        if atelier.is_dir() {
+            builder = builder.set_directory(atelier);
+        }
+    }
+
+    let picked = builder.blocking_pick_file();
+    Ok(picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn list_workshop_fixtures() -> Vec<WorkshopFixtureInfo> {
+    let Some(root) = repo_root_dir() else {
+        return Vec::new();
+    };
+    let dir = root.join("tests/fixtures/sbp/atelier");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sbp"))
+        {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                items.push(WorkshopFixtureInfo {
+                    name: name.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let bridge = BridgeState::new();
     #[cfg(unix)]
     {
-        // Best-effort auto-start of isolated daemon at startup (non-blocking if machine is off).
         let _ = ensure_daemon_running(&bridge.socket_path);
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(bridge)
         .invoke_handler(tauri::generate_handler![
             daemon_ping,
             daemon_snapshot,
+            daemon_get_preview,
+            daemon_request,
             daemon_heartbeat,
             daemon_window_blur,
             daemon_shutdown_if_idle,
+            pick_sbp_file,
+            list_workshop_fixtures,
         ])
         .run(tauri::generate_context!())
         .expect("erreur lors du lancement de l'application bureau FabSBP");

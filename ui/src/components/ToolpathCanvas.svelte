@@ -21,9 +21,67 @@
   const originSvgY = $derived(sy(mock.originOffsetY));
 
   const job = $derived(mock.loadedJob);
+  const preview = $derived(mock.livePreview);
   const stockW = $derived(job ? (job.sizeXMm / TABLE_X_MM) * W : 0);
   const stockH = $derived(job ? (job.sizeYMm / TABLE_Y_MM) * H : 0);
-  const stockTopY = $derived(job ? sy(mock.originOffsetY + job.sizeYMm) : originSvgY);
+  const stockLeftX = $derived(
+    preview ? sx(mock.originOffsetX + preview.bounds_min_mm[0]) : originSvgX,
+  );
+  const stockTopY = $derived(
+    preview
+      ? sy(mock.originOffsetY + preview.bounds_max_mm[1])
+      : job
+        ? sy(mock.originOffsetY + job.sizeYMm)
+        : originSvgY,
+  );
+
+  // Calcule les 4 couches SVG réelles depuis le `ExecutionPlan` compilé (M9.2),
+  // translatées à l'origine travail active avec détection immédiate hors plateau.
+  const realPaths = $derived.by(() => {
+    if (!preview || preview.segments.length === 0) return null;
+    const ox = mock.originOffsetX;
+    const oy = mock.originOffsetY;
+    const doneIdx = mock.completedEventIndex;
+    const rapids: string[] = [];
+    const done: string[] = [];
+    const planned: string[] = [];
+    const oob: string[] = [];
+
+    for (const seg of preview.segments) {
+      const mx0 = ox + seg.x0;
+      const my0 = oy + seg.y0;
+      const mx1 = ox + seg.x1;
+      const my1 = oy + seg.y1;
+      const cmd = `M${sx(mx0).toFixed(1)} ${sy(my0).toFixed(1)}L${sx(mx1).toFixed(1)} ${sy(my1).toFixed(1)}`;
+      const isOut =
+        mx0 < -0.01 ||
+        mx0 > TABLE_X_MM + 0.01 ||
+        mx1 < -0.01 ||
+        mx1 > TABLE_X_MM + 0.01 ||
+        my0 < -0.01 ||
+        my0 > TABLE_Y_MM + 0.01 ||
+        my1 < -0.01 ||
+        my1 > TABLE_Y_MM + 0.01;
+
+      if (isOut) {
+        oob.push(cmd);
+      } else if (seg.is_rapid) {
+        rapids.push(cmd);
+      } else if (seg.event_index < doneIdx) {
+        done.push(cmd);
+      } else {
+        planned.push(cmd);
+      }
+    }
+
+    return {
+      rapidD: rapids.join(''),
+      doneD: done.join(''),
+      plannedD: planned.join(''),
+      oobD: oob.join(''),
+      hasOob: oob.length > 0,
+    };
+  });
 </script>
 
 <div class="canvas-wrap">
@@ -63,36 +121,54 @@
 
       {#if job}
         <!-- Emprise réelle du fichier chargé -->
-        <rect x={originSvgX} y={stockTopY} width={stockW} height={stockH} class="stock-rect" />
-        <text x={originSvgX + 5} y={Math.max(Y_TOP + 14, stockTopY - 6)} class="stock-lbl">
+        <rect
+          x={stockLeftX}
+          y={stockTopY}
+          width={stockW}
+          height={stockH}
+          class="stock-rect"
+          class:oob={mock.envelopeOutOfBounds || (realPaths?.hasOob ?? false)}
+        />
+        <text x={Math.max(X0 + 4, stockLeftX + 5)} y={Math.max(Y_TOP + 14, stockTopY - 6)} class="stock-lbl">
           {job.name} ({job.sizeXMm} × {job.sizeYMm} × {job.thicknessMm} mm)
         </text>
 
-        <!-- Rapide depuis W0 vers point d'entrée -->
-        <path
-          d={`M ${originSvgX} ${originSvgY} L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
-          class="path-rapid"
-        />
-
-        <!-- Trajet exécuté (vert) -->
-        {#if mock.progressPct > 0}
+        {#if realPaths}
+          {#if realPaths.rapidD}
+            <path d={realPaths.rapidD} class="path-rapid" />
+          {/if}
+          {#if realPaths.plannedD}
+            <path d={realPaths.plannedD} class="path-planned" />
+          {/if}
+          {#if realPaths.doneD}
+            <path d={realPaths.doneD} class="path-done" />
+          {/if}
+          {#if realPaths.oobD}
+            <path d={realPaths.oobD} class="path-oob" />
+          {/if}
+        {:else}
+          <!-- Maquette navigateur hors Tauri : trajet illustratif -->
           <path
-            d={`M ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
-                L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
-                L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
-                L ${toolSvgX} ${toolSvgY}`}
-            class="path-done"
+            d={`M ${originSvgX} ${originSvgY} L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
+            class="path-rapid"
+          />
+          {#if mock.progressPct > 0}
+            <path
+              d={`M ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+                  L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+                  L ${sx(mock.originOffsetX + job.sizeXMm * 0.88)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
+                  L ${toolSvgX} ${toolSvgY}`}
+              class="path-done"
+            />
+          {/if}
+          <path
+            d={`M ${mock.progressPct > 0 ? toolSvgX : sx(mock.originOffsetX + job.sizeXMm * 0.12)}
+                ${mock.progressPct > 0 ? toolSvgY : sy(mock.originOffsetY + job.sizeYMm * 0.12)}
+                L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
+                L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
+            class="path-planned"
           />
         {/if}
-
-        <!-- Trajet restant (bleu-gris) -->
-        <path
-          d={`M ${mock.progressPct > 0 ? toolSvgX : sx(mock.originOffsetX + job.sizeXMm * 0.12)}
-              ${mock.progressPct > 0 ? toolSvgY : sy(mock.originOffsetY + job.sizeYMm * 0.12)}
-              L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.86)}
-              L ${sx(mock.originOffsetX + job.sizeXMm * 0.12)} ${sy(mock.originOffsetY + job.sizeYMm * 0.12)}`}
-          class="path-planned"
-        />
       {/if}
 
       <!-- Zéro Machine M0 (IN2/IN3) -->
@@ -234,6 +310,19 @@
     fill: var(--canvas-stock);
     stroke: var(--canvas-stock-border);
     stroke-width: 1.5;
+  }
+
+  .stock-rect.oob {
+    stroke: var(--danger);
+    stroke-dasharray: 5 3;
+  }
+
+  .path-oob {
+    fill: none;
+    stroke: var(--danger);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .stock-lbl {

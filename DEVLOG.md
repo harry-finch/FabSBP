@@ -322,3 +322,36 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 - Vérification visuelle interactive dans la fenêtre native macOS (`A-019` en attente de l’utilisateur).
 - Branchement des actions de conduite `M8` (chargement `.sbp` disque, simulation live, diagnostics) réservé à `M9.2` (`R-024`).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9.2` (`R-024`) : poste de conduite branché au moteur `M8`, aperçu réel `600 × 1200 mm` et diagnostics
+
+### Entrées
+
+- Validation utilisateur de `M9.1` (`R-011` livré et poussé à `957d837`) et accord explicite pour enchaîner hors ligne sur `M9.2` (`R-024`).
+
+### Choix
+
+- **Moteur `M8` + extracteur géométrique 2D/3D dans `fabsbp-daemon`** :
+  - Ajout de `crates/fabsbp-daemon/src/preview.rs` (`PreviewSegment`, `JobPreviewDto` incluant `z0`/`z1` dès maintenant pour réutilisation directe par la vue 3D `M9.4` / `R-030`) et `crates/fabsbp-daemon/src/sim_bridge.rs` (`SimSession` hébergeant `SimulationEngine`, `PreflightReport`, `RecoveryPlan` et journal NDJSON).
+  - Extension du contrat IPC (`LoadSbpFile`, `GetJobPreview`, `SimHomeXy`, `SimSetWorkOrigin`, `SimSetZReference`, `SimConfirmToolFixture`, `SimStartJob`, `SimStepBatch`, `SimRequestPause`, `SimManualJog`, `SimGoTo`, `SimPrepareReentry`, `SimResumeJob`, `SimAbortJob`, `SimSetFeedOverride`, `SimToggleDust`, `SimInjectFault`, `SimResetFault`) avec encodage `serde` adjacent (`tag = "kind", content = "data"`) pour assurer un round-trip JSON sans erreur des cartes `BTreeMap<u8, bool>` (`reported_inputs`/`reported_outputs`).
+- **Dialogue natif macOS & relais IPC (`ui/src-tauri/`)** :
+  - Ajout de `tauri-plugin-dialog 2.7.3` (`dialog:default` dans `capabilities/default.json`), de la commande `pick_sbp_file` (dialogue natif macOS filtré `.sbp`), de `list_workshop_fixtures` et du routeur typé `daemon_request`.
+- **Poste de conduite Svelte 5 connecté (`ui/src/`)** :
+  - `daemonClient.svelte.ts` + `mockMachine.svelte.ts` : synchronisation autoritaire depuis `DaemonSnapshot`, avance fluide en temps réel (`SimStepBatch`), ouverture native `.sbp` ou 1 clic sur les 3 fichiers atelier, prévol bloquant avec raison exacte dans `SafetyCluster` et `Alerts`.
+  - `ToolpathCanvas.svelte` : rendu vectoriel des vrais segments compilés (`path-rapid`, `path-done`, `path-planned`) positionnés à `(originOffsetX, originOffsetY)` sur le plateau `600 × 1200 mm`, avec **surlignage rouge immédiat (`path-oob`)** de tout segment hors limites.
+  - `ProgressFooter.svelte`, `WorkspaceScenarios.svelte` et `App.svelte` : ETA réelle `M7` (durée prévue 100 % vs restant ajusté par `Feed override`), affichage du vrai `RecoveryPlan` `M6` (événement, ligne source, étapes de ré-entrée), et panneau Diagnostics/Expert en direct (`IN1`–`IN4`, `OUT1`/`OUT4`, tampon `0/8`, blocs `ST50`, `COM7` RPM, injection de pannes USB/IN4).
+
+### Vérification
+
+- `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **35/35 verts** (dont `ipc_loads_workshop_sbp_checks_shifted_bounds_and_steps_live_simulation` sur `tr9.sbp`).
+- `cd ui/src-tauri && cargo clippy --all-targets -- -D warnings && cargo build` : OK (`0` avertissement).
+- `cd ui && npm run check && npm run build` : **0 erreur, 0 avertissement**, build en 1,04 s.
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+
+### Non fait
+
+- Vérification visuelle interactive `M9.2` par l’utilisateur (`A-020`).
+- Vue 3D WebGL (`R-030` / `M9.4`), assistant profil (`R-025` / `M9.3`), séquences guidées (`R-012` / `M9A`) et essais réels atelier (`M4.1`+).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

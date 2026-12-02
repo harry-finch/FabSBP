@@ -10,7 +10,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 1. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · En cours · jalon M4
    Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
-2. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · En cours · jalon M9
+2. **[R-024 M9.2 — Poste de conduite, aperçu trajectoire et diagnostics](roadmap/items/R-024-m9-2-poste-de-conduite-apercu-trajectoire-et.md)** · À tester · jalon M9
    Brancher le poste de conduite complet (coordonnées, confiance, aperçu trajectoire réel, ETA, pause/reprise/avance et diagnostics) sur le démon en faux matériel.
 3. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
    Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
@@ -46,6 +46,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 ## Actions à faire
 
 - [ ] [A-017](roadmap/actions/A-017-executer-l-essai-atelier-m4-1-connexion-macos.md) Exécuter l'essai atelier M4.1 (connexion macOS lecture seule LEVEL 2) (tester, R-005)
+- [ ] [A-020](roadmap/actions/A-020-tester-le-poste-de-conduite-m9-2-branche-au.md) Tester le poste de conduite M9.2 branché au moteur M8 (vrais .sbp, débordement rouge, ETA, pause/jog et reprise) (tester, R-024)
 
 ## Livré
 

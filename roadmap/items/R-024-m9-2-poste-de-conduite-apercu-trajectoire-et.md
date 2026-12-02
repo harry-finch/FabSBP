@@ -2,7 +2,7 @@
 id: R-024
 titre: "M9.2 — Poste de conduite, aperçu trajectoire et diagnostics"
 resume: "Brancher le poste de conduite complet (coordonnées, confiance, aperçu trajectoire réel, ETA, pause/reprise/avance et diagnostics) sur le démon en faux matériel."
-statut: en-cours
+statut: a-tester
 jalon: M9
 cree: 2026-11-29
 maj: 2026-12-02

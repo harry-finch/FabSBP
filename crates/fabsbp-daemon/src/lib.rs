@@ -5,11 +5,18 @@ pub mod engine;
 #[cfg(unix)]
 pub mod ipc_unix;
 pub mod preflight;
+pub mod preview;
+pub mod sim_bridge;
 
+use crate::engine::EngineTelemetry;
+use crate::preflight::PreflightReport;
+use crate::preview::JobPreviewDto;
+use crate::sim_bridge::SimSession;
 use fabsbp_core::{
     ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
-    MachineState, ProgramState,
+    MachineState, ProgramState, ZEstablishmentMethod, ZReferenceSurface,
 };
+use fabsbp_journal::RecoveryPlan;
 use fabsbp_protocol::live_readonly::{list_shopbot_usb_devices, ShopBotUsbRole};
 use fabsbp_protocol::{ControllerTransport, OfflineNullTransport};
 use serde::{Deserialize, Serialize};
@@ -33,6 +40,7 @@ pub enum DaemonError {
 }
 
 /// Complete, read-only state snapshot emitted by `fabsbp-daemon` to clients.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     pub protocol_version: u32,
@@ -44,15 +52,21 @@ pub struct DaemonSnapshot {
     pub spindle_usb_present: bool,
     pub blur_stop_count: u64,
     pub heartbeat_count: u64,
+    pub dust_active: bool,
+    pub completed_event_index: usize,
+    pub has_job_preview: bool,
     pub program_state: ProgramState,
     pub controller_state: ControllerState,
     pub machine_state: MachineState,
     pub job_setup_state: JobSetupState,
     pub execution_state: ExecutionState,
+    pub engine_telemetry: Option<EngineTelemetry>,
+    pub preflight: Option<PreflightReport>,
+    pub recovery_plan: Option<RecoveryPlan>,
 }
 
 /// Versioned request envelope sent by CLI or UI clients over local IPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonRequestEnvelope {
     pub protocol_version: u32,
     pub request_id: u64,
@@ -60,19 +74,62 @@ pub struct DaemonRequestEnvelope {
 }
 
 /// Typed client requests supported by the daemon boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
     GetSnapshot,
+    GetJobPreview,
     ClientHeartbeat,
     WindowBlurStopJog,
     ShutdownIfIdle,
+    LoadSbpFile {
+        path: String,
+    },
+    SimHomeXy,
+    SimSetWorkOrigin {
+        x_mm: f64,
+        y_mm: f64,
+    },
+    SimSetZReference {
+        surface: ZReferenceSurface,
+        method: ZEstablishmentMethod,
+    },
+    SimConfirmToolFixture,
+    SimStartJob,
+    SimStepBatch {
+        max_events: usize,
+    },
+    SimRequestPause,
+    SimManualJog {
+        dx_mm: f64,
+        dy_mm: f64,
+        dz_mm: f64,
+    },
+    SimGoTo {
+        x_mm: f64,
+        y_mm: f64,
+        z_mm: f64,
+        safe_z_first: bool,
+    },
+    SimPrepareReentry,
+    SimResumeJob,
+    SimAbortJob,
+    SimSetFeedOverride {
+        pct: u16,
+    },
+    SimToggleDust {
+        active: bool,
+    },
+    SimInjectFault {
+        fault: String,
+    },
+    SimResetFault,
 }
 
 /// Typed responses returned by the daemon over local IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Pong {
         protocol_version: u32,
@@ -80,6 +137,11 @@ pub enum DaemonResponse {
         authority: HardwareAuthorityLevel,
     },
     Snapshot(Box<DaemonSnapshot>),
+    JobPreview(Box<Option<JobPreviewDto>>),
+    JobLoaded {
+        snapshot: Box<DaemonSnapshot>,
+        preview: Box<JobPreviewDto>,
+    },
     HeartbeatAck,
     JogStoppedOnBlur {
         blur_stop_count: u64,
@@ -93,18 +155,14 @@ pub enum DaemonResponse {
     },
 }
 
-/// In-memory isolated daemon core holding the five state domains.
+/// In-memory isolated daemon core holding the five state domains and offline `M8` simulator.
 pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     started_at: Instant,
     authority: HardwareAuthorityLevel,
     transport: T,
     blur_stop_count: u64,
     heartbeat_count: u64,
-    program_state: ProgramState,
-    controller_state: ControllerState,
-    machine_state: MachineState,
-    job_setup_state: JobSetupState,
-    execution_state: ExecutionState,
+    sim: SimSession,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -133,11 +191,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             transport,
             blur_stop_count: 0,
             heartbeat_count: 0,
-            program_state: fabsbp_sbp::initial_program_state(),
-            controller_state: ControllerState::default(),
-            machine_state: MachineState::default(),
-            job_setup_state: fabsbp_profile::default_setup_state(),
-            execution_state: ExecutionState::default(),
+            sim: SimSession::new(),
         }
     }
 
@@ -148,8 +202,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
 
     /// Returns `true` when no job is actively executing and the daemon may shut down cleanly.
     pub fn is_idle_for_shutdown(&self) -> bool {
+        let lifecycle = self.sim.telemetry().lifecycle;
         !matches!(
-            self.execution_state.lifecycle,
+            lifecycle,
             ExecutionLifecycle::Running
                 | ExecutionLifecycle::PauseRequested
                 | ExecutionLifecycle::ResumePreparation
@@ -174,6 +229,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             .unwrap_or((false, false));
 
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let tel = self.sim.telemetry();
         DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
@@ -184,11 +240,17 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             spindle_usb_present,
             blur_stop_count: self.blur_stop_count,
             heartbeat_count: self.heartbeat_count,
-            program_state: self.program_state.clone(),
-            controller_state: self.controller_state.clone(),
-            machine_state: self.machine_state.clone(),
-            job_setup_state: self.job_setup_state.clone(),
-            execution_state: self.execution_state.clone(),
+            dust_active: self.sim.dust_active,
+            completed_event_index: self.sim.engine.completed_event_index(),
+            has_job_preview: self.sim.preview.is_some(),
+            program_state: tel.program_state.clone(),
+            controller_state: tel.controller_state.clone(),
+            machine_state: tel.machine_state.clone(),
+            job_setup_state: tel.job_setup_state.clone(),
+            execution_state: tel.execution_state.clone(),
+            engine_telemetry: Some(tel),
+            preflight: self.sim.last_preflight.clone(),
+            recovery_plan: self.sim.last_recovery_plan.clone(),
         }
     }
 
@@ -210,28 +272,80 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             "handling daemon IPC request"
         );
 
-        let response = match envelope.payload {
-            DaemonRequest::Ping => DaemonResponse::Pong {
+        match &envelope.payload {
+            DaemonRequest::Ping => Ok(DaemonResponse::Pong {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 daemon_pid: std::process::id(),
                 authority: self.authority,
-            },
-            DaemonRequest::GetSnapshot => DaemonResponse::Snapshot(Box::new(self.snapshot())),
+            }),
+            DaemonRequest::GetSnapshot => Ok(DaemonResponse::Snapshot(Box::new(self.snapshot()))),
+            DaemonRequest::GetJobPreview => Ok(DaemonResponse::JobPreview(Box::new(
+                self.sim.preview.clone(),
+            ))),
             DaemonRequest::ClientHeartbeat => {
                 self.heartbeat_count = self.heartbeat_count.saturating_add(1);
-                DaemonResponse::HeartbeatAck
+                Ok(DaemonResponse::HeartbeatAck)
             }
             DaemonRequest::WindowBlurStopJog => {
                 self.blur_stop_count = self.blur_stop_count.saturating_add(1);
-                DaemonResponse::JogStoppedOnBlur {
+                Ok(DaemonResponse::JogStoppedOnBlur {
                     blur_stop_count: self.blur_stop_count,
-                }
+                })
             }
-            DaemonRequest::ShutdownIfIdle => DaemonResponse::ShutdownAck {
+            DaemonRequest::ShutdownIfIdle => Ok(DaemonResponse::ShutdownAck {
                 accepted: self.is_idle_for_shutdown(),
-            },
-        };
-        Ok(response)
+            }),
+            DaemonRequest::LoadSbpFile { path } => {
+                let preview = self.sim.load_sbp_file(path)?;
+                Ok(DaemonResponse::JobLoaded {
+                    snapshot: Box::new(self.snapshot()),
+                    preview: Box::new(preview),
+                })
+            }
+            other => self.handle_sim_action(other),
+        }
+    }
+
+    fn handle_sim_action(&mut self, req: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+        match req {
+            DaemonRequest::SimHomeXy => self.sim.home_xy(),
+            DaemonRequest::SimSetWorkOrigin { x_mm, y_mm } => {
+                self.sim.set_work_origin(*x_mm, *y_mm);
+            }
+            DaemonRequest::SimSetZReference { surface, method } => {
+                self.sim.set_z_reference(*surface, *method);
+            }
+            DaemonRequest::SimConfirmToolFixture => self.sim.confirm_tool_fixture(),
+            DaemonRequest::SimStartJob => self.sim.start_job()?,
+            DaemonRequest::SimStepBatch { max_events } => self.sim.step_batch(*max_events)?,
+            DaemonRequest::SimRequestPause => self.sim.request_pause()?,
+            DaemonRequest::SimManualJog {
+                dx_mm,
+                dy_mm,
+                dz_mm,
+            } => self.sim.manual_jog(fabsbp_core::Point3Mm {
+                x: *dx_mm,
+                y: *dy_mm,
+                z: *dz_mm,
+            })?,
+            DaemonRequest::SimGoTo {
+                x_mm,
+                y_mm,
+                z_mm,
+                safe_z_first,
+            } => self.sim.go_to(*x_mm, *y_mm, *z_mm, *safe_z_first)?,
+            DaemonRequest::SimPrepareReentry => self.sim.prepare_reentry()?,
+            DaemonRequest::SimResumeJob => self.sim.resume_job()?,
+            DaemonRequest::SimAbortJob => self.sim.abort_job()?,
+            DaemonRequest::SimSetFeedOverride { pct } => self.sim.set_feed_override(*pct)?,
+            DaemonRequest::SimToggleDust { active } => {
+                self.sim.dust_active = *active;
+            }
+            DaemonRequest::SimInjectFault { fault } => self.sim.inject_fault(fault)?,
+            DaemonRequest::SimResetFault => self.sim.reset_fault(),
+            _ => {}
+        }
+        Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
     }
 }
 
@@ -642,5 +756,107 @@ mod tests {
         assert!(!recovery.reentry_steps.is_empty());
 
         let _ = std::fs::remove_file(journal_path);
+    }
+
+    #[test]
+    fn ipc_loads_workshop_sbp_checks_shifted_bounds_and_steps_live_simulation() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let tr9_path = root.join("tests/fixtures/sbp/atelier/tr9.sbp");
+        let mut daemon = MachineDaemon::new_offline();
+
+        let loaded = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::LoadSbpFile {
+                    path: tr9_path.to_string_lossy().to_string(),
+                },
+            })
+            .unwrap();
+        match loaded {
+            DaemonResponse::JobLoaded { preview, .. } => {
+                assert_eq!(preview.source_file, "tr9.sbp");
+                assert!(preview.segments.len() > 2_000);
+                assert_eq!(
+                    preview.declared_z_surface,
+                    Some(ZReferenceSurface::Spoilboard)
+                );
+            }
+            other => panic!("expected JobLoaded, got {other:?}"),
+        }
+
+        // Complete setup with X0=50 mm -> out of bounds (+X 617.15 > 600) must block start!
+        for payload in [
+            DaemonRequest::SimHomeXy,
+            DaemonRequest::SimSetWorkOrigin {
+                x_mm: 50.0,
+                y_mm: 10.0,
+            },
+            DaemonRequest::SimSetZReference {
+                surface: ZReferenceSurface::Spoilboard,
+                method: ZEstablishmentMethod::MotorizedZPlate,
+            },
+            DaemonRequest::SimConfirmToolFixture,
+        ] {
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 2,
+                    payload,
+                })
+                .unwrap();
+        }
+        assert!(daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 3,
+                payload: DaemonRequest::SimStartJob,
+            })
+            .is_err());
+
+        // Shift X0=10 mm -> fits -> start + step + override succeeds!
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 4,
+                payload: DaemonRequest::SimSetWorkOrigin {
+                    x_mm: 10.0,
+                    y_mm: 10.0,
+                },
+            })
+            .unwrap();
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 5,
+                payload: DaemonRequest::SimStartJob,
+            })
+            .unwrap();
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 6,
+                payload: DaemonRequest::SimSetFeedOverride { pct: 80 },
+            })
+            .unwrap();
+        let stepped = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 7,
+                payload: DaemonRequest::SimStepBatch { max_events: 25 },
+            })
+            .unwrap();
+        match stepped {
+            DaemonResponse::Snapshot(snap) => {
+                assert_eq!(snap.completed_event_index, 25);
+                assert_eq!(snap.execution_state.lifecycle, ExecutionLifecycle::Running);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
     }
 }

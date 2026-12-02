@@ -27,6 +27,9 @@
       <div class="drop-head">
         <FolderOpen size={15} />
         <span>{t('empty.dropHint')}</span>
+        <button class="btn primary ml" type="button" onclick={() => void mock.openNativeSbpFile()}>
+          <FolderOpen size={13} />Ouvrir un .sbp…
+        </button>
       </div>
       <div class="sample-list">
         {#each WORKSHOP_JOBS as job (job.id)}
@@ -116,11 +119,26 @@
       <div class="grid2">
         <div class="box">
           <dl class="kv">
-            <dt>{t('recovery.lastEvent')}</dt><dd class="mono">E001890</dd>
-            <dt>{t('recovery.sourceLine')}</dt><dd class="tabular">1942 ({mock.loadedJob?.name ?? 'tr9.sbp'})</dd>
-            <dt>{t('recovery.entryPoint')}</dt><dd class="ok-txt">R017</dd>
+            <dt>{t('recovery.lastEvent')}</dt>
+            <dd class="mono">
+              {mock.recoveryPlan ? `E${String(mock.recoveryPlan.resume_event_id).padStart(6, '0')}` : 'E001890'}
+            </dd>
+            <dt>{t('recovery.sourceLine')}</dt>
+            <dd class="tabular">
+              {mock.recoveryPlan?.resume_source_line ?? 1942} ({mock.loadedJob?.name ?? 'tr9.sbp'})
+            </dd>
+            <dt>{t('recovery.entryPoint')}</dt>
+            <dd class="ok-txt">{mock.recoveryPlan ? mock.recoveryPlan.strategy : 'R017'}</dd>
           </dl>
-          <p class="sub mt">{t('recovery.entryDetail')}</p>
+          {#if mock.recoveryPlan && mock.recoveryPlan.reentry_steps.length > 0}
+            <ol class="reentry-list">
+              {#each mock.recoveryPlan.reentry_steps as step (step.order)}
+                <li>{step.description}</li>
+              {/each}
+            </ol>
+          {:else}
+            <p class="sub mt">{t('recovery.entryDetail')}</p>
+          {/if}
         </div>
 
         <div class="box">
@@ -321,6 +339,15 @@
 
   .mt {
     margin-top: var(--s2);
+  }
+
+  .reentry-list {
+    margin: var(--s2) 0 0;
+    padding-left: 18px;
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    display: grid;
+    gap: 3px;
   }
 
   .ml {
