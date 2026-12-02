@@ -2,11 +2,11 @@
 id: R-007
 titre: "M6 — Journal durable et modèle de reprise"
 resume: "Mettre en place le journal d’exécution durable, les jalons, la gestion de la confiance physique et la génération d’un plan de reprise sûr."
-statut: a-tester
+statut: livree
 jalon: M6
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-02
+livree: 2026-12-02
 ---
 ## But
 

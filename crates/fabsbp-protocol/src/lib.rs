@@ -6,6 +6,7 @@ pub mod fake;
 pub mod live_readonly;
 pub mod pcap;
 pub mod spindle_modbus;
+pub mod stepgen;
 pub mod v2xx;
 
 use fabsbp_core::HardwareAuthorityLevel;
@@ -404,5 +405,72 @@ mod tests {
             total_modbus >= 20,
             "all COM7 Modbus RTU frames in 08-spindle must pass CRC-16"
         );
+    }
+
+    #[test]
+    fn stepgen_roundtrips_linear_and_arc_motions_with_zero_step_error() {
+        use crate::stepgen::{
+            encode_arc_steps, encode_linear_steps, mm_to_steps, V2XX_CUT_BLOCK_LEN,
+            V2XX_RAPID_BLOCK_LEN,
+        };
+        use crate::v2xx::{verify_motion_block, HardwareStopCondition};
+        use fabsbp_core::Point3Mm;
+
+        // 1. 3D linear move at rapid speed (high timer reload -> 0x6x short opcode)
+        let target_delta = [2887, -1443, 902];
+        let blocks = encode_linear_steps(
+            target_delta,
+            9_144.0,
+            V2XX_RAPID_BLOCK_LEN,
+            HardwareStopCondition::NONE,
+        )
+        .unwrap();
+        assert!(!blocks.is_empty());
+        let mut concat = Vec::new();
+        for blk in &blocks {
+            assert_eq!(blk.len(), V2XX_RAPID_BLOCK_LEN);
+            concat.extend_from_slice(verify_motion_block(blk).unwrap());
+        }
+        let decoded = decode_step_stream(&concat).unwrap();
+        assert_eq!(decoded.delta_steps, target_delta);
+        assert!(decoded.ended_cleanly);
+
+        // 2. Semi-circle CG arc (radius 20 mm) with exact ±0 step endpoint match
+        let start = Point3Mm {
+            x: 0.0,
+            y: 0.0,
+            z: 10.0,
+        };
+        let end = Point3Mm {
+            x: 40.0,
+            y: 0.0,
+            z: 10.0,
+        };
+        let start_steps = mm_to_steps(start);
+        let end_steps = mm_to_steps(end);
+        let arc_blocks = encode_arc_steps(
+            start_steps,
+            end,
+            (20.0, 0.0),
+            true,
+            1_500.0,
+            V2XX_CUT_BLOCK_LEN,
+        )
+        .unwrap();
+        let mut arc_concat = Vec::new();
+        for blk in &arc_blocks {
+            assert_eq!(blk.len(), V2XX_CUT_BLOCK_LEN);
+            arc_concat.extend_from_slice(verify_motion_block(blk).unwrap());
+        }
+        let arc_decoded = decode_step_stream(&arc_concat).unwrap();
+        assert_eq!(
+            [
+                start_steps[0] + arc_decoded.delta_steps[0],
+                start_steps[1] + arc_decoded.delta_steps[1],
+                start_steps[2] + arc_decoded.delta_steps[2],
+            ],
+            end_steps
+        );
+        assert!(arc_decoded.ended_cleanly);
     }
 }

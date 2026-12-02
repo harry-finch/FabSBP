@@ -2,11 +2,11 @@
 id: R-008
 titre: "M7 — Estimation du temps et chronologie"
 resume: "Calculer la progression à partir du plan d’exécution, la durée prévue, le temps restant et la chronologie exploitable par l’interface."
-statut: a-tester
+statut: livree
 jalon: M7
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-02
+livree: 2026-12-02
 ---
 ## But
 

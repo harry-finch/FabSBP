@@ -1,5 +1,7 @@
 //! Offline CLI entry point for FabSBP inspection and future supervised hardware harnesses.
 
+mod sim;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -54,6 +56,53 @@ enum Command {
     Probe {
         #[command(subcommand)]
         action: ProbeCommand,
+    },
+    /// Harnais CLI supervisé du moteur d'exécution sur faux matériel V2xx (`M8`, `LEVEL 0`).
+    Sim {
+        #[command(subcommand)]
+        action: SimCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SimCommand {
+    /// Exécute un `.sbp` sur `FakeV2xxController` avec prévol, soft limits, pause/jog et injection de pannes.
+    Run {
+        /// Chemin vers le fichier `.sbp`.
+        sbp: PathBuf,
+        /// Chemin vers le profil machine TOML.
+        #[arg(long, default_value = "profiles/shopbot-prs-atelier.toml")]
+        profile: PathBuf,
+        /// Origine travail X en coordonnées machine (mm).
+        #[arg(long, default_value_t = 10.0)]
+        work_x: f64,
+        /// Origine travail Y en coordonnées machine (mm).
+        #[arg(long, default_value_t = 10.0)]
+        work_y: f64,
+        /// Surface de référence Z simulée (`auto` reprend celle déclarée dans le `.sbp`).
+        #[arg(long, value_enum, default_value_t = sim::CliZSurface::Auto)]
+        z_surface: sim::CliZSurface,
+        /// Surcharge d'avance coupe (%) appliquée pendant la simulation (`20..=150`).
+        #[arg(long, default_value_t = 100)]
+        r#override: u16,
+        /// Déclenche une pause opérateur confirmée à l'indice d'événement donné.
+        #[arg(long)]
+        pause_at: Option<usize>,
+        /// Effectue un jog manuel pendant la pause (teste le verrou de ré-entrée SafeZ -> XY -> Z).
+        #[arg(long)]
+        jog_during_pause: bool,
+        /// Panne déterministe à injecter dans `FakeV2xxController`.
+        #[arg(long, value_enum, default_value_t = sim::CliFault::None)]
+        inject_fault: sim::CliFault,
+        /// Indice d'événement où la panne est injectée.
+        #[arg(long, default_value_t = 20)]
+        fault_at: usize,
+        /// Chemin optionnel pour écrire le journal NDJSON durable (`M6`) et tester la reprise.
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -537,5 +586,35 @@ fn main() -> ExitCode {
                 json,
             } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
         },
+        Command::Sim {
+            action:
+                SimCommand::Run {
+                    sbp,
+                    profile,
+                    work_x,
+                    work_y,
+                    z_surface,
+                    r#override,
+                    pause_at,
+                    jog_during_pause,
+                    inject_fault,
+                    fault_at,
+                    journal,
+                    json,
+                },
+        } => sim::run_sim(&sim::SimRunOptions {
+            sbp_path: sbp,
+            profile_path: profile,
+            work_x_mm: work_x,
+            work_y_mm: work_y,
+            z_surface,
+            override_pct: r#override,
+            pause_at_step: pause_at,
+            jog_during_pause,
+            inject_fault,
+            fault_at_step: fault_at,
+            journal_path: journal,
+            json,
+        }),
     }
 }

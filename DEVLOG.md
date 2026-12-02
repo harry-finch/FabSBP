@@ -254,3 +254,37 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun essai réel sur le contrôleur V2xx ou `SpindleControl` exécuté par l’agent (`R-005` reste `en-cours` en attente de la manipulation opérateur demain matin via `A-017`).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — Validation `M6`/`M7`, spécification complète (`M8`–`M17` + `R-030` 3D) et livraison hors ligne `M8` (`R-010`)
+
+### Entrées
+
+- Validation utilisateur des spécifications `M8`–`M17` et `R-030` (`M9.4` prévisualisation 3D), ajout des idées `R-028` (palette `⌘K`) et `R-029` (origines travail mémorisées + futur fin de course Z), validation utilisateur de `M6` (`A-015`) et `M7` (`A-016`), et accord explicite pour développer `M8` (`R-010`) hors ligne (`LEVEL 0`) en attendant la réouverture du labo pour `M4.1`.
+
+### Choix
+
+- **Clôture `M6` (`R-007`) et `M7` (`R-008`)** : passés à `livree` avec actions `A-015` et `A-016` clôturées.
+- **Générateur de flux de pas V2xx (`crates/fabsbp-protocol/src/stepgen.rs`)** :
+  - Encodeur DDA Bresenham 3D déterministe pour linéaires (`M2`/`M3`/`J2`/`J3`) et discrétisation d’arcs `CG` à erreur cumulée nulle (`±0 pas`), encodés en blocs `192 B` / `1024 B` avec somme de contrôle `SUM mod 256` et opcodes courts `0x6x` haute vitesse.
+  - Garde critique découverte en testant `tr9.sbp` (2 944 événements, 72 arcs) : `pack_stream_into_blocks` ne coupe jamais un opcode multi-octets (`74 00`, `40 ..`, `6x ..`) sur une frontière de bloc `191/1023 B` et ré-émet l’en-tête `0x40` actif en tête de bloc de continuation pour garantir un décodage exact lors des vidages intermédiaires du tampon circulaire 8 emplacements.
+- **Prévol translaté & butées logicielles (`crates/fabsbp-daemon/src/preflight.rs`)** :
+  - `check_machine_target_soft_limits` bloquant tout mouvement hors enveloppe `[0, 600] × [0, 1200]` mm (et Z si référencé), avec avertissement explicite si un axe n’est pas encore référencé.
+  - `evaluate_preflight` vérifiant `work_origin_machine_mm + plan.bounds_mm`, la cohérence `StockTop`/`Spoilboard` et la tolérance de pénétration martyr.
+- **Moteur d’exécution `M8` (`crates/fabsbp-daemon/src/engine.rs`)** :
+  - `SimulationEngine` assemblant `FakeV2xxController`, `FakeSpindleModbus`, `AppendJournal`, `JobTimeline`/`RuntimeEtaSnapshot` et les 5 domaines d’état : prévol, streaming `ACK6` vs confirmation `ST50`, `Feed override` coupe seule, `PauseConfirmed`, `ManualIntervention` avec verrouillage de reprise directe après jog en pause, `prepare_reentry` (`SafeZ → XY → Z`), `abort_job`, injection de pannes (`Disconnect`, `IN4` Stop, `Checksum`) avec invalidation physique et génération de `RecoveryPlan` depuis le journal sur disque.
+- **Harnais CLI supervisé (`crates/fabsbp-cli/src/sim.rs`)** : sous-commande `fabsbp sim run` couvrant exécution nominale, override, pause/jog/ré-entrée, refus hors plateau et injection de pannes + plan de reprise.
+
+### Vérification
+
+- `cargo fmt --all -- --check` : conforme.
+- `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **33/33 verts** (incluant `stepgen` `±0 pas`, prévol `-X`/`+X`/`Spoilboard`, exécution complète de `trophee.sbp`, `tr9.sbp` 72 arcs, `contour-1.sbp` avec panne USB et `IN4` Stop).
+- Exécutions CLI `fabsbp sim run` vérifiées sur `trophee.sbp` (`1 525` blocs, `14 850 tr/min`, pause/jog/ré-entrée), `tr9.sbp --work-x 50` (refus `+17,15 mm` hors plateau) et `contour-1.sbp --inject-fault disconnect` (`Faulted` → `GuidedRecovery` ligne 35).
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+- Autorité matérielle maintenue à `LEVEL 0 — OFFLINE ONLY`.
+
+### Non fait
+
+- Aucun accès matériel USB exécuté (`M4.1` / `R-005` reste `en-cours` en attente de la réouverture du labo ; `M4.2` reste obligatoire avant tout essai `M10`/`M11`).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.
