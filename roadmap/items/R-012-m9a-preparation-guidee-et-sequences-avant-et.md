@@ -14,7 +14,8 @@ Supprimer les oublis coûteux avant et après usinage (oubli de la platine Z, ma
 
 ## Inclus
 
-- Modèle et exécution sur faux matériel des séquences structurées **avant tâche** (référencement XY si requis, origine travail XY, référence Z + choix `Dessus du brut` / `Plateau / martyr`, vérification outil/bridage/aspiration, confirmations opérateur) et **après tâche** (arrêt broche, remontée `SafeZ`, stationnement parcage, arrêt aspiration).
+- Modèle et exécution sur faux matériel des séquences structurées **avant tâche** (référencement XY si requis, origine travail XY, référence Z + choix `Dessus du brut` / `Plateau / martyr`, allumage aspiration `StartDustExtraction`, vérification outil/bridage, confirmations opérateur), **changement d’outil** (`tool_change_position_mm` + `tool_change_actions` : arrêt broche → dégagement Z → déplacement vers la zone d’accès clés → confirmation opérateur → double palpage Z sans toucher `X0/Y0`) et **après tâche** (arrêt broche, remontée `SafeZ` ou dégagement vers le futur fin de course Z haut lorsque `z_has_switch = true`, stationnement parcage, arrêt aspiration).
+- Option de dégagement post-palpage Z (`post_probe_retract` : `SafeZ` par défaut, ou montée jusqu’au fin de course Z haut `TopLimitSwitch` uniquement quand `z_has_switch = true` dans le profil).
 - Parcours pas-à-pas dans le poste de conduite accompagné de schémas explicites (`fab-technical-diagram` : origine XY, Z dessus brut vs martyr, pose et retrait de la platine Z `3,2 mm`).
 - Couplage strict à `MachineState` : une étape « Z0 prêt » ou « XY référencé » ne peut jamais être validée tant que le démon ne confirme pas la confiance correspondante ; un changement d’outil invalide automatiquement l’étape Z0 seule sans effacer l’origine XY.
 - Éditeur visuel simple pour activer/réordonner les étapes structurées autorisées dans le profil (avec niveau d’autorité requis affiché sur chaque étape) et journalisation de chaque transition dans `fabsbp-journal`.

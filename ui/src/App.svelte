@@ -17,16 +17,36 @@
   import ManualZeroPanel from './components/ManualZeroPanel.svelte';
   import WorkspaceScenarios from './components/WorkspaceScenarios.svelte';
   import TechnicalDiagram, { type DiagramKind } from './components/TechnicalDiagram.svelte';
+  import { onMount } from 'svelte';
   import { BookOpen, FlaskConical, RotateCcw } from '@lucide/svelte';
   import { ui } from './lib/ui.svelte';
   import { t } from './lib/i18n.svelte';
   import { tip } from './lib/tip';
   import { mock, type ScenarioId } from './lib/mockMachine.svelte';
+  import { daemon } from './lib/daemonClient.svelte';
 
   const scenarios: ScenarioId[] = ['empty', 'profile', 'setup', 'running', 'paused', 'recovery', 'alarm'];
   const diagramKinds: DiagramKind[] = ['axes', 'xy_origin', 'z_reference', 'z_plate'];
 
   let openDiagram = $state<DiagramKind | null>(null);
+
+  onMount(() => daemon.startPolling());
+
+  const daemonStatusLabel = $derived.by(() => {
+    if (!daemon.isTauri) return 'Navigateur (maquette)';
+    if (daemon.linkState === 'connected' && daemon.daemonPid !== null) {
+      return `Démon #${daemon.daemonPid} · IPC v${daemon.snapshot?.protocol_version ?? 1}`;
+    }
+    if (daemon.linkState === 'connecting') return 'Connexion démon…';
+    return 'Démon hors ligne';
+  });
+
+  const machineLinkLabel = $derived.by(() => {
+    if (!daemon.isTauri) return 'V2xx : simulation';
+    const v2 = daemon.v2xxOnline ? 'En ligne' : 'Hors ligne';
+    const sp = daemon.spindleOnline ? 'OK' : 'Hors ligne';
+    return `V2xx : ${v2} · COM7 : ${sp}`;
+  });
 
   const activeAlerts = $derived.by(() => {
     const list: { code: string; severity: 'error' | 'warning' | 'info'; message: string }[] = [];
@@ -69,7 +89,13 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} onblur={() => mock.stopJogOnBlur()} />
+<svelte:window
+  onkeydown={onKeydown}
+  onblur={() => {
+    mock.stopJogOnBlur();
+    void daemon.notifyWindowBlur();
+  }}
+/>
 
 <div class="app">
   <AppBar />
@@ -196,6 +222,10 @@
                 <dt>{t('panels.expertInputs')}</dt><dd>{mock.situation === 'alarm' ? 'IN4=OPEN' : 'IN1=0 IN2=1 IN3=1 IN4=1'}</dd>
                 <dt>{t('panels.expertOutputs')}</dt><dd>OUT1={mock.spindleRunning ? '1' : '0'} OUT{mock.dustOutputPin}={mock.dustActive ? '1' : '0'}</dd>
                 <dt>{t('panels.expertJournal')}</dt><dd>E001890 · L1942</dd>
+                {#if daemon.snapshot}
+                  <dt>Démon IPC</dt><dd>PID {daemon.snapshot.daemon_pid} · {daemon.snapshot.transport_name}</dd>
+                  <dt>Arrêts blur</dt><dd>{daemon.snapshot.blur_stop_count} · HB {daemon.snapshot.heartbeat_count}</dd>
+                {/if}
               </dl>
             </div>
           {/if}
@@ -206,8 +236,17 @@
 
   <StatusBar state={mock.situation === 'alarm' ? 'failed' : 'ready'} version="fabsbp-sbp-0.2">
     <span class="sep"></span>
+    <span>{daemonStatusLabel}</span>
+    <span class="sep"></span>
+    <span>{machineLinkLabel}</span>
+    <span class="sep"></span>
     <span>{t('status.authority')}</span>
     {#snippet right()}
+      {#if daemon.isTauri && daemon.linkState === 'disconnected'}
+        <button class="btn sm" type="button" onclick={() => void daemon.refresh()}>
+          Reconnecter démon
+        </button>
+      {/if}
       <span>{t('status.profile')}</span>
     {/snippet}
   </StatusBar>

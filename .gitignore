@@ -2,6 +2,7 @@
 target/
 node_modules/
 dist/
+ui/src-tauri/gen/
 branding/illustrations/*.png
 branding/illustrations/*-source.txt
 

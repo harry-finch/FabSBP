@@ -2,10 +2,10 @@
 id: R-011
 titre: "M9.1 — Socle Tauri/Svelte 5, démon isolé et système de design Fab"
 resume: "Encapsuler dans Tauri v2 la maquette Svelte 5 validée en M7B et la relier par socket Unix NDJSON au processus fabsbp-daemon lancé automatiquement."
-statut: specifiee
+statut: a-tester
 jalon: M9
 cree: 2026-11-29
-maj: 2026-12-01
+maj: 2026-12-02
 livree:
 ---
 ## But

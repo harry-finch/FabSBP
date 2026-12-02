@@ -2,14 +2,18 @@
 //! strict preflight / soft limits, and deterministic `M8` execution engine.
 
 pub mod engine;
+#[cfg(unix)]
+pub mod ipc_unix;
 pub mod preflight;
 
 use fabsbp_core::{
-    ControllerState, ExecutionState, HardwareAuthorityLevel, JobSetupState, MachineState,
-    ProgramState,
+    ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
+    MachineState, ProgramState,
 };
+use fabsbp_protocol::live_readonly::{list_shopbot_usb_devices, ShopBotUsbRole};
 use fabsbp_protocol::{ControllerTransport, OfflineNullTransport};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use thiserror::Error;
 
 /// Current version of the local NDJSON IPC contract (`ADR-0001`).
@@ -24,14 +28,22 @@ pub enum DaemonError {
     UnsupportedProtocolVersion { received: u32, expected: u32 },
     #[error("action refusée au niveau d'autorité matérielle {active:?}")]
     AuthorityDenied { active: HardwareAuthorityLevel },
+    #[error("erreur canal IPC local : {0}")]
+    Ipc(String),
 }
 
 /// Complete, read-only state snapshot emitted by `fabsbp-daemon` to clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     pub protocol_version: u32,
+    pub daemon_pid: u32,
+    pub uptime_ms: u64,
     pub authority: HardwareAuthorityLevel,
     pub transport_name: String,
+    pub v2xx_usb_present: bool,
+    pub spindle_usb_present: bool,
+    pub blur_stop_count: u64,
+    pub heartbeat_count: u64,
     pub program_state: ProgramState,
     pub controller_state: ControllerState,
     pub machine_state: MachineState,
@@ -54,6 +66,8 @@ pub enum DaemonRequest {
     Ping,
     GetSnapshot,
     ClientHeartbeat,
+    WindowBlurStopJog,
+    ShutdownIfIdle,
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -62,10 +76,17 @@ pub enum DaemonRequest {
 pub enum DaemonResponse {
     Pong {
         protocol_version: u32,
+        daemon_pid: u32,
         authority: HardwareAuthorityLevel,
     },
     Snapshot(Box<DaemonSnapshot>),
     HeartbeatAck,
+    JogStoppedOnBlur {
+        blur_stop_count: u64,
+    },
+    ShutdownAck {
+        accepted: bool,
+    },
     Error {
         code: String,
         message: String,
@@ -74,8 +95,11 @@ pub enum DaemonResponse {
 
 /// In-memory isolated daemon core holding the five state domains.
 pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
+    started_at: Instant,
     authority: HardwareAuthorityLevel,
     transport: T,
+    blur_stop_count: u64,
+    heartbeat_count: u64,
     program_state: ProgramState,
     controller_state: ControllerState,
     machine_state: MachineState,
@@ -104,8 +128,11 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     pub fn with_transport(requested_authority: HardwareAuthorityLevel, transport: T) -> Self {
         let capped = requested_authority.min(transport.max_authority());
         Self {
+            started_at: Instant::now(),
             authority: capped,
             transport,
+            blur_stop_count: 0,
+            heartbeat_count: 0,
             program_state: fabsbp_sbp::initial_program_state(),
             controller_state: ControllerState::default(),
             machine_state: MachineState::default(),
@@ -119,12 +146,44 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         self.authority
     }
 
+    /// Returns `true` when no job is actively executing and the daemon may shut down cleanly.
+    pub fn is_idle_for_shutdown(&self) -> bool {
+        !matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::Running
+                | ExecutionLifecycle::PauseRequested
+                | ExecutionLifecycle::ResumePreparation
+        )
+    }
+
     /// Builds a consistent snapshot of all five separated state domains.
+    ///
+    /// Performs only passive `LEVEL 0` USB presence enumeration (never opens any device
+    /// and never blocks or fails when the ShopBot is powered off or unplugged).
     pub fn snapshot(&self) -> DaemonSnapshot {
+        let (v2xx_usb_present, spindle_usb_present) = list_shopbot_usb_devices()
+            .map(|devs| {
+                let v2xx = devs
+                    .iter()
+                    .any(|d| d.role == ShopBotUsbRole::V2xxController);
+                let spindle = devs
+                    .iter()
+                    .any(|d| d.role == ShopBotUsbRole::SpindleControl);
+                (v2xx, spindle)
+            })
+            .unwrap_or((false, false));
+
+        let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
+            daemon_pid: std::process::id(),
+            uptime_ms,
             authority: self.authority,
             transport_name: self.transport.transport_name().to_string(),
+            v2xx_usb_present,
+            spindle_usb_present,
+            blur_stop_count: self.blur_stop_count,
+            heartbeat_count: self.heartbeat_count,
             program_state: self.program_state.clone(),
             controller_state: self.controller_state.clone(),
             machine_state: self.machine_state.clone(),
@@ -135,7 +194,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
 
     /// Handles a typed IPC request envelope deterministically.
     pub fn handle_request(
-        &self,
+        &mut self,
         envelope: &DaemonRequestEnvelope,
     ) -> Result<DaemonResponse, DaemonError> {
         if envelope.protocol_version != IPC_PROTOCOL_VERSION {
@@ -154,10 +213,23 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         let response = match envelope.payload {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 protocol_version: IPC_PROTOCOL_VERSION,
+                daemon_pid: std::process::id(),
                 authority: self.authority,
             },
             DaemonRequest::GetSnapshot => DaemonResponse::Snapshot(Box::new(self.snapshot())),
-            DaemonRequest::ClientHeartbeat => DaemonResponse::HeartbeatAck,
+            DaemonRequest::ClientHeartbeat => {
+                self.heartbeat_count = self.heartbeat_count.saturating_add(1);
+                DaemonResponse::HeartbeatAck
+            }
+            DaemonRequest::WindowBlurStopJog => {
+                self.blur_stop_count = self.blur_stop_count.saturating_add(1);
+                DaemonResponse::JogStoppedOnBlur {
+                    blur_stop_count: self.blur_stop_count,
+                }
+            }
+            DaemonRequest::ShutdownIfIdle => DaemonResponse::ShutdownAck {
+                accepted: self.is_idle_for_shutdown(),
+            },
         };
         Ok(response)
     }
@@ -169,7 +241,7 @@ mod tests {
 
     #[test]
     fn offline_daemon_caps_authority_and_roundtrips_ipc_snapshot() {
-        let daemon = MachineDaemon::with_transport(
+        let mut daemon = MachineDaemon::with_transport(
             HardwareAuthorityLevel::Level8ControlledCutting,
             OfflineNullTransport,
         );
@@ -193,7 +265,7 @@ mod tests {
 
     #[test]
     fn daemon_rejects_mismatched_ipc_protocol_version() {
-        let daemon = MachineDaemon::new_offline();
+        let mut daemon = MachineDaemon::new_offline();
         let req = DaemonRequestEnvelope {
             protocol_version: 99,
             request_id: 2,
@@ -207,6 +279,87 @@ mod tests {
                 expected: IPC_PROTOCOL_VERSION
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_daemon_survives_client_disconnect_and_serves_reconnected_ui() {
+        use crate::ipc_unix::{ping_unix_daemon, send_unix_request, serve_unix_socket};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock = std::env::temp_dir().join(format!("fabsbp-test-{nanos}.sock"));
+        let daemon = Arc::new(Mutex::new(MachineDaemon::new_offline()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let srv_sock = sock.clone();
+        let srv_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = serve_unix_socket(&srv_sock, &daemon, &srv_stop);
+        });
+
+        // Wait until Unix socket is listening.
+        for _ in 0..40 {
+            if ping_unix_daemon(&sock).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Client 1 (simulated UI before crash) sends WindowBlurStopJog and disconnects.
+        let blur_resp = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 10,
+                payload: DaemonRequest::WindowBlurStopJog,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            blur_resp,
+            DaemonResponse::JogStoppedOnBlur { blur_stop_count: 1 }
+        );
+
+        // Client 2 (restarted UI) reconnects and sees the exact surviving daemon state.
+        let snap_resp = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 11,
+                payload: DaemonRequest::GetSnapshot,
+            },
+        )
+        .unwrap();
+        match snap_resp {
+            DaemonResponse::Snapshot(snap) => {
+                assert_eq!(snap.blur_stop_count, 1);
+                assert_eq!(snap.daemon_pid, std::process::id());
+                assert_eq!(snap.authority, HardwareAuthorityLevel::Level0OfflineOnly);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Clean idle shutdown via IPC.
+        let bye = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 12,
+                payload: DaemonRequest::ShutdownIfIdle,
+            },
+        )
+        .unwrap();
+        assert_eq!(bye, DaemonResponse::ShutdownAck { accepted: true });
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock);
     }
 
     fn load_workshop_profile() -> fabsbp_profile::MachineProfile {

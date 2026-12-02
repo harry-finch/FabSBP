@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capacités minimales FabSBP M9.1 — IPC Tauri vers le client Unix fabsbp-daemon",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

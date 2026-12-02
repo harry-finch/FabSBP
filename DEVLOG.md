@@ -288,3 +288,37 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Aucun accès matériel USB exécuté (`M4.1` / `R-005` reste `en-cours` en attente de la réouverture du labo ; `M4.2` reste obligatoire avant tout essai `M10`/`M11`).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9.1` (`R-011`) : socle bureau Tauri v2, binaire `fabsbp-daemon` isolé et IPC Unix NDJSON
+
+### Entrées
+
+- Validation utilisateur de `M8` (`R-010` livré et poussé à `472ef46`), enrichissement de `R-012` (`M9A`) avec `post_probe_retract` (fin de course Z haut) et la séquence `tool_change_actions`, et feu vert pour développer `M9.1` (`R-011`) hors ligne.
+
+### Choix
+
+- **Binaire autonome `fabsbp-daemon` + IPC Unix `0600` (`ADR-0001`)** :
+  - Ajout de `crates/fabsbp-daemon/src/ipc_unix.rs` (serveur & client NDJSON sur socket Unix utilisateur `0600`, sans port TCP, résistant aux déconnexions/redémarrages clients) et du binaire `crates/fabsbp-daemon/src/main.rs`.
+  - Enrichissement de `DaemonSnapshot` avec `daemon_pid`, `uptime_ms`, présence USB passive non bloquante (`v2xx_usb_present`, `spindle_usb_present` via `list_shopbot_usb_devices` `LEVEL 0`), `blur_stop_count` et `heartbeat_count`, ainsi que les requêtes `WindowBlurStopJog` et `ShutdownIfIdle`.
+- **Application bureau Tauri v2 (`ui/src-tauri/`)** :
+  - Exclusion explicite de `ui/src-tauri` dans le `Cargo.toml` racine (`exclude = ["ui/src-tauri"]`) afin que le workspace cœur reste 100 % sans dépendance GUI (`cargo tree --workspace` vérifié), avec `resolver = "3"` (`rust-version = "1.88"`) résolvant Tauri `2.11.6` sans `unsafe`.
+  - Lancement automatique et détaché de `fabsbp-daemon` au démarrage (ou rattachement s’il tourne déjà sur le socket Unix) ; pont de commandes Tauri typées (`daemon_ping`, `daemon_snapshot`, `daemon_heartbeat`, `daemon_window_blur`, `daemon_shutdown_if_idle`), capacités minimales `capabilities/default.json`, CSP stricte et génération des icônes bureau `.icns`/`.ico`/PNG depuis `ui/public/logo.svg`.
+- **Client IPC Svelte 5 non bloquant (`ui/src/lib/daemonClient.svelte.ts`)** :
+  - Détection propre Tauri v2 vs mode navigateur (`npm run dev`), sondage non bloquant du démon, affichage dans la barre d’état (`Démon #<PID> · IPC v1`, `V2xx : En ligne/Hors ligne · COM7 : OK/Hors ligne`, bouton `Reconnecter démon` si besoin), et relais de `window.blur` vers `daemon_window_blur`.
+
+### Vérification
+
+- `cargo fmt --all -- --check` : conforme.
+- `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **34/34 verts** (incluant `unix_socket_daemon_survives_client_disconnect_and_serves_reconnected_ui`).
+- `cargo tree --workspace --depth 1` : zéro dépendance graphique/Tauri dans les 7 crates cœur/démon.
+- `cd ui/src-tauri && cargo clippy --all-targets -- -D warnings && cargo build` : OK (`tauri 2.11.6`, 0 avertissement).
+- `cd ui && npm run check && npm run build` : **0 erreur, 0 avertissement** Svelte/a11y, build en 1,01 s.
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+
+### Non fait
+
+- Vérification visuelle interactive dans la fenêtre native macOS (`A-019` en attente de l’utilisateur).
+- Branchement des actions de conduite `M8` (chargement `.sbp` disque, simulation live, diagnostics) réservé à `M9.2` (`R-024`).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

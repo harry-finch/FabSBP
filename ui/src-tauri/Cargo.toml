@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "fabsbp-desktop"
+version = "0.1.0-alpha.0"
+description = "FabSBP — application bureau Tauri v2 (client léger IPC isolé du démon fabsbp-daemon)"
+authors = ["FabSBP Contributors"]
+license = "MIT OR Apache-2.0"
+edition = "2021"
+rust-version = "1.88"
+
+[lib]
+name = "fabsbp_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+fabsbp-daemon = { path = "../../crates/fabsbp-daemon" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+
+[lints.rust]
+unsafe_code = "forbid"
