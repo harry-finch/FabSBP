@@ -92,6 +92,22 @@
     return null;
   }
 
+  function stepButtonLabel(step: WorkflowStepDto): string {
+    switch (step.action_kind) {
+      case 'confirm_tool_and_fixtures':
+      case 'operator_confirmation':
+        return 'Confirmer';
+      case 'verify_homing_xy':
+        return 'Référencer XY';
+      case 'verify_xy_origin':
+        return 'Valider X0/Y0';
+      case 'establish_z_reference':
+        return 'Palper Z';
+      default:
+        return 'Exécuter';
+    }
+  }
+
   function runStep(step: WorkflowStepDto, e: MouseEvent) {
     e.stopPropagation();
     if (daemon.isTauri) {
@@ -169,7 +185,7 @@
             class="btn sm primary"
             onclick={(e) => runStep(headlineStep, e)}
           >
-            Exécuter
+            {stepButtonLabel(headlineStep)}
           </button>
           <span class="chev" aria-hidden="true">
             {#if expanded}<ChevronUp size={14} />{:else}<ChevronDown size={14} />{/if}
@@ -208,7 +224,7 @@
                     </button>
                   {/if}
                   <button type="button" class="btn sm primary" onclick={(e) => runStep(step, e)}>
-                    Exécuter
+                    {stepButtonLabel(step)}
                   </button>
                 </div>
               </li>
