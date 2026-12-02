@@ -85,7 +85,7 @@
     } else {
       draft.workshop.z_plate = null;
       if (draft.workflow.default_z_method === 'motorized_z_plate') {
-        draft.workflow.default_z_method = 'manual_paper_touch';
+        draft.workflow.default_z_method = 'manual_shim_or_paper';
       }
     }
   }
@@ -467,10 +467,10 @@
         <button
           type="button"
           class="tile"
-          class:selected={draft.workflow.default_z_method === 'manual_paper_touch'}
-          onclick={() => setDefaultZMethod('manual_paper_touch')}
+          class:selected={draft.workflow.default_z_method === 'manual_shim_or_paper'}
+          onclick={() => setDefaultZMethod('manual_shim_or_paper')}
         >
-          <strong>Effleurement papier / manuel</strong>
+          <strong>Effleurement papier / cale</strong>
           <span>Sans platine motorisée</span>
         </button>
       </div>

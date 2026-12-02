@@ -13,6 +13,8 @@ import type {
   ProfileDocumentDto,
   ProfileSummaryDto,
   ProfileValidationDto,
+  WorkflowSequenceKind,
+  WorkflowSnapshotDto,
 } from './profileTypes';
 
 export interface PreviewSegmentDto {
@@ -120,6 +122,7 @@ export interface DaemonSnapshotDto {
   active_profile_placeholder_count: number;
   active_job_override: JobSetupOverrideDto | null;
   resolved_requirements: JobSetupRequirementsDto;
+  workflow: WorkflowSnapshotDto;
   controller_state: {
     connection: string;
     firmware_version: string | null;
@@ -397,6 +400,22 @@ class DaemonClientStore {
 
   async setJobOverride(jobOverride: JobSetupOverrideDto | null): Promise<DaemonSnapshotDto> {
     return await this.sendAction({ kind: 'set_job_override', job_override: jobOverride });
+  }
+
+  async runWorkflowStep(sequence: WorkflowSequenceKind, stepIndex: number): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({
+      kind: 'run_workflow_step',
+      sequence,
+      step_index: stepIndex,
+    });
+  }
+
+  async runPostJobSequence(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'run_post_job_sequence' });
+  }
+
+  async triggerToolChange(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'trigger_tool_change' });
   }
 }
 

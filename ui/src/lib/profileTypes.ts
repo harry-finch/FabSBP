@@ -2,10 +2,12 @@
 // `crates/fabsbp-daemon/src/profile_store.rs` (`M9.3` / `R-025`).
 
 export type ZSurface = 'stock_top' | 'spoilboard';
-export type ZMethod = 'motorized_z_plate' | 'manual_paper_touch' | 'manual_jog_set';
+export type ZMethod = 'motorized_z_plate' | 'manual_shim_or_paper';
+export type PostProbeRetract = 'safe_z' | 'top_limit_switch';
 export type SpindleKind = 'vfd' | 'relay_router' | 'manual_router';
 export type DustMode = 'manual' | 'output_relay' | 'input_feedback' | 'relay_with_feedback';
 export type AxisName = 'X' | 'Y' | 'Z';
+export type WorkflowSequenceKind = 'pre_job' | 'tool_change' | 'post_job';
 
 export type MeasuredValueDto<T> =
   | { status: 'confirmed'; value: T }
@@ -33,7 +35,43 @@ export type WorkflowActionDto =
   | { action: 'start_spindle_vfd' }
   | { action: 'stop_spindle_vfd' }
   | { action: 'safe_retract_z' }
-  | { action: 'move_to_park' };
+  | { action: 'retract_z_to_top_switch' }
+  | { action: 'move_to_park' }
+  | { action: 'move_to_tool_change_position' };
+
+export type WorkflowStepStatusDto =
+  | { state: 'pending' }
+  | { state: 'satisfied' }
+  | { state: 'blocked'; reason: string }
+  | { state: 'invalidated'; reason: string };
+
+export interface WorkflowStepDto {
+  index: number;
+  action_kind: string;
+  title: string;
+  detail: string;
+  required_authority: string;
+  diagram_kind: 'axes' | 'xy_origin' | 'z_reference' | 'z_plate' | null;
+  status: WorkflowStepStatusDto;
+  executed_at_ms: number | null;
+}
+
+export interface WorkflowLogEntryDto {
+  timestamp_ms: number;
+  sequence: string;
+  step_index: number | null;
+  action: string;
+  detail: string;
+}
+
+export interface WorkflowSnapshotDto {
+  pre_job_steps: WorkflowStepDto[];
+  tool_change_steps: WorkflowStepDto[];
+  post_job_steps: WorkflowStepDto[];
+  pre_job_ready: boolean;
+  post_probe_retract: PostProbeRetract;
+  recent_log: WorkflowLogEntryDto[];
+}
 
 export interface ZPlateConfigDto {
   enabled: boolean;
@@ -97,6 +135,7 @@ export interface MachineProfileDto {
     z_plate: ZPlateConfigDto | null;
     dust_extraction: DustExtractionConfigDto;
     park_position_mm: { x: number; y: number; z: number } | null;
+    tool_change_position_mm: { x: number; y: number; z: number } | null;
     fixed_stops: FixedStopDto[];
   };
   workflow: {
@@ -105,7 +144,9 @@ export interface MachineProfileDto {
     default_xy_origin: XyOriginStrategyDto;
     default_z_surface: ZSurface;
     default_z_method: ZMethod;
+    post_probe_retract: PostProbeRetract;
     pre_job_actions: WorkflowActionDto[];
+    tool_change_actions: WorkflowActionDto[];
     post_job_actions: WorkflowActionDto[];
   };
 }
@@ -247,7 +288,8 @@ export function createStarterProfile(id = 'nouvelle-shopbot', name = 'ShopBot PR
         input_pin: null,
         spinup_delay_seconds: 3,
       },
-      park_position_mm: null,
+      park_position_mm: { x: 300, y: 1100, z: 120 },
+      tool_change_position_mm: { x: 300, y: 80, z: 120 },
       fixed_stops: [],
     },
     workflow: {
@@ -256,13 +298,28 @@ export function createStarterProfile(id = 'nouvelle-shopbot', name = 'ShopBot PR
       default_xy_origin: { kind: 'stock_front_left' },
       default_z_surface: 'spoilboard',
       default_z_method: 'motorized_z_plate',
+      post_probe_retract: 'safe_z',
       pre_job_actions: [
         { action: 'verify_homing_xy' },
         { action: 'verify_xy_origin' },
         { action: 'establish_z_reference', method: 'motorized_z_plate' },
         { action: 'confirm_tool_and_fixtures' },
+        { action: 'start_dust_extraction' },
       ],
-      post_job_actions: [{ action: 'safe_retract_z' }, { action: 'stop_spindle_vfd' }],
+      tool_change_actions: [
+        { action: 'stop_spindle_vfd' },
+        { action: 'safe_retract_z' },
+        { action: 'move_to_tool_change_position' },
+        { action: 'operator_confirmation', prompt: 'Changer la fraise, serrer la pince et poser la platine Z (3,2 mm)' },
+        { action: 'establish_z_reference', method: 'motorized_z_plate' },
+        { action: 'confirm_tool_and_fixtures' },
+      ],
+      post_job_actions: [
+        { action: 'stop_spindle_vfd' },
+        { action: 'safe_retract_z' },
+        { action: 'move_to_park' },
+        { action: 'stop_dust_extraction' },
+      ],
     },
   };
 }
@@ -333,6 +390,22 @@ export function validateProfileOfflineFallback(p: MachineProfileDto): ProfileVal
     });
   }
 
+  const allActions = [
+    ...p.workflow.pre_job_actions,
+    ...p.workflow.tool_change_actions,
+    ...p.workflow.post_job_actions,
+  ];
+  const usesTopZ =
+    p.workflow.post_probe_retract === 'top_limit_switch' ||
+    allActions.some((a) => a.action === 'retract_z_to_top_switch');
+  if (usesTopZ && !p.workshop.homing.z_has_switch) {
+    errors.push({
+      code: 'PROF-010',
+      field: 'workflow.post_probe_retract',
+      message: 'la remontée jusqu’au fin de course Z haut exige un capteur Z (Capteur Z haut activé)',
+    });
+  }
+
   if (p.lifecycle.stage === 'software_validated' || p.lifecycle.stage === 'physically_validated') {
     if (placeholder_fields.length > 0) {
       errors.push({
@@ -354,4 +427,43 @@ export function validateProfileOfflineFallback(p: MachineProfileDto): ProfileVal
   }
 
   return { is_valid: errors.length === 0, errors, placeholder_fields };
+}
+
+export interface WorkflowActionCatalogItem {
+  id: string;
+  label: string;
+  authorityBadge: 'L0' | 'L5' | 'L7';
+  build: () => WorkflowActionDto;
+}
+
+export const WORKFLOW_ACTION_CATALOG: WorkflowActionCatalogItem[] = [
+  { id: 'verify_homing_xy', label: 'Référencement machine XY', authorityBadge: 'L0', build: () => ({ action: 'verify_homing_xy' }) },
+  { id: 'verify_xy_origin', label: 'Vérifier origine travail X0 / Y0', authorityBadge: 'L0', build: () => ({ action: 'verify_xy_origin' }) },
+  { id: 'establish_z_reference', label: 'Palpage Z (platine Z)', authorityBadge: 'L5', build: () => ({ action: 'establish_z_reference', method: 'motorized_z_plate' }) },
+  { id: 'confirm_tool_and_fixtures', label: 'Vérifier fraise, pince & bridage', authorityBadge: 'L0', build: () => ({ action: 'confirm_tool_and_fixtures' }) },
+  { id: 'operator_confirmation', label: 'Confirmation opérateur', authorityBadge: 'L0', build: () => ({ action: 'operator_confirmation', prompt: 'Vérifier la zone de coupe avant de poursuivre' }) },
+  { id: 'start_dust_extraction', label: 'Allumer l’aspiration', authorityBadge: 'L7', build: () => ({ action: 'start_dust_extraction' }) },
+  { id: 'stop_dust_extraction', label: 'Arrêter l’aspiration', authorityBadge: 'L7', build: () => ({ action: 'stop_dust_extraction' }) },
+  { id: 'stop_spindle_vfd', label: 'Arrêter la broche VFD', authorityBadge: 'L7', build: () => ({ action: 'stop_spindle_vfd' }) },
+  { id: 'safe_retract_z', label: 'Remonter Z (SafeZ)', authorityBadge: 'L5', build: () => ({ action: 'safe_retract_z' }) },
+  { id: 'retract_z_to_top_switch', label: 'Remonter Z au fin de course haut', authorityBadge: 'L5', build: () => ({ action: 'retract_z_to_top_switch' }) },
+  { id: 'move_to_tool_change_position', label: 'Aller en position changement d’outil', authorityBadge: 'L5', build: () => ({ action: 'move_to_tool_change_position' }) },
+  { id: 'move_to_park', label: 'Déplacer en position de parcage', authorityBadge: 'L5', build: () => ({ action: 'move_to_park' }) },
+];
+
+export function describeWorkflowActionShort(action: WorkflowActionDto): { label: string; authorityBadge: 'L0' | 'L5' | 'L7' } {
+  const found = WORKFLOW_ACTION_CATALOG.find((item) => item.id === action.action);
+  if (action.action === 'operator_confirmation') {
+    return { label: `Confirmation : ${action.prompt}`, authorityBadge: 'L0' };
+  }
+  return found
+    ? { label: found.label, authorityBadge: found.authorityBadge }
+    : { label: action.action, authorityBadge: 'L0' };
+}
+
+export function authorityShortBadge(raw: string): string {
+  if (raw.includes('Level0') || raw === 'level0_offline_only') return 'L0';
+  if (raw.includes('Level5') || raw === 'level5_manual_motion') return 'L5';
+  if (raw.includes('Level7') || raw === 'level7_spindle_output_control') return 'L7';
+  return raw.slice(0, 6);
 }

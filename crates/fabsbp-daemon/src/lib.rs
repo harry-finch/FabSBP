@@ -8,6 +8,7 @@ pub mod preflight;
 pub mod preview;
 pub mod profile_store;
 pub mod sim_bridge;
+pub mod workflow;
 
 use crate::engine::EngineTelemetry;
 use crate::preflight::PreflightReport;
@@ -17,6 +18,7 @@ use crate::profile_store::{
     SaveProfileOutcome,
 };
 use crate::sim_bridge::SimSession;
+use crate::workflow::{WorkflowSequenceKind, WorkflowSnapshotDto};
 use fabsbp_core::{
     ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
     MachineState, ProgramState, ZEstablishmentMethod, ZReferenceSurface,
@@ -69,6 +71,7 @@ pub struct DaemonSnapshot {
     pub active_profile_placeholder_count: usize,
     pub active_job_override: Option<JobSetupOverride>,
     pub resolved_requirements: JobSetupRequirements,
+    pub workflow: WorkflowSnapshotDto,
     pub program_state: ProgramState,
     pub controller_state: ControllerState,
     pub machine_state: MachineState,
@@ -158,6 +161,12 @@ pub enum DaemonRequest {
     SetJobOverride {
         job_override: Option<JobSetupOverride>,
     },
+    RunWorkflowStep {
+        sequence: WorkflowSequenceKind,
+        step_index: usize,
+    },
+    RunPostJobSequence,
+    TriggerToolChange,
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -313,6 +322,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             active_profile_placeholder_count: active_validation.placeholder_fields.len(),
             active_job_override: self.sim.active_job_override.clone(),
             resolved_requirements: self.sim.resolved_requirements(),
+            workflow: self.sim.workflow_snapshot(),
             program_state: tel.program_state.clone(),
             controller_state: tel.controller_state.clone(),
             machine_state: tel.machine_state.clone(),
@@ -473,9 +483,16 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::SimSetFeedOverride { pct } => self.sim.set_feed_override(*pct)?,
             DaemonRequest::SimToggleDust { active } => {
                 self.sim.dust_active = *active;
+                self.sim.refresh_preflight();
             }
             DaemonRequest::SimInjectFault { fault } => self.sim.inject_fault(fault)?,
             DaemonRequest::SimResetFault => self.sim.reset_fault(),
+            DaemonRequest::RunWorkflowStep {
+                sequence,
+                step_index,
+            } => self.sim.run_workflow_step(*sequence, *step_index)?,
+            DaemonRequest::RunPostJobSequence => self.sim.run_post_job_sequence()?,
+            DaemonRequest::TriggerToolChange => self.sim.trigger_tool_change()?,
             _ => {}
         }
         Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
@@ -967,6 +984,13 @@ mod tests {
             .handle_request(&DaemonRequestEnvelope {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 request_id: 5,
+                payload: DaemonRequest::SimToggleDust { active: true },
+            })
+            .unwrap();
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 6,
                 payload: DaemonRequest::SimStartJob,
             })
             .unwrap();
@@ -1237,5 +1261,148 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn m9a_guided_pre_job_tool_change_invalidation_and_post_job_park_logged() {
+        let mut daemon = MachineDaemon::new_offline();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tr9_path = root.join("tests/fixtures/sbp/atelier/tr9.sbp");
+
+        // 1. Load tr9.sbp (Spoilboard). Start MUST be refused until all pre-job steps pass.
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::LoadSbpFile {
+                    path: tr9_path.to_string_lossy().into_owned(),
+                },
+            })
+            .expect("load tr9");
+        assert!(
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 2,
+                    payload: DaemonRequest::SimStartJob,
+                })
+                .is_err(),
+            "start must be blocked while pre-job steps are incomplete"
+        );
+
+        // 2. Run every pre-job step in order (including StartDustExtraction), plus valid origin (10, 10).
+        let pre_count = daemon.snapshot().workflow.pre_job_steps.len();
+        assert!(pre_count >= 5);
+        for idx in 0..pre_count {
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 10 + idx as u64,
+                    payload: DaemonRequest::RunWorkflowStep {
+                        sequence: WorkflowSequenceKind::PreJob,
+                        step_index: idx,
+                    },
+                })
+                .expect("pre-job step succeeds");
+            if idx == 1 {
+                daemon
+                    .handle_request(&DaemonRequestEnvelope {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        request_id: 100,
+                        payload: DaemonRequest::SimSetWorkOrigin {
+                            x_mm: 10.0,
+                            y_mm: 10.0,
+                        },
+                    })
+                    .unwrap();
+            }
+        }
+        let ready_snap = daemon.snapshot();
+        assert!(ready_snap.workflow.pre_job_ready);
+        assert!(ready_snap.dust_active);
+
+        // 3. Trigger tool change -> MUST invalidate Z0 ONLY while preserving XY trust!
+        let DaemonResponse::Snapshot(after_tc) = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 30,
+                payload: DaemonRequest::TriggerToolChange,
+            })
+            .expect("trigger tool change")
+        else {
+            panic!("expected Snapshot");
+        };
+        assert!(!after_tc.workflow.pre_job_ready);
+        assert_eq!(
+            after_tc.machine_state.xy_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+        assert!(matches!(
+            after_tc.machine_state.z_reference_trust,
+            fabsbp_core::TrustLevel::Invalidated { .. }
+        ));
+        assert!(after_tc.workflow.pre_job_steps.iter().any(|s| {
+            s.action_kind == "establish_z_reference"
+                && matches!(
+                    s.status,
+                    crate::workflow::WorkflowStepStatus::Invalidated { .. }
+                )
+        }));
+
+        // 4. Execute tool-change sequence -> moves to tool-change position, re-probes Z0, confirms tool!
+        let tc_count = after_tc.workflow.tool_change_steps.len();
+        for idx in 0..tc_count {
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 40 + idx as u64,
+                    payload: DaemonRequest::RunWorkflowStep {
+                        sequence: WorkflowSequenceKind::ToolChange,
+                        step_index: idx,
+                    },
+                })
+                .expect("tool-change step succeeds");
+        }
+        let after_tc_done = daemon.snapshot();
+        assert!(after_tc_done.workflow.pre_job_ready);
+        assert_eq!(
+            after_tc_done.machine_state.z_reference_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+
+        // 5. Execute post-job sequence in order (spindle stop -> SafeZ -> MoveToPark -> dust off).
+        let DaemonResponse::Snapshot(after_post) = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 60,
+                payload: DaemonRequest::RunPostJobSequence,
+            })
+            .expect("run post-job sequence")
+        else {
+            panic!("expected Snapshot");
+        };
+        assert!(!after_post.dust_active);
+        assert!(after_post
+            .workflow
+            .post_job_steps
+            .iter()
+            .all(|s| matches!(s.status, crate::workflow::WorkflowStepStatus::Satisfied)));
+        let park = crate::workflow::effective_park_position(daemon.sim.engine.profile());
+        let final_pose = daemon.sim.engine.current_machine_pose_mm();
+        assert!((final_pose.x - park.x).abs() < 0.2);
+        assert!((final_pose.y - park.y).abs() < 0.2);
+
+        // 6. Verify timestamped workflow + tool-change entries were persisted in the durable journal!
+        let replay =
+            fabsbp_journal::load_journal(&daemon.sim.journal_path).expect("replay journal");
+        assert!(replay.entries.iter().any(|e| matches!(
+            e.kind,
+            fabsbp_journal::JournalRecordKind::ToolChangeInvalidatedZ { .. }
+        )));
+        assert!(replay
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind, fabsbp_journal::JournalRecordKind::WorkflowStepExecuted { ref sequence, .. } if sequence == "post_job")));
     }
 }

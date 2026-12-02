@@ -8,18 +8,26 @@ use crate::profile_store::{
     build_profile_document, default_profiles_dir, list_profiles, load_profile_document,
     save_profile_to_dir, ProfileDocumentDto, ProfileSummaryDto, SaveProfileOutcome,
 };
+use crate::workflow::{
+    action_kind_str, effective_park_position, effective_tool_change_position, WorkflowSequenceKind,
+    WorkflowSnapshotDto, WorkflowStepStatus, WorkflowTracker,
+};
 use crate::DaemonError;
-use fabsbp_core::{Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
+use fabsbp_core::{ExecutionLifecycle, Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
 use fabsbp_journal::{FailureClass, RecoveryPlan};
 use fabsbp_profile::{
-    parse_profile_toml, DustExtractionConfig, DustExtractionMode, HomingConfig, JobSetupOverride,
-    JobSetupRequirements, MachineCapabilities, MachineProfile, MeasuredValue, MotionLimitsMmMin,
-    ProfileLifecycle, SpindleConfig, SpindleKind, WorkflowPolicy, WorkingEnvelopeMm, WorkshopSetup,
+    default_tool_change_actions, parse_profile_toml, DustExtractionConfig, DustExtractionMode,
+    HomingConfig, JobSetupOverride, JobSetupRequirements, MachineCapabilities, MachineProfile,
+    MeasuredValue, MotionLimitsMmMin, PostProbeRetract, ProfileLifecycle, SpindleConfig,
+    SpindleKind, WorkflowAction, WorkflowPolicy, WorkingEnvelopeMm, WorkshopSetup,
     XyOriginStrategy, ZPlateConfig, PROFILE_FORMAT_VERSION,
 };
 use fabsbp_protocol::fake::InjectedFault;
 use fabsbp_sbp::compile_sbp;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Active offline simulation session owned by `MachineDaemon` (`LEVEL 0 — OFFLINE ONLY`).
 pub struct SimSession {
@@ -27,6 +35,7 @@ pub struct SimSession {
     pub profiles_dir: PathBuf,
     pub active_profile_path: PathBuf,
     pub active_job_override: Option<JobSetupOverride>,
+    pub workflow: WorkflowTracker,
     pub preview: Option<JobPreviewDto>,
     pub last_preflight: Option<PreflightReport>,
     pub last_recovery_plan: Option<RecoveryPlan>,
@@ -43,13 +52,17 @@ impl SimSession {
     /// Creates a simulation session anchored to an explicit profiles directory (useful in tests).
     pub fn with_profiles_dir(profiles_dir: PathBuf) -> Self {
         let (profile, active_profile_path) = load_default_workshop_profile(&profiles_dir);
-        let journal_path =
-            std::env::temp_dir().join(format!("fabsbp-daemon-job-{}.ndjson", std::process::id()));
+        let session_seq = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let journal_path = std::env::temp_dir().join(format!(
+            "fabsbp-daemon-job-{}-{session_seq}.ndjson",
+            std::process::id()
+        ));
         Self {
             engine: SimulationEngine::new(profile),
             profiles_dir,
             active_profile_path,
             active_job_override: None,
+            workflow: WorkflowTracker::default(),
             preview: None,
             last_preflight: None,
             last_recovery_plan: None,
@@ -87,6 +100,7 @@ impl SimSession {
         }
         self.active_profile_path = path;
         self.active_job_override = None;
+        self.workflow.reset_all_steps();
         self.engine.set_profile(doc.profile.clone());
         self.refresh_preflight();
         Ok(doc)
@@ -103,6 +117,7 @@ impl SimSession {
         if let SaveProfileOutcome::Saved(ref doc) = outcome {
             if activate || doc.profile.id == self.engine.profile().id {
                 self.active_profile_path = PathBuf::from(&doc.path);
+                self.workflow.reset_all_steps();
                 self.engine.set_profile(doc.profile.clone());
                 self.refresh_preflight();
             }
@@ -157,10 +172,244 @@ impl SimSession {
         Ok(preview)
     }
 
+    /// Evaluates the live state of pre-job, tool-change, and post-job structured sequences (`M9A`).
+    #[must_use]
+    pub fn workflow_snapshot(&self) -> WorkflowSnapshotDto {
+        let tel = self.engine.telemetry();
+        let req = self.resolved_requirements();
+        let declared_z = self.preview.as_ref().and_then(|p| p.declared_z_surface);
+        let spindle_running = tel.lifecycle == ExecutionLifecycle::Running
+            || tel.spindle_rpm_confirmed.unwrap_or(0) > 0;
+        self.workflow.snapshot(
+            self.engine.profile(),
+            &req,
+            &tel.machine_state,
+            declared_z,
+            self.dust_active,
+            spindle_running,
+        )
+    }
+
+    /// Triggers a simulated tool change: invalidates Z0 and tool confirmation while preserving XY.
+    pub fn trigger_tool_change(&mut self) -> Result<(), DaemonError> {
+        self.engine
+            .trigger_tool_change()
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.workflow
+            .reset_sequence(WorkflowSequenceKind::ToolChange);
+        let ts = self.engine.clock_ms();
+        self.workflow.record_event(
+            "invalidation",
+            "tool_change_triggered",
+            "Changement d’outil déclenché : Z0 invalidé, confiance XY conservée",
+            ts,
+        );
+        self.refresh_preflight();
+        Ok(())
+    }
+
+    /// Executes one step of a structured workshop sequence on the offline `FakeV2xxController`.
+    pub fn run_workflow_step(
+        &mut self,
+        sequence: WorkflowSequenceKind,
+        step_index: usize,
+    ) -> Result<(), DaemonError> {
+        let profile = self.engine.profile().clone();
+        let actions = match sequence {
+            WorkflowSequenceKind::PreJob => &profile.workflow.pre_job_actions,
+            WorkflowSequenceKind::ToolChange => &profile.workflow.tool_change_actions,
+            WorkflowSequenceKind::PostJob => &profile.workflow.post_job_actions,
+        };
+        let action = actions.get(step_index).cloned().ok_or_else(|| {
+            DaemonError::Ipc(format!(
+                "étape #{step_index} absente dans la séquence {}",
+                sequence.as_str()
+            ))
+        })?;
+
+        let detail = self.execute_single_workflow_action(&profile, &action)?;
+        let kind = action_kind_str(&action);
+        let ts = self
+            .engine
+            .log_workflow_step(sequence.as_str(), step_index, kind, &detail);
+        self.workflow
+            .record_step(sequence, step_index, kind, detail, ts);
+        self.refresh_preflight();
+        Ok(())
+    }
+
+    /// Executes the entire post-job sequence in deterministic order (spindle stop -> Z retract -> park -> dust off).
+    pub fn run_post_job_sequence(&mut self) -> Result<(), DaemonError> {
+        let count = self.engine.profile().workflow.post_job_actions.len();
+        self.workflow.reset_sequence(WorkflowSequenceKind::PostJob);
+        for idx in 0..count {
+            self.run_workflow_step(WorkflowSequenceKind::PostJob, idx)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_single_workflow_action(
+        &mut self,
+        profile: &MachineProfile,
+        action: &WorkflowAction,
+    ) -> Result<String, DaemonError> {
+        let req = self.resolved_requirements();
+        let target_z_surface = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.declared_z_surface)
+            .unwrap_or(req.required_z_surface);
+
+        match action {
+            WorkflowAction::VerifyHomingXy => {
+                self.engine.simulate_machine_homing_xy();
+                Ok("Référencement XY (IN2/IN3) simulé".to_owned())
+            }
+            WorkflowAction::VerifyXyOrigin => {
+                let pose = self.engine.current_machine_pose_mm();
+                self.engine.set_work_origin_xy(Point3Mm {
+                    x: pose.x,
+                    y: pose.y,
+                    z: 0.0,
+                });
+                Ok(format!(
+                    "Origine XY validée en machine ({:.1}, {:.1}) mm sans déplacer la fraise",
+                    pose.x, pose.y
+                ))
+            }
+            WorkflowAction::EstablishZReference { method } => {
+                if *method == ZEstablishmentMethod::MotorizedZPlate
+                    && !profile.workshop.z_plate.as_ref().is_some_and(|p| p.enabled)
+                {
+                    return Err(DaemonError::Ipc(
+                        "palpage Z refusé : platine Z absente ou désactivée".to_owned(),
+                    ));
+                }
+                self.engine.set_z_reference(target_z_surface, *method);
+                let retract_z = match profile.workflow.post_probe_retract {
+                    PostProbeRetract::SafeZ => self
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.declared_safe_z_mm)
+                        .unwrap_or(25.0),
+                    PostProbeRetract::TopLimitSwitch => {
+                        if !profile.workshop.homing.z_has_switch {
+                            return Err(DaemonError::Ipc(
+                                "remontée fin de course Z haut impossible sans capteur Z"
+                                    .to_owned(),
+                            ));
+                        }
+                        profile.capabilities.envelope_mm.z_travel_mm.value()
+                    }
+                };
+                let cur = self.engine.current_machine_pose_mm();
+                let _ = self.engine.move_to_machine_pose(Point3Mm {
+                    x: cur.x,
+                    y: cur.y,
+                    z: retract_z.min(profile.capabilities.envelope_mm.z_travel_mm.value()),
+                });
+                Ok(format!(
+                    "Z0 établi ({target_z_surface:?}, {method:?}) puis remontée Z={retract_z:.1} mm"
+                ))
+            }
+            WorkflowAction::ConfirmToolAndFixtures => {
+                self.engine.confirm_tool_and_fixture();
+                Ok("Fraise, pince, bridage et retrait platine Z confirmés".to_owned())
+            }
+            WorkflowAction::OperatorConfirmation { prompt } => {
+                Ok(format!("Confirmé par l’opérateur : {prompt}"))
+            }
+            WorkflowAction::StartDustExtraction => {
+                self.dust_active = true;
+                let pin = profile
+                    .workshop
+                    .dust_extraction
+                    .output_pin
+                    .as_ref()
+                    .map_or(5, MeasuredValue::value);
+                Ok(format!("Aspiration activée (OUT{pin}, simulation)"))
+            }
+            WorkflowAction::StopDustExtraction => {
+                self.dust_active = false;
+                Ok("Aspiration arrêtée (simulation)".to_owned())
+            }
+            WorkflowAction::StartSpindleVfd => {
+                Ok("Broche VFD prête au démarrage (simulation)".to_owned())
+            }
+            WorkflowAction::StopSpindleVfd => {
+                self.engine.stop_spindle_simulated();
+                Ok("Broche VFD arrêtée et confirmée (0 tr/min)".to_owned())
+            }
+            WorkflowAction::SafeRetractZ => {
+                let safe_z = self
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.declared_safe_z_mm)
+                    .unwrap_or(30.0)
+                    .max(30.0)
+                    .min(profile.capabilities.envelope_mm.z_travel_mm.value());
+                let cur = self.engine.current_machine_pose_mm();
+                self.engine
+                    .move_to_machine_pose(Point3Mm { z: safe_z, ..cur })
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                Ok(format!("Dégagement Z de sécurité à Z={safe_z:.1} mm"))
+            }
+            WorkflowAction::RetractZToTopSwitch => {
+                if !profile.workshop.homing.z_has_switch {
+                    return Err(DaemonError::Ipc(
+                        "remontée fin de course Z haut refusée : aucun capteur Z configuré"
+                            .to_owned(),
+                    ));
+                }
+                let top_z = profile.capabilities.envelope_mm.z_travel_mm.value();
+                let cur = self.engine.current_machine_pose_mm();
+                self.engine
+                    .move_to_machine_pose(Point3Mm { z: top_z, ..cur })
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                Ok(format!(
+                    "Remontée au fin de course Z haut (Z={top_z:.1} mm)"
+                ))
+            }
+            WorkflowAction::MoveToPark => {
+                let park = effective_park_position(profile);
+                self.engine
+                    .move_to_machine_pose(park)
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                Ok(format!(
+                    "Stationnement parcage en X={:.1}, Y={:.1}, Z={:.1} mm",
+                    park.x, park.y, park.z
+                ))
+            }
+            WorkflowAction::MoveToToolChangePosition => {
+                let tc = effective_tool_change_position(profile);
+                self.engine
+                    .move_to_machine_pose(tc)
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                Ok(format!(
+                    "Position changement d’outil atteinte en X={:.1}, Y={:.1}, Z={:.1} mm",
+                    tc.x, tc.y, tc.z
+                ))
+            }
+        }
+    }
+
     pub fn refresh_preflight(&mut self) {
         self.engine
             .refresh_setup_state(self.active_job_override.as_ref());
-        if let Ok(rep) = self.engine.run_preflight(self.active_job_override.as_ref()) {
+        if let Ok(mut rep) = self.engine.run_preflight(self.active_job_override.as_ref()) {
+            let wf = self.workflow_snapshot();
+            if !wf.pre_job_ready {
+                for step in &wf.pre_job_steps {
+                    if !matches!(step.status, WorkflowStepStatus::Satisfied) {
+                        let msg = format!("Préparation avant tâche incomplète : {}", step.title);
+                        if !rep.blockers.contains(&msg) {
+                            rep.blockers.push(msg);
+                        }
+                    }
+                }
+                rep.passed = rep.blockers.is_empty();
+            }
             self.last_preflight = Some(rep);
         }
     }
@@ -191,6 +440,19 @@ impl SimSession {
 
     pub fn start_job(&mut self) -> Result<(), DaemonError> {
         self.last_recovery_plan = None;
+        let wf = self.workflow_snapshot();
+        if !wf.pre_job_ready {
+            let missing: Vec<String> = wf
+                .pre_job_steps
+                .iter()
+                .filter(|s| !matches!(s.status, WorkflowStepStatus::Satisfied))
+                .map(|s| s.title.clone())
+                .collect();
+            return Err(DaemonError::Ipc(format!(
+                "séquence avant tâche incomplète : {}",
+                missing.join(" ; ")
+            )));
+        }
         self.engine
             .start_job(self.active_job_override.as_ref())
             .map_err(|e| DaemonError::Ipc(e.to_string()))
@@ -377,7 +639,16 @@ fn fallback_workshop_profile() -> MachineProfile {
                 input_pin: None,
                 spinup_delay_seconds: 3,
             },
-            park_position_mm: None,
+            park_position_mm: Some(Point3Mm {
+                x: 300.0,
+                y: 1100.0,
+                z: 120.0,
+            }),
+            tool_change_position_mm: Some(Point3Mm {
+                x: 300.0,
+                y: 80.0,
+                z: 120.0,
+            }),
             fixed_stops: Vec::new(),
         },
         workflow: WorkflowPolicy {
@@ -386,8 +657,23 @@ fn fallback_workshop_profile() -> MachineProfile {
             default_xy_origin: XyOriginStrategy::StockFrontLeft,
             default_z_surface: ZReferenceSurface::Spoilboard,
             default_z_method: ZEstablishmentMethod::MotorizedZPlate,
-            pre_job_actions: Vec::new(),
-            post_job_actions: Vec::new(),
+            post_probe_retract: PostProbeRetract::SafeZ,
+            pre_job_actions: vec![
+                WorkflowAction::VerifyHomingXy,
+                WorkflowAction::VerifyXyOrigin,
+                WorkflowAction::EstablishZReference {
+                    method: ZEstablishmentMethod::MotorizedZPlate,
+                },
+                WorkflowAction::ConfirmToolAndFixtures,
+                WorkflowAction::StartDustExtraction,
+            ],
+            tool_change_actions: default_tool_change_actions(),
+            post_job_actions: vec![
+                WorkflowAction::StopSpindleVfd,
+                WorkflowAction::SafeRetractZ,
+                WorkflowAction::MoveToPark,
+                WorkflowAction::StopDustExtraction,
+            ],
         },
     }
 }

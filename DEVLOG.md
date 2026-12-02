@@ -416,3 +416,38 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 - Test interactif `M9.3` par l’utilisateur dans l’app bureau macOS (`A-022`).
 - Routines atelier guidées (`R-012` / `M9A`) et essais réels atelier (`M4.1`+).
 - Aucun `git push` effectué sans accord explicite de l’utilisateur.
+
+
+## 2026-12-02 — `M9A` (`R-012`) : routines atelier guidées (avant tâche, changement d’outil, fin de tâche) et éditeur structuré
+
+### Entrées
+
+- Validation utilisateur de `M9.3` (`R-025` passé à `livree`, clôture `A-022`, terminologie « Réglages temporaires » et défauts atelier Plateau/platine/aspiration poussés à `4e61dc2`) et accord explicite pour enchaîner sur `M9A` (`R-012`).
+
+### Choix
+
+- **Extension typée du profil (`crates/fabsbp-profile`)** :
+  - Ajout de `PostProbeRetract` (`safe_z` par défaut ou `top_limit_switch`), `tool_change_position_mm`, `WorkflowAction::RetractZToTopSwitch`, `WorkflowAction::MoveToToolChangePosition` et `tool_change_actions` (zéro script OpenSBP arbitraire).
+  - Règles de validation **`PROF-010`** (refus de `TopLimitSwitch` / `RetractZToTopSwitch` tant que `homing.z_has_switch = false`) et **`PROF-011`** (vérification que `park_position_mm` et `tool_change_position_mm` restent dans l’enveloppe utile `600 × 1200 × 152,4 mm`).
+  - Mise à jour de [profiles/shopbot-prs-atelier.toml](profiles/shopbot-prs-atelier.toml) (`rev 5`) avec positions parcage (`300, 1100, 120`), changement d’outil (`300, 80, 120`), allumage aspiration avant tâche, séquence changement d’outil et fin de tâche complète.
+- **Moteur de routines & journalisation durable (`crates/fabsbp-journal`, `crates/fabsbp-daemon`)** :
+  - Ajout de `JournalRecordKind::WorkflowStepExecuted` et `JournalRecordKind::ToolChangeInvalidatedZ` dans `fabsbp-journal`, avec chemin de journal isolé par session (`NEXT_SESSION_ID`).
+  - Nouveau module `crates/fabsbp-daemon/src/workflow.rs` (`WorkflowTracker`, `WorkflowSnapshotDto`) couplant strictement l’état de chaque étape (`Pending`, `Satisfied`, `Blocked`, `Invalidated`) à `MachineState` (jamais de case cochée aveuglément) ; nouveaux endpoints IPC `RunWorkflowStep`, `RunPostJobSequence`, `TriggerToolChange` ; blocage de `SimStartJob` si la séquence avant tâche n’est pas intégralement satisfaite.
+- **Interface opérateur & éditeur visuel (`ui/src/`)** :
+  - Nouveau composant [WorkflowChecklist.svelte](ui/src/components/WorkflowChecklist.svelte) intégré au poste de conduite (`App.svelte`) avec 3 onglets (`Avant tâche`, `Outil`, `Fin`), bouton `Déclarer un changement d’outil (invalide Z0 seul)`, bouton `Exécuter toute la séquence fin de tâche`, accès direct aux schémas vectoriels `TechnicalDiagram` et journal horodaté dépliable.
+  - Éditeur visuel structuré dans [ProfileManager.svelte](ui/src/components/ProfileManager.svelte) (réordonnancement `↑`/`↓`, ajout parmi les seules actions typées autorisées avec badge d’autorité `L0`/`L5`/`L7`, choix `Remontée après palpage Z` et coordonnées parcage / changement d’outil).
+
+### Vérification
+
+- `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` : 0 avertissement.
+- `cargo test --workspace` : **40/40 verts** (dont `m9a_guided_pre_job_tool_change_invalidation_and_post_job_park_logged` et `rejects_top_z_switch_retract_without_z_switch_and_accepts_when_z_switch_installed`).
+- `cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml` : `rev 5`, **OK**.
+- `cargo check --manifest-path ui/src-tauri/Cargo.toml` & `cargo build -p fabsbp-daemon --bin fabsbp-daemon` : **OK**.
+- `cd ui && npm run check && npm run build` : **0 erreur, 0 avertissement**, build en 1,16 s.
+- `fabboard roadmap tidy && fabboard roadmap render && fabboard roadmap lint && fabboard doctor .` : conformes.
+
+### Non fait
+
+- Test interactif `M9A` par l’utilisateur dans l’app bureau macOS (`A-023`).
+- Essais réels sur contrôleur ShopBot (`M4.1` / `A-017` et suite `M4.2`–`M17`).
+- Aucun `git push` effectué sans accord explicite de l’utilisateur.

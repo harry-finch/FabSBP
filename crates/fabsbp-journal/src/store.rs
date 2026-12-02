@@ -190,7 +190,9 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
             JournalRecordKind::PauseRequested
             | JournalRecordKind::Aborted
             | JournalRecordKind::ControllerLost
-            | JournalRecordKind::FeedOverrideChanged(_) => {}
+            | JournalRecordKind::FeedOverrideChanged(_)
+            | JournalRecordKind::WorkflowStepExecuted { .. }
+            | JournalRecordKind::ToolChangeInvalidatedZ { .. } => {}
         }
         entries.push(entry);
     }

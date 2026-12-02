@@ -193,9 +193,23 @@ pub struct WorkshopSetup {
     pub homing: HomingConfig,
     pub z_plate: Option<ZPlateConfig>,
     pub dust_extraction: DustExtractionConfig,
+    #[serde(default)]
     pub park_position_mm: Option<Point3Mm>,
     #[serde(default)]
+    pub tool_change_position_mm: Option<Point3Mm>,
+    #[serde(default)]
     pub fixed_stops: Vec<FixedStop>,
+}
+
+/// Retract behavior immediately after a Z touch-off probe completes (`M9A` / `R-012`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostProbeRetract {
+    /// Retract to a safe clearance height above the probed surface (default when no Z switch exists).
+    #[default]
+    SafeZ,
+    /// Climb all the way up to the top Z limit switch (allowed only when `homing.z_has_switch = true`).
+    TopLimitSwitch,
 }
 
 /// How XY work origin is intended to be registered.
@@ -221,7 +235,9 @@ pub enum WorkflowAction {
     StartSpindleVfd,
     StopSpindleVfd,
     SafeRetractZ,
+    RetractZToTopSwitch,
     MoveToPark,
+    MoveToToolChangePosition,
 }
 
 impl WorkflowAction {
@@ -232,15 +248,33 @@ impl WorkflowAction {
             | Self::VerifyXyOrigin
             | Self::ConfirmToolAndFixtures
             | Self::OperatorConfirmation { .. } => HardwareAuthorityLevel::Level0OfflineOnly,
-            Self::EstablishZReference { .. } | Self::SafeRetractZ | Self::MoveToPark => {
-                HardwareAuthorityLevel::Level5ManualMotion
-            }
+            Self::EstablishZReference { .. }
+            | Self::SafeRetractZ
+            | Self::RetractZToTopSwitch
+            | Self::MoveToPark
+            | Self::MoveToToolChangePosition => HardwareAuthorityLevel::Level5ManualMotion,
             Self::StartDustExtraction
             | Self::StopDustExtraction
             | Self::StartSpindleVfd
             | Self::StopSpindleVfd => HardwareAuthorityLevel::Level7SpindleOutputControl,
         }
     }
+}
+
+/// Default structured tool-change sequence (`M9A` / `R-012`).
+pub fn default_tool_change_actions() -> Vec<WorkflowAction> {
+    vec![
+        WorkflowAction::StopSpindleVfd,
+        WorkflowAction::SafeRetractZ,
+        WorkflowAction::MoveToToolChangePosition,
+        WorkflowAction::OperatorConfirmation {
+            prompt: "Changer la fraise, serrer la pince et préparer le palpage Z".to_owned(),
+        },
+        WorkflowAction::EstablishZReference {
+            method: ZEstablishmentMethod::MotorizedZPlate,
+        },
+        WorkflowAction::ConfirmToolAndFixtures,
+    ]
 }
 
 /// Guided setup and structured workflow policy stored on the profile.
@@ -252,7 +286,11 @@ pub struct WorkflowPolicy {
     pub default_z_surface: ZReferenceSurface,
     pub default_z_method: ZEstablishmentMethod,
     #[serde(default)]
+    pub post_probe_retract: PostProbeRetract,
+    #[serde(default)]
     pub pre_job_actions: Vec<WorkflowAction>,
+    #[serde(default = "default_tool_change_actions")]
+    pub tool_change_actions: Vec<WorkflowAction>,
     #[serde(default)]
     pub post_job_actions: Vec<WorkflowAction>,
 }
@@ -406,5 +444,23 @@ mod tests {
         assert!(!report.is_valid());
         assert!(report.errors.iter().any(|e| e.code == "PROF-003"));
         assert!(report.errors.iter().any(|e| e.code == "PROF-006"));
+    }
+
+    #[test]
+    fn rejects_top_z_switch_retract_without_z_switch_and_accepts_when_z_switch_installed() {
+        let mut profile = parse_profile_toml(ATELIER_TOML).expect("parse");
+        profile.workflow.post_probe_retract = PostProbeRetract::TopLimitSwitch;
+        assert!(!profile.workshop.homing.z_has_switch);
+        let denied = validate_profile(&profile);
+        assert!(!denied.is_valid());
+        assert!(denied.errors.iter().any(|e| e.code == "PROF-010"));
+
+        profile.workshop.homing.z_has_switch = true;
+        let allowed = validate_profile(&profile);
+        assert!(
+            allowed.is_valid(),
+            "unexpected errors: {:?}",
+            allowed.errors
+        );
     }
 }

@@ -4,6 +4,8 @@
   import { onMount } from 'svelte';
   import {
     AlertTriangle,
+    ArrowDown,
+    ArrowUp,
     CheckCircle2,
     FileCode2,
     Plus,
@@ -11,23 +13,28 @@
     Save,
     ShieldCheck,
     SlidersHorizontal,
+    Trash2,
   } from '@lucide/svelte';
   import ProfileWizardModal from './ProfileWizardModal.svelte';
   import { daemon } from '../lib/daemonClient.svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { ui } from '../lib/ui.svelte';
   import {
+    WORKFLOW_ACTION_CATALOG,
     createStarterProfile,
+    describeWorkflowActionShort,
     lifecycleLabelFr,
     validateProfileOfflineFallback,
     type DustMode,
     type JobSetupOverrideDto,
     type MachineProfileDto,
     type MeasuredValueDto,
+    type PostProbeRetract,
     type ProfileDocumentDto,
     type ProfileSummaryDto,
     type ProfileValidationDto,
     type SpindleKind,
+    type WorkflowSequenceKind,
     type ZMethod,
     type ZSurface,
   } from '../lib/profileTypes';
@@ -242,6 +249,55 @@
 
   const hasOverride = $derived(mock.activeJobOverride !== null);
   const dustPins = [5, 6, 7, 8, 9, 10, 11, 12];
+
+  // Éditeur visuel des séquences structurées M9A (zéro script OpenSBP arbitraire).
+  let routineTab = $state<WorkflowSequenceKind>('pre_job');
+  let addActionId = $state('start_dust_extraction');
+
+  function getRoutineList(seq: WorkflowSequenceKind) {
+    if (seq === 'pre_job') return edited.workflow.pre_job_actions;
+    if (seq === 'tool_change') return edited.workflow.tool_change_actions;
+    return edited.workflow.post_job_actions;
+  }
+
+  function setRoutineList(seq: WorkflowSequenceKind, next: MachineProfileDto['workflow']['pre_job_actions']) {
+    if (seq === 'pre_job') edited.workflow.pre_job_actions = next;
+    else if (seq === 'tool_change') edited.workflow.tool_change_actions = next;
+    else edited.workflow.post_job_actions = next;
+    void revalidateNow();
+  }
+
+  function moveRoutineStep(seq: WorkflowSequenceKind, idx: number, dir: -1 | 1) {
+    const list = [...getRoutineList(seq)];
+    const target = idx + dir;
+    if (target < 0 || target >= list.length) return;
+    const [item] = list.splice(idx, 1);
+    list.splice(target, 0, item);
+    setRoutineList(seq, list);
+  }
+
+  function removeRoutineStep(seq: WorkflowSequenceKind, idx: number) {
+    const list = [...getRoutineList(seq)];
+    list.splice(idx, 1);
+    setRoutineList(seq, list);
+  }
+
+  function addRoutineStep(seq: WorkflowSequenceKind) {
+    const item = WORKFLOW_ACTION_CATALOG.find((c) => c.id === addActionId);
+    if (!item) return;
+    setRoutineList(seq, [...getRoutineList(seq), item.build()]);
+  }
+
+  function updatePositionField(kind: 'park' | 'tool_change', axis: 'x' | 'y' | 'z', val: number) {
+    const cur =
+      kind === 'park'
+        ? (edited.workshop.park_position_mm ?? { x: 300, y: 1100, z: 120 })
+        : (edited.workshop.tool_change_position_mm ?? { x: 300, y: 80, z: 120 });
+    const next = { ...cur, [axis]: val };
+    if (kind === 'park') edited.workshop.park_position_mm = next;
+    else edited.workshop.tool_change_position_mm = next;
+    void revalidateNow();
+  }
 </script>
 
 <div class="pm-stage">
@@ -739,14 +795,104 @@
                 }}
               >
                 <option value="motorized_z_plate">Platine Z motorisée</option>
-                <option value="manual_paper_touch">Papier / manuel</option>
-                <option value="manual_jog_set">Jog manuel</option>
+                <option value="manual_shim_or_paper">Cale ou papier (manuel)</option>
               </select>
             </label>
           </div>
         </div>
       </section>
     </div>
+
+    <!-- Éditeur visuel des routines structurées M9A (avant tâche · changement d'outil · fin de tâche) -->
+    <section class="box">
+      <div class="ov-head">
+        <div>
+          <h3>Routines atelier & dégagements (palpage Z · changement d’outil · parcage)</h3>
+          <p class="sub">
+            Actions structurées typées uniquement (jamais de script OpenSBP arbitraire), avec niveau d’autorité
+            requis affiché sur chaque étape.
+          </p>
+        </div>
+        <label class="row-field retract-sel">
+          <span>Remontée après palpage Z</span>
+          <select
+            class="input"
+            value={edited.workflow.post_probe_retract}
+            onchange={(e) => {
+              edited.workflow.post_probe_retract = e.currentTarget.value as PostProbeRetract;
+              void revalidateNow();
+            }}
+          >
+            <option value="safe_z">Hauteur SafeZ</option>
+            <option value="top_limit_switch">Fin de course Z haut (exige capteur Z)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid2">
+        <div class="pos-card">
+          <strong>Position changement d’outil (mm)</strong>
+          <div class="pos-inputs">
+            <label>X <input class="input sm-num tabular" type="number" step="10" value={edited.workshop.tool_change_position_mm?.x ?? 300} oninput={(e) => updatePositionField('tool_change', 'x', Number(e.currentTarget.value))} /></label>
+            <label>Y <input class="input sm-num tabular" type="number" step="10" value={edited.workshop.tool_change_position_mm?.y ?? 80} oninput={(e) => updatePositionField('tool_change', 'y', Number(e.currentTarget.value))} /></label>
+            <label>Z <input class="input sm-num tabular" type="number" step="5" value={edited.workshop.tool_change_position_mm?.z ?? 120} oninput={(e) => updatePositionField('tool_change', 'z', Number(e.currentTarget.value))} /></label>
+          </div>
+        </div>
+        <div class="pos-card">
+          <strong>Position parcage fin de tâche (mm)</strong>
+          <div class="pos-inputs">
+            <label>X <input class="input sm-num tabular" type="number" step="10" value={edited.workshop.park_position_mm?.x ?? 300} oninput={(e) => updatePositionField('park', 'x', Number(e.currentTarget.value))} /></label>
+            <label>Y <input class="input sm-num tabular" type="number" step="10" value={edited.workshop.park_position_mm?.y ?? 1100} oninput={(e) => updatePositionField('park', 'y', Number(e.currentTarget.value))} /></label>
+            <label>Z <input class="input sm-num tabular" type="number" step="5" value={edited.workshop.park_position_mm?.z ?? 120} oninput={(e) => updatePositionField('park', 'z', Number(e.currentTarget.value))} /></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="rt-tabs" role="tablist" aria-label="Séquence à éditer">
+        <button type="button" role="tab" aria-selected={routineTab === 'pre_job'} class="rt-tab" class:on={routineTab === 'pre_job'} onclick={() => (routineTab = 'pre_job')}>
+          Avant tâche ({edited.workflow.pre_job_actions.length})
+        </button>
+        <button type="button" role="tab" aria-selected={routineTab === 'tool_change'} class="rt-tab" class:on={routineTab === 'tool_change'} onclick={() => (routineTab = 'tool_change')}>
+          Changement d’outil ({edited.workflow.tool_change_actions.length})
+        </button>
+        <button type="button" role="tab" aria-selected={routineTab === 'post_job'} class="rt-tab" class:on={routineTab === 'post_job'} onclick={() => (routineTab = 'post_job')}>
+          Fin de tâche ({edited.workflow.post_job_actions.length})
+        </button>
+      </div>
+
+      <ol class="rt-list">
+        {#each getRoutineList(routineTab) as act, idx (routineTab + '-' + idx)}
+          {@const meta = describeWorkflowActionShort(act)}
+          <li class="rt-row">
+            <span class="rt-num tabular">{idx + 1}.</span>
+            <span class="rt-lbl">{meta.label}</span>
+            <span class="rt-auth">{meta.authorityBadge}</span>
+            <div class="rt-btns">
+              <button type="button" class="btn sm quiet" aria-label="Monter" disabled={idx === 0} onclick={() => moveRoutineStep(routineTab, idx, -1)}>
+                <ArrowUp size={12} />
+              </button>
+              <button type="button" class="btn sm quiet" aria-label="Descendre" disabled={idx === getRoutineList(routineTab).length - 1} onclick={() => moveRoutineStep(routineTab, idx, 1)}>
+                <ArrowDown size={12} />
+              </button>
+              <button type="button" class="btn sm quiet" aria-label="Supprimer" onclick={() => removeRoutineStep(routineTab, idx)}>
+                <Trash2 size={12} />
+              </button>
+            </div>
+          </li>
+        {/each}
+      </ol>
+
+      <div class="rt-add">
+        <select class="input" bind:value={addActionId}>
+          {#each WORKFLOW_ACTION_CATALOG as item (item.id)}
+            <option value={item.id}>[{item.authorityBadge}] {item.label}</option>
+          {/each}
+        </select>
+        <button type="button" class="btn sm" onclick={() => addRoutineStep(routineTab)}>
+          <Plus size={12} />Ajouter étape
+        </button>
+      </div>
+    </section>
 
     <!-- Encadré distinct : Réglages temporaires pour le fichier en cours -->
     <section class="box override-box">
@@ -780,7 +926,7 @@
           <select class="input" bind:value={ovZMethod} onchange={() => void applyJobOverride()}>
             <option value="">Défaut profil ({edited.workflow.default_z_method === 'motorized_z_plate' ? 'Platine Z' : 'Manuel'})</option>
             <option value="motorized_z_plate">Temporaire : Platine Z motorisée</option>
-            <option value="manual_paper_touch">Temporaire : Papier / manuel</option>
+            <option value="manual_shim_or_paper">Temporaire : Cale ou papier (manuel)</option>
           </select>
         </label>
 
@@ -1116,5 +1262,106 @@
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.45;
+  }
+
+  .retract-sel {
+    min-width: 240px;
+  }
+
+  .pos-card {
+    display: grid;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-size: var(--fs-xs);
+  }
+
+  .pos-inputs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .pos-inputs label {
+    display: grid;
+    grid-template-columns: 14px 1fr;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-secondary);
+  }
+
+  .rt-tabs {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .rt-tab {
+    padding: 4px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .rt-tab.on {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+    color: var(--text-primary);
+  }
+
+  .rt-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 5px;
+  }
+
+  .rt-row {
+    display: grid;
+    grid-template-columns: 20px 1fr auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-size: var(--fs-xs);
+  }
+
+  .rt-num {
+    color: var(--text-muted);
+  }
+
+  .rt-lbl {
+    color: var(--text-primary);
+  }
+
+  .rt-auth {
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-inset);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .rt-btns {
+    display: inline-flex;
+    gap: 2px;
+  }
+
+  .rt-add {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+    align-items: center;
   }
 </style>

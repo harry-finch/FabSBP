@@ -666,6 +666,90 @@ impl SimulationEngine {
         self.timeline.as_ref()
     }
 
+    /// Returns the deterministic engine simulation clock in milliseconds.
+    #[must_use]
+    pub const fn clock_ms(&self) -> u64 {
+        self.clock_ms
+    }
+
+    /// Returns the current physical machine pose in millimetres (`work_origin + work_pose`).
+    #[must_use]
+    pub fn current_machine_pose_mm(&self) -> Point3Mm {
+        self.work_to_machine(steps_to_mm(self.current_work_steps))
+    }
+
+    /// Moves to explicit absolute machine coordinates (`mm`), lifting Z safely first.
+    pub fn move_to_machine_pose(
+        &mut self,
+        target_machine_mm: Point3Mm,
+    ) -> Result<Point3Mm, EngineError> {
+        let target_work = Point3Mm {
+            x: target_machine_mm.x - self.work_origin_machine_mm.x,
+            y: target_machine_mm.y - self.work_origin_machine_mm.y,
+            z: target_machine_mm.z,
+        };
+        let res = self.go_to_work(target_work, true)?;
+        self.clock_ms = self.clock_ms.saturating_add(250);
+        Ok(res)
+    }
+
+    /// Stops the simulated VFD spindle and confirms stopped state.
+    pub fn stop_spindle_simulated(&mut self) {
+        self.spindle_rpm_confirmed = Some(0);
+        self.machine_state.spindle_physically_stopped_known = true;
+        self.clock_ms = self.clock_ms.saturating_add(100);
+        self.sync_controller_status_from_fake();
+    }
+
+    /// Invalidates Z reference & tool confirmation for a tool change while preserving XY trust.
+    pub fn trigger_tool_change(&mut self) -> Result<(), EngineError> {
+        if matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::Running | ExecutionLifecycle::PauseRequested
+        ) {
+            return Err(EngineError::InvalidTransition {
+                lifecycle: self.execution_state.lifecycle,
+                reason:
+                    "changement d'outil refusé pendant une coupe active (mettre en pause d'abord)"
+                        .to_owned(),
+            });
+        }
+        apply_invalidation(&mut self.machine_state, TrustInvalidationEvent::ToolChange);
+        self.spindle_rpm_confirmed = Some(0);
+        self.machine_state.spindle_physically_stopped_known = true;
+        self.clock_ms = self.clock_ms.saturating_add(100);
+        self.append_journal(
+            JournalRecordKind::ToolChangeInvalidatedZ {
+                reason: "changement d'outil : Z0 invalidé, XY conservé".to_owned(),
+            },
+            true,
+        )?;
+        self.sync_controller_status_from_fake();
+        Ok(())
+    }
+
+    /// Appends a timestamped structured workflow step entry to the durable job journal if open.
+    pub fn log_workflow_step(
+        &mut self,
+        sequence: &str,
+        step_index: usize,
+        action: &str,
+        detail: &str,
+    ) -> u64 {
+        self.clock_ms = self.clock_ms.saturating_add(100);
+        let ts = self.clock_ms;
+        let _ = self.append_journal(
+            JournalRecordKind::WorkflowStepExecuted {
+                sequence: sequence.to_owned(),
+                step_index,
+                action: action.to_owned(),
+                detail: detail.to_owned(),
+            },
+            false,
+        );
+        ts
+    }
+
     /// Moves to explicit work coordinates (outside active cutting), respecting soft limits.
     pub fn go_to_work(
         &mut self,

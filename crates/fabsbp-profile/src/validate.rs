@@ -2,7 +2,8 @@ use fabsbp_core::ZEstablishmentMethod;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    MachineProfile, MeasuredValue, ProfileLifecycle, XyOriginStrategy, PROFILE_FORMAT_VERSION,
+    MachineProfile, MeasuredValue, PostProbeRetract, ProfileLifecycle, WorkflowAction,
+    XyOriginStrategy, PROFILE_FORMAT_VERSION,
 };
 
 /// Structured diagnostic emitted during profile validation.
@@ -195,6 +196,68 @@ fn validate_workshop(profile: &MachineProfile, report: &mut ProfileValidationRep
                     "la butée fixe '{stop_id}' n'existe pas dans workshop.fixed_stops"
                 ),
             });
+        }
+    }
+
+    validate_workshop_positions_and_retract(profile, report);
+}
+
+fn validate_workshop_positions_and_retract(
+    profile: &MachineProfile,
+    report: &mut ProfileValidationReport,
+) {
+    let homing = &profile.workshop.homing;
+    // M9A: Top Z switch retract is only valid when a physical Z limit switch exists.
+    let uses_top_z_switch = profile.workflow.post_probe_retract == PostProbeRetract::TopLimitSwitch
+        || profile
+            .workflow
+            .pre_job_actions
+            .iter()
+            .chain(profile.workflow.tool_change_actions.iter())
+            .chain(profile.workflow.post_job_actions.iter())
+            .any(|a| matches!(a, WorkflowAction::RetractZToTopSwitch));
+    if uses_top_z_switch && !homing.z_has_switch {
+        report.errors.push(ProfileDiagnostic {
+            code: "PROF-010",
+            field: "workflow.post_probe_retract".to_string(),
+            message: "la remontée jusqu'au fin de course Z haut exige un capteur Z (homing.z_has_switch = true)".to_string(),
+        });
+    }
+
+    // Check optional park / tool-change coordinates stay within the declared working envelope.
+    let env = &profile.capabilities.envelope_mm;
+    for (field, pos_opt) in [
+        (
+            "workshop.park_position_mm",
+            profile.workshop.park_position_mm,
+        ),
+        (
+            "workshop.tool_change_position_mm",
+            profile.workshop.tool_change_position_mm,
+        ),
+    ] {
+        if let Some(pos) = pos_opt {
+            if pos.x < 0.0
+                || pos.x > env.x_max_mm.value()
+                || pos.y < 0.0
+                || pos.y > env.y_max_mm.value()
+                || pos.z < 0.0
+                || pos.z > env.z_travel_mm.value()
+            {
+                report.errors.push(ProfileDiagnostic {
+                    code: "PROF-011",
+                    field: field.to_string(),
+                    message: format!(
+                        "position ({:.1}, {:.1}, {:.1}) hors enveloppe machine (0..{:.1} × 0..{:.1} × 0..{:.1} mm)",
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        env.x_max_mm.value(),
+                        env.y_max_mm.value(),
+                        env.z_travel_mm.value()
+                    ),
+                });
+            }
         }
     }
 }

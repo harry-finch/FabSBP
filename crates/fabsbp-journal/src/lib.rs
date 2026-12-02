@@ -86,6 +86,15 @@ pub enum JournalRecordKind {
     Aborted,
     ControllerLost,
     JobCompleted,
+    WorkflowStepExecuted {
+        sequence: String,
+        step_index: usize,
+        action: String,
+        detail: String,
+    },
+    ToolChangeInvalidatedZ {
+        reason: String,
+    },
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 
 1. **[R-005 M4.1 — Connexion réelle en lecture seule](roadmap/items/R-005-m4-connexion-reelle-en-lecture-seule.md)** · En cours · jalon M4
    Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés.
-2. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · En cours · jalon M9A
+2. **[R-012 M9A — Préparation guidée et séquences avant et après tâche](roadmap/items/R-012-m9a-preparation-guidee-et-sequences-avant-et.md)** · À tester · jalon M9A
    Exécuter pas à pas sur faux matériel les séquences structurées de préparation avant tâche et de dégagement/stationnement après tâche issues du profil.
 3. **[R-023 M4.2 — Porte de viabilité V2xx et arbitrage d’architecture](roadmap/items/R-023-m4-2-porte-de-viabilite-v2xx-et-arbitrage-d.md)** · Spécifiée · jalon M4
    Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet.
@@ -40,6 +40,7 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
 ## Actions à faire
 
 - [ ] [A-017](roadmap/actions/A-017-executer-l-essai-atelier-m4-1-connexion-macos.md) Exécuter l'essai atelier M4.1 (connexion macOS lecture seule LEVEL 2) (tester, R-005)
+- [ ] [A-023](roadmap/actions/A-023-tester-les-routines-atelier-avant-tache.md) Tester les routines atelier avant tâche, changement d'outil et fin de tâche (M9A) (tester, R-012)
 
 ## Livré
 

@@ -19,6 +19,8 @@ import type {
   JobSetupOverrideDto,
   JobSetupRequirementsDto,
   JobSetupStateDto,
+  WorkflowSequenceKind,
+  WorkflowSnapshotDto,
 } from './profileTypes';
 
 export const TABLE_X_MM = 600;
@@ -128,6 +130,14 @@ class MockMachine {
     require_dust_extraction_ready: true,
   });
   jobSetupState = $state.raw<JobSetupStateDto | null>(null);
+  workflow = $state.raw<WorkflowSnapshotDto>({
+    pre_job_steps: [],
+    tool_change_steps: [],
+    post_job_steps: [],
+    pre_job_ready: true,
+    post_probe_retract: 'safe_z',
+    recent_log: [],
+  });
 
   // Confiance physique granulaire (XY Home, X0, Y0, Z0 + surface Z0).
   xyHomed = $state(!daemon.isTauri);
@@ -233,6 +243,7 @@ class MockMachine {
       !this.zSurfaceMismatch &&
       !this.envelopeOutOfBounds &&
       this.preflightBlockers.length === 0 &&
+      (!daemon.isTauri || this.workflow.pre_job_ready) &&
       !this.joggedDuringPause &&
       (this.scenario !== 'recovery' || this.recoveryReady),
   );
@@ -253,6 +264,7 @@ class MockMachine {
     this.activeJobOverride = snap.active_job_override;
     this.resolvedRequirements = snap.resolved_requirements;
     this.jobSetupState = snap.job_setup_state;
+    this.workflow = snap.workflow;
     this.preflightBlockers = snap.preflight?.blockers ?? [];
     this.recoveryPlan = snap.recovery_plan;
 
@@ -397,6 +409,47 @@ class MockMachine {
         ? 'Réglages temporaires appliqués pour ce fichier (profil machine inchangé).'
         : 'Retour aux réglages par défaut du profil machine.',
     );
+  }
+
+  async runWorkflowStep(sequence: WorkflowSequenceKind, stepIndex: number) {
+    if (daemon.isTauri) {
+      try {
+        await daemon.runWorkflowStep(sequence, stepIndex);
+        ui.toast('Étape de séquence exécutée (simulation).');
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    ui.toast('Exécution pas-à-pas disponible avec le démon bureau Tauri.');
+  }
+
+  async runPostJobSequence() {
+    if (daemon.isTauri) {
+      try {
+        await daemon.runPostJobSequence();
+        ui.toast('Séquence fin de tâche exécutée : dégagement Z, parcage et arrêt aspiration.');
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    this.dustActive = false;
+    ui.toast('Séquence fin de tâche simulée.');
+  }
+
+  async triggerToolChange() {
+    if (daemon.isTauri) {
+      try {
+        await daemon.triggerToolChange();
+        ui.toast('Changement d’outil déclaré : Z0 invalidé, origine X0/Y0 conservée.');
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    this.zRefTrusted = false;
+    ui.toast('Changement d’outil simulé : Z0 invalidé, X0/Y0 conservés.');
   }
 
   selectScenario(next: ScenarioId) {

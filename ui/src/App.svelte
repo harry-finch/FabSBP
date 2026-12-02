@@ -15,6 +15,7 @@
   import JogPad from './components/JogPad.svelte';
   import GoToCoordinates from './components/GoToCoordinates.svelte';
   import ManualZeroPanel from './components/ManualZeroPanel.svelte';
+  import WorkflowChecklist from './components/WorkflowChecklist.svelte';
   import WorkspaceScenarios from './components/WorkspaceScenarios.svelte';
   import TechnicalDiagram, { type DiagramKind } from './components/TechnicalDiagram.svelte';
   import { onMount } from 'svelte';
@@ -182,15 +183,19 @@
         </Section>
       {/if}
 
-      <Section id="a.setup" title={t('panels.secSetup')} step={2}>
+      <Section id="a.workflow" title="Routines atelier (avant · outil · fin)" step={2}>
+        <WorkflowChecklist onOpenDiagram={(k) => (openDiagram = k)} />
+      </Section>
+
+      <Section id="a.setup" title={t('panels.secSetup')} step={3}>
         <ManualZeroPanel onOpenDiagram={(k) => (openDiagram = k)} />
       </Section>
 
-      <Section id="a.goto" title={t('panels.secGoTo')} step={3}>
+      <Section id="a.goto" title={t('panels.secGoTo')} step={4}>
         <GoToCoordinates />
       </Section>
 
-      <Section id="a.jog" title={t('panels.secJog')} step={4}>
+      <Section id="a.jog" title={t('panels.secJog')} step={5}>
         <JogPad />
       </Section>
     </aside>
