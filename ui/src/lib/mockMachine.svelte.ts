@@ -452,7 +452,18 @@ class MockMachine {
     ui.toast('Changement d’outil simulé : Z0 invalidé, X0/Y0 conservés.');
   }
 
+  setExpertMode(enabled: boolean) {
+    this.expertMode = enabled;
+    if (!enabled && this.scenario === 'profile') {
+      this.scenario = this.loadedJob ? 'setup' : 'empty';
+    }
+  }
+
   selectScenario(next: ScenarioId) {
+    if (next === 'profile' && !this.expertMode) {
+      ui.toast('Le profil machine n’est accessible qu’en mode Expert.');
+      return;
+    }
     this.scenario = next;
     if (daemon.isTauri) {
       // En mode bureau Tauri, les onglets empty/profile/setup/recovery naviguent sans écraser l'état réel du démon.

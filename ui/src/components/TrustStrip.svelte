@@ -90,14 +90,16 @@
       {#if hasJobOverride}
         <span class="ov-pill">Réglage temporaire</span>
       {/if}
-      <button
-        type="button"
-        class="ss-link"
-        onclick={() => mock.selectScenario('profile')}
-        use:tip={'Inspecter le profil machine ou ajuster des réglages temporaires'}
-      >
-        <SlidersHorizontal size={11} />Profil
-      </button>
+      {#if mock.expertMode}
+        <button
+          type="button"
+          class="ss-link"
+          onclick={() => mock.selectScenario('profile')}
+          use:tip={'Inspecter le profil machine ou ajuster des réglages temporaires'}
+        >
+          <SlidersHorizontal size={11} />Profil
+        </button>
+      {/if}
     </div>
     <div class="ss-reqs">
       <span>Z requis : <strong>{reqZSurfaceShort}</strong></span>

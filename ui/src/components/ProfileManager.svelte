@@ -301,6 +301,22 @@
 </script>
 
 <div class="pm-stage">
+  {#if !mock.expertMode}
+    <div class="pm-shell">
+      <div class="pm-head">
+        <div class="pm-title">
+          <SlidersHorizontal size={17} />
+          <div>
+            <h2>Profil machine réservé au mode Expert</h2>
+            <p class="sub">Passe en mode Expert dans la barre supérieure pour consulter ou modifier le profil.</p>
+          </div>
+        </div>
+        <button class="btn primary" type="button" onclick={() => mock.selectScenario(mock.loadedJob ? 'setup' : 'empty')}>
+          Retour au poste
+        </button>
+      </div>
+    </div>
+  {:else}
   <div class="pm-shell">
     <!-- En-tête + sélecteur de profils -->
     <div class="pm-head">
@@ -971,6 +987,7 @@
       {/if}
     </section>
   </div>
+  {/if}
 </div>
 
 {#if showWizard}

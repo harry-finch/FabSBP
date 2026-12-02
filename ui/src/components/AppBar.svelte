@@ -71,20 +71,22 @@
     {/snippet}
   </Popover>
 
-  <button
-    class="file-chip prof-btn"
-    class:open={mock.scenario === 'profile'}
-    type="button"
-    use:tip={`Profil actif : ${mock.activeProfileName} (rév. ${mock.activeProfileRevision}, ${mock.activeProfilePlaceholderCount} provisoire(s))`}
-    onclick={() => mock.selectScenario(mock.scenario === 'profile' ? (mock.loadedJob ? 'setup' : 'empty') : 'profile')}
-  >
-    <SlidersHorizontal size={13} />
-    <span class="fname">{mock.activeProfileId}</span>
-    <span class="fmeta tabular">rév. {mock.activeProfileRevision}</span>
-    {#if mock.activeProfilePlaceholderCount > 0}
-      <span class="ph-badge tabular">{mock.activeProfilePlaceholderCount} prov.</span>
-    {/if}
-  </button>
+  {#if mock.expertMode}
+    <button
+      class="file-chip prof-btn"
+      class:open={mock.scenario === 'profile'}
+      type="button"
+      use:tip={`Profil actif : ${mock.activeProfileName} (rév. ${mock.activeProfileRevision}, ${mock.activeProfilePlaceholderCount} provisoire(s))`}
+      onclick={() => mock.selectScenario(mock.scenario === 'profile' ? (mock.loadedJob ? 'setup' : 'empty') : 'profile')}
+    >
+      <SlidersHorizontal size={13} />
+      <span class="fname">{mock.activeProfileId}</span>
+      <span class="fmeta tabular">rév. {mock.activeProfileRevision}</span>
+      {#if mock.activeProfilePlaceholderCount > 0}
+        <span class="ph-badge tabular">{mock.activeProfilePlaceholderCount} prov.</span>
+      {/if}
+    </button>
+  {/if}
 
   <div class="right">
     <div class="units" role="radiogroup" aria-label={t('app.modeLabel')}>
@@ -93,7 +95,7 @@
         role="radio"
         aria-checked={!mock.expertMode}
         class:on={!mock.expertMode}
-        onclick={() => (mock.expertMode = false)}
+        onclick={() => mock.setExpertMode(false)}
       >
         {t('app.modeGuided')}
       </button>
@@ -102,7 +104,7 @@
         role="radio"
         aria-checked={mock.expertMode}
         class:on={mock.expertMode}
-        onclick={() => (mock.expertMode = true)}
+        onclick={() => mock.setExpertMode(true)}
       >
         {t('app.modeExpert')}
       </button>

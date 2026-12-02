@@ -118,6 +118,8 @@
           role="radio"
           aria-checked={mock.scenario === sc}
           class:on={mock.scenario === sc}
+          disabled={sc === 'profile' && !mock.expertMode}
+          use:tip={sc === 'profile' && !mock.expertMode ? 'Profil machine réservé au mode Expert' : ''}
           onclick={() => mock.selectScenario(sc)}
         >
           {t(`mockup.scenarios.${sc}`)}
