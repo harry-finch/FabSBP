@@ -3,6 +3,7 @@
 //! (`M3.2` / `R-004`), and explicitly gated read-only live USB probe (`M4.1` / `R-005`).
 
 pub mod fake;
+pub mod live_constrained_motion;
 pub mod live_non_motion;
 pub mod live_readonly;
 pub mod pcap;
@@ -51,6 +52,10 @@ pub enum ProtocolError {
     RingBufferFull,
     #[error("liaison contrôleur déconnectée")]
     Disconnected,
+    #[error("violation des bornes M11 (LEVEL 4) : {0}")]
+    ConstrainedMotionBoundViolation(String),
+    #[error("blocage sécurité pré-vol M11 : {0}")]
+    PreFlightSafetyBlocked(String),
 }
 
 /// Guard ensuring no live I/O can occur below the explicitly granted authority level.
@@ -501,5 +506,88 @@ mod tests {
             end_steps
         );
         assert!(arc_decoded.ended_cleanly);
+    }
+
+    #[test]
+    fn constrained_motion_fails_closed_on_authority_and_bounds() {
+        use crate::live_constrained_motion::{
+            build_constrained_motion_blocks, run_v2xx_constrained_motion, ConstrainedAxis,
+            V2xxConstrainedMotionConfig,
+        };
+
+        let nominal = V2xxConstrainedMotionConfig {
+            axis: ConstrainedAxis::X,
+            distance_mm: 1.0,
+            speed_mm_s: 5.0,
+            controlled_stop: false,
+        };
+
+        // Level 3 must be denied BEFORE opening USB.
+        let denied = run_v2xx_constrained_motion(
+            HardwareAuthorityLevel::Level3ControlledNonMotionWrite,
+            nominal,
+        );
+        assert!(matches!(denied, Err(ProtocolError::AuthorityDenied { .. })));
+
+        // Distance > 5.0 mm must be denied BEFORE opening USB.
+        let too_far = run_v2xx_constrained_motion(
+            HardwareAuthorityLevel::Level4ConstrainedMotion,
+            V2xxConstrainedMotionConfig {
+                distance_mm: 5.1,
+                ..nominal
+            },
+        );
+        assert!(matches!(
+            too_far,
+            Err(ProtocolError::ConstrainedMotionBoundViolation(_))
+        ));
+
+        // Speed > 10.0 mm/s or < 3.5 mm/s must be denied BEFORE opening USB.
+        let too_fast = run_v2xx_constrained_motion(
+            HardwareAuthorityLevel::Level4ConstrainedMotion,
+            V2xxConstrainedMotionConfig {
+                speed_mm_s: 10.5,
+                ..nominal
+            },
+        );
+        assert!(matches!(
+            too_fast,
+            Err(ProtocolError::ConstrainedMotionBoundViolation(_))
+        ));
+
+        let too_slow = run_v2xx_constrained_motion(
+            HardwareAuthorityLevel::Level4ConstrainedMotion,
+            V2xxConstrainedMotionConfig {
+                speed_mm_s: 2.0,
+                ..nominal
+            },
+        );
+        assert!(matches!(
+            too_slow,
+            Err(ProtocolError::ConstrainedMotionBoundViolation(_))
+        ));
+
+        // Valid 1 mm and 5 mm moves encode exact ±0 step 192 B blocks.
+        let prep_1 = build_constrained_motion_blocks(nominal).unwrap();
+        assert_eq!(prep_1.blocks.len(), 1);
+        assert_eq!(prep_1.planned_full_delta_steps, [72, 0, 0]);
+        assert_eq!(prep_1.sent_delta_steps, [72, 0, 0]);
+
+        // Valid controlled-stop move on 5 mm produces 2 blocks stopping cleanly mid-move.
+        let prep_stop = build_constrained_motion_blocks(V2xxConstrainedMotionConfig {
+            axis: ConstrainedAxis::X,
+            distance_mm: 5.0,
+            speed_mm_s: 5.0,
+            controlled_stop: true,
+        })
+        .unwrap();
+        assert_eq!(prep_stop.blocks.len(), 2);
+        assert_eq!(prep_stop.planned_full_delta_steps, [361, 0, 0]);
+        assert!(
+            prep_stop.sent_delta_steps[0] > 0
+                && prep_stop.sent_delta_steps[0] < prep_stop.planned_full_delta_steps[0]
+        );
+        assert_eq!(prep_stop.sent_delta_steps[1], 0);
+        assert_eq!(prep_stop.sent_delta_steps[2], 0);
     }
 }

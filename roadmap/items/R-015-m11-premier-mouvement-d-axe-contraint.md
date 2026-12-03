@@ -2,11 +2,11 @@
 id: R-015
 titre: "M11 — Premier mouvement d’axe contraint via CLI supervisé"
 resume: "Réaliser depuis macOS les premiers mouvements FabSBP lents et bornés (1 à 5 mm max à <= 10 mm/s) séparément sur X, Y et Z, avec mesure physique et test d’arrêt contrôlé."
-statut: specifiee
+statut: livree
 jalon: M11
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-03
+livree: 2026-12-03
 ---
 ## But
 

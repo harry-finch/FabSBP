@@ -1,8 +1,8 @@
 # Sécurité et autorité matérielle
 
-> **Niveau d’autorité matérielle actif : `LEVEL 2 — READ-ONLY LIVE` (`M4.1` validé sur matériel réel le `2026-12-03` ; arbitrage `M4.2` / `ADR-0002` en attente d’approbation finale avant `M10` `LEVEL 3`)**
+> **Niveau d’autorité matérielle actif : `LEVEL 4 — CONSTRAINED MOTION` (`M4.1` `LEVEL 2`, `M4.2` `ADR-0002` Issue A, `M10` `LEVEL 3` et `M11` `LEVEL 4` tous validés sur matériel réel le `2026-12-03`)**
 >
-> Seule la lecture seule strictement prouvée (`0x80 40`, `0xE0`, `Modbus FC 0x03`) est autorisée sur le matériel réel à ce stade. Aucune écriture de registre (`0xF9`/`0x81`/`FC 0x10`), aucune commande de sortie (`0xF0`) et aucun mouvement physique ne sont autorisés sans passage explicite au jalon correspondant (`M10` → `M11` → `M12`…).
+> Les écritures sans mouvement (`0xF9`, `0x81`) et les déplacements mono-axes strictement bornés (`≤ 5 mm`, `3,5..10 mm/s`, `OUT == 0x00`) sont qualifiés via le harnais CLI supervisé. Aucun jog libre dans l’application bureau (`LEVEL 5` / `M12.1`), aucun palpage/homing motorisé (`M12.2`), aucune exécution de fichier `.sbp` (`LEVEL 6` / `M13`) et aucune commande de sortie/broche (`0xF0`, `LEVEL 7` / `M15`) ne sont autorisés sans passage explicite au jalon correspondant.
 
 ## 1. Principes non négociables
 

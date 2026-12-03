@@ -495,3 +495,39 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 ### Non fait
 
 - Aucune écriture (`LEVEL 3` / `M10`) ni mouvement (`LEVEL 4` / `M11`) avant validation explicite de `ADR-0002` (`A-024`).
+
+
+## 2026-12-03 — Validation de `M4.2` (`ADR-0002` Issue A), `M10` (`LEVEL 3`) et `M11` (`LEVEL 4`) sur ShopBot PRS réelle
+
+### Entrées
+
+- Accord explicite de l’utilisateur approuvant `M4.2` (`ADR-0002` Issue A, clôture `A-024`), autorisant `LEVEL 3` pour `M10` (`R-014`), puis validant `M10` et autorisant `LEVEL 4` pour `M11` (`R-015`) en séance atelier réelle depuis macOS.
+
+### Preuves terrain `M10` (`R-014` — `LEVEL 3 — CONTROLLED NON-MOTION WRITE`)
+
+- Harnais dédié [crates/fabsbp-protocol/src/live_non_motion.rs](crates/fabsbp-protocol/src/live_non_motion.rs), CLI `fabsbp probe non-motion --live-non-motion` et protocole [docs/protocol/TEST_PROTOCOL_M10.md](docs/protocol/TEST_PROTOCOL_M10.md) (zéro commande `0xF0` ni bloc de mouvement possible structurellement).
+- Essai réel sur `V2xxController` (`ShopBotController0000000000000000001`, `fw=222`) :
+  - Configuration taille de bloc `0xF9` (`191` octets utiles → blocs `192 B`) : **OK**.
+  - Écriture registres `0x81` `[0, 0, 0] → [72, 72, 90]`, relecture `ST50` exacte `[72, 72, 90]`, puis restauration obligatoire `[0, 0, 0]` relue exactement : **exact = true**, zéro mouvement physique ni clic relais confirmé par l’opérateur.
+  - Tenue de liaison `0xE0` (`40` + `10` sondages, `caffeinate` actif) : latence min/moy/max = **`0,94 / 1,06 / 1,17 ms`**, positions strictement stables, **`OUT = 0x00`**.
+  - `SpindleControl` (`COM7`, optionnel) : variateur VFD hors tension après coupure Stop / clé OFF (timeout sans écriture) — essai optionnel ignoré sans incident ; `M10` validé par l’opérateur (`R-014` → `livree`).
+
+### Preuves terrain `M11` (`R-015` — `LEVEL 4 — CONSTRAINED MOTION`)
+
+- Vérification préalable sur les captures `M2` (`03-jogs-air.pcapng`, `04-sbp-air-nominal.pcapng`, `05-pause-reprise-abandon.pcapng`) confirmant la séquence exacte : `0xF9` (`191`) → `ST50` → CP210x `PURGE RX FIFO` (`0x12 / 0x0008`) → blocs `192 B` (`ACK6` par bloc) → attente du **`ST50` non sollicité d’achèvement** émis par le V2xx à la fin de `0x78` → confirmation repos `0xE0` (`ST50[3..5] = 00 00 00`).
+- Harnais borné [crates/fabsbp-protocol/src/live_constrained_motion.rs](crates/fabsbp-protocol/src/live_constrained_motion.rs), CLI `fabsbp probe constrained-motion --live-constrained-motion --yes` et protocole [docs/protocol/TEST_PROTOCOL_M11.md](docs/protocol/TEST_PROTOCOL_M11.md) : mono-axe uniquement, `0,1..=5,0 mm`, `3,5..=10,0 mm/s`, zéro `0xF0` ni Modbus, revérification checksum + décodage `±0 pas` avant USB, refus pré-vol si `OUT != 0` ou `IN4` Stop actif, journalisation JSONL.
+- **9/9 déplacements réels `PASS` à `5,0 mm/s`**, exacts à **`±0 pas`** sur `ST50`, `OUT = 0x00` en continu, sens physiques confirmés par l’opérateur :
+  - `X +1,00 mm` (`+72 pas`, `206 ms`), `X +5,00 mm` (`+361 pas`, `1007 ms`), `X -5,00 mm` (`-361 pas`, `1001 ms`),
+  - `Y +5,00 mm` (`+361 pas`, `1001 ms`), `Y -5,00 mm` (`-361 pas`, `1001 ms`),
+  - `Z +5,00 mm` (**montée `+Z` en premier**, `+451 pas`, `1001 ms`), `Z -5,00 mm` (`-451 pas`, `1001 ms`),
+  - `X +5,00 mm --controlled-stop` (décélération propre `0x78` mi-course à **`+205 pas` / `+2,840 mm`**, `585 ms`, `±0 pas`), puis retour `X -2,84 mm` (`-205 pas`, `570 ms`) exactement à `[0, 0, 0]`.
+
+### Vérification
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `cargo test --workspace` (**42/42 verts**, dont tests fail-closed `LEVEL 3` et bornes `LEVEL 4` avant USB).
+- `fabboard roadmap set R-014/R-015 --statut livree`, `fabboard roadmap render`, `fabboard roadmap lint`, `fabboard doctor .` conformes.
+
+### Non fait
+
+- Branchement du pilote V2xx réel dans `fabsbp-daemon` et l’application bureau macOS (`M12.1` / `R-016`, `LEVEL 5 — MANUAL MOTION`).
+- Contrôle final de retour nominal sous Windows SB3 à faire à la fin de la séance atelier.

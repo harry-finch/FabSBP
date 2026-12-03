@@ -2,11 +2,11 @@
 id: R-014
 titre: "M10 — Premiers essais réels sans mouvement via CLI supervisé"
 resume: "Exécuter depuis macOS, via le harnais CLI supervisé, des écritures contrôlées sans mouvement ni relais (0xF9, 0x81 avec restauration, et consigne RPM COM7 broche coupée)."
-statut: en-cours
+statut: livree
 jalon: M10
 cree: 2026-11-29
 maj: 2026-12-03
-livree:
+livree: 2026-12-03
 ---
 ## But
 

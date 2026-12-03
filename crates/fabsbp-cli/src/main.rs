@@ -2,14 +2,18 @@
 
 mod sim;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use fabsbp_core::HardwareAuthorityLevel;
 use fabsbp_daemon::MachineDaemon;
 use fabsbp_profile::{parse_profile_toml, validate_profile};
+use fabsbp_protocol::live_constrained_motion::{
+    run_v2xx_constrained_motion, ConstrainedAxis, V2xxConstrainedMotionConfig,
+};
 use fabsbp_protocol::live_non_motion::{
     run_spindle_non_motion_rpm_test, run_v2xx_non_motion_test, V2xxNonMotionConfig,
 };
@@ -156,6 +160,50 @@ enum ProbeCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Exécute un déplacement mono-axe strictement borné (`M11` — `LEVEL 4`, max 5 mm, 3,5..10 mm/s, zéro sortie `0xF0`).
+    ConstrainedMotion {
+        /// Déverrouille explicitement l'autorité `LEVEL 4 — CONSTRAINED MOTION` (après lecture de `TEST_PROTOCOL_M11.md`).
+        #[arg(long)]
+        live_constrained_motion: bool,
+        /// Axe unique à déplacer (`x`, `y` ou `z`).
+        #[arg(long, value_enum)]
+        axis: CliAxis,
+        /// Distance signée en millimètres (`-5.0..=5.0`, ex. `1.0`, `-1.0`, `5.0`, `-5.0`).
+        #[arg(long, allow_hyphen_values = true)]
+        distance_mm: f64,
+        /// Vitesse en mm/s (`3.5..=10.0`, défaut `5.0`).
+        #[arg(long, default_value_t = 5.0)]
+        speed_mm_s: f64,
+        /// Injecte une décélération propre `0x78` en cours de trajet (requiert `|distance_mm| >= 4.0`).
+        #[arg(long)]
+        controlled_stop: bool,
+        /// Confirmation opérateur explicite obligatoire pour autoriser le déplacement physique.
+        #[arg(long)]
+        yes: bool,
+        /// Chemin optionnel de journal JSONL (ajout durable de chaque essai `M11`).
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl From<CliAxis> for ConstrainedAxis {
+    fn from(axis: CliAxis) -> Self {
+        match axis {
+            CliAxis::X => Self::X,
+            CliAxis::Y => Self::Y,
+            CliAxis::Z => Self::Z,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -646,6 +694,202 @@ fn run_probe_non_motion(
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
+struct ConstrainedMotionCliArgs<'a> {
+    live_constrained_motion: bool,
+    axis: CliAxis,
+    distance_mm: f64,
+    speed_mm_s: f64,
+    controlled_stop: bool,
+    yes: bool,
+    log_path: Option<&'a Path>,
+    json: bool,
+}
+
+fn run_probe_constrained_motion(args: &ConstrainedMotionCliArgs<'_>) -> ExitCode {
+    if !args.live_constrained_motion {
+        eprintln!(
+            "Refus sécurité (fail-closed) : la commande `probe constrained-motion` exige `--live-constrained-motion` (autorité LEVEL 4 — CONSTRAINED MOTION)."
+        );
+        eprintln!("Lire docs/protocol/TEST_PROTOCOL_M11.md avant toute exécution sur la ShopBot.");
+        return ExitCode::FAILURE;
+    }
+    if !args.yes {
+        eprintln!(
+            "Refus sécurité : ajoutez `--yes` après vérification visuelle (broche OFF, pas de fraise, Z dégagé, arrêt d'urgence à portée)."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let config = V2xxConstrainedMotionConfig {
+        axis: args.axis.into(),
+        distance_mm: args.distance_mm,
+        speed_mm_s: args.speed_mm_s,
+        controlled_stop: args.controlled_stop,
+    };
+
+    let report = match run_v2xx_constrained_motion(
+        HardwareAuthorityLevel::Level4ConstrainedMotion,
+        config,
+    ) {
+        Ok(rep) => rep,
+        Err(err) => {
+            eprintln!("Échec essai M11 (LEVEL 4) : {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(path) = args.log_path {
+        if let Ok(line) = serde_json::to_string(&report) {
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("M11 JSON serialization")
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    print_constrained_motion_report(&report)
+}
+
+fn print_constrained_motion_report(
+    report: &fabsbp_protocol::live_constrained_motion::V2xxConstrainedMotionReport,
+) -> ExitCode {
+    println!("=== Bilan M11 (LEVEL 4 — mouvement borné mono-axe) ===");
+    println!(
+        "Périphérique           : {} (bus {}, addr {})",
+        report
+            .device
+            .serial_number
+            .as_deref()
+            .unwrap_or("<inconnu>"),
+        report.device.bus_id,
+        report.device.device_address
+    );
+    println!(
+        "Anti-veille macOS      : {}",
+        if report.sleep_inhibitor_active {
+            "actif (caffeinate)"
+        } else {
+            "inactif"
+        }
+    );
+    println!(
+        "Consigne M11           : axe {} | {:+.2} mm à {:.1} mm/s | arrêt contrôlé={}",
+        report.axis.label(),
+        report.requested_distance_mm,
+        report.requested_speed_mm_s,
+        report.controlled_stop_mode
+    );
+    println!(
+        "Blocs 192 B envoyés    : {} (ACK6 reçus={}, Stop IN4={})",
+        report.blocks_sent,
+        report.acks.len(),
+        report.stop_input_triggered
+    );
+    for (idx, ack) in report.acks.iter().enumerate() {
+        println!(
+            "  ACK6 #{:<2}             : free={} seq={} IN_lo=0x{:02X} IN_hi=0x{:02X} prog=0x{:02X}",
+            idx + 1,
+            ack.free_slots,
+            ack.block_seq,
+            ack.inputs_low,
+            ack.inputs_high,
+            ack.progress_raw
+        );
+    }
+    println!(
+        "Pas initiaux -> finaux : {:?} -> {:?}",
+        report.initial_steps, report.final_steps
+    );
+    println!(
+        "Delta pas (réel/env.)  : {:?} / {:?} (exact ±0 pas={})",
+        report.actual_delta_steps, report.sent_delta_steps, report.exact_step_match
+    );
+    println!(
+        "Delta réel (mm)        : X={:+.3}  Y={:+.3}  Z={:+.3} | durée={} ms",
+        report.actual_delta_mm[0],
+        report.actual_delta_mm[1],
+        report.actual_delta_mm[2],
+        report.duration_ms
+    );
+    println!(
+        "Fin de flux ST50[3..5] : {:02X} {:02X} {:02X} | retour repos stationnaire={}",
+        report.completion_stream_summary[0],
+        report.completion_stream_summary[1],
+        report.completion_stream_summary[2],
+        report.idle_stationary_confirmed
+    );
+    println!("Sorties == 0x00        : {}", report.outputs_remained_zero);
+
+    let pass = report.firmware_matches_222
+        && report.exact_step_match
+        && report.outputs_remained_zero
+        && report.idle_stationary_confirmed
+        && !report.stop_input_triggered
+        && (!report.controlled_stop_mode || report.controlled_stop_shortened_move);
+    if pass {
+        println!("Verdict M11            : PASS (déplacement borné exact ±0 pas, OUT=0x00)");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("Verdict M11            : ÉCHEC — vérifier les compteurs ci-dessus");
+        ExitCode::FAILURE
+    }
+}
+
+fn dispatch_probe_command(action: ProbeCommand) -> ExitCode {
+    match action {
+        ProbeCommand::List { json } => run_probe_list(json),
+        ProbeCommand::ReadOnly {
+            live_read_only,
+            polls,
+            interval_ms,
+            include_spindle,
+            json,
+        } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
+        ProbeCommand::NonMotion {
+            live_non_motion,
+            soak_polls,
+            interval_ms,
+            include_spindle,
+            test_rpm,
+            json,
+        } => run_probe_non_motion(
+            live_non_motion,
+            soak_polls,
+            interval_ms,
+            include_spindle,
+            test_rpm,
+            json,
+        ),
+        ProbeCommand::ConstrainedMotion {
+            live_constrained_motion,
+            axis,
+            distance_mm,
+            speed_mm_s,
+            controlled_stop,
+            yes,
+            log,
+            json,
+        } => run_probe_constrained_motion(&ConstrainedMotionCliArgs {
+            live_constrained_motion,
+            axis,
+            distance_mm,
+            speed_mm_s,
+            controlled_stop,
+            yes,
+            log_path: log.as_deref(),
+            json,
+        }),
+    }
+}
+
 fn print_probe_summary(
     report: &fabsbp_protocol::live_readonly::V2xxReadOnlyProbeReport,
     spindle_report: Option<&fabsbp_protocol::live_readonly::SpindleReadOnlyProbeReport>,
@@ -729,31 +973,7 @@ fn main() -> ExitCode {
         Command::Protocol {
             action: ProtocolCommand::Replay { path, json },
         } => run_protocol_replay(&path, json),
-        Command::Probe { action } => match action {
-            ProbeCommand::List { json } => run_probe_list(json),
-            ProbeCommand::ReadOnly {
-                live_read_only,
-                polls,
-                interval_ms,
-                include_spindle,
-                json,
-            } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
-            ProbeCommand::NonMotion {
-                live_non_motion,
-                soak_polls,
-                interval_ms,
-                include_spindle,
-                test_rpm,
-                json,
-            } => run_probe_non_motion(
-                live_non_motion,
-                soak_polls,
-                interval_ms,
-                include_spindle,
-                test_rpm,
-                json,
-            ),
-        },
+        Command::Probe { action } => dispatch_probe_command(action),
         Command::Sim {
             action:
                 SimCommand::Run {
