@@ -112,6 +112,7 @@ export interface DaemonSnapshotDto {
   live_dry_run_unlocked: boolean;
   live_inhibited_outputs: number;
   live_jog_lease_id: number | null;
+  position_provenance: 'unknown' | 'simulated' | 'queue_projected' | 'controller_st50';
   live_moving: boolean;
   live_last_error: string | null;
   live_active_operation: string | null;
@@ -130,6 +131,7 @@ export interface DaemonSnapshotDto {
   active_profile_revision: number;
   active_profile_lifecycle: string;
   active_profile_placeholder_count: number;
+  active_profile_is_fallback: boolean;
   active_job_override: JobSetupOverrideDto | null;
   resolved_requirements: JobSetupRequirementsDto;
   workflow: WorkflowSnapshotDto;

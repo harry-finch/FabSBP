@@ -164,26 +164,28 @@
         {t('mockup.diagramsBtn')}
       </button>
 
-      <div class="sim-group" role="radiogroup" aria-label={t('mockup.telemetryLabel')}>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={mock.telemetryMode === 'estimated'}
-          class:on={mock.telemetryMode === 'estimated'}
-          onclick={() => (mock.telemetryMode = 'estimated')}
-        >
-          {t('mockup.telemetryEstimated')}
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={mock.telemetryMode === 'measured'}
-          class:on={mock.telemetryMode === 'measured'}
-          onclick={() => (mock.telemetryMode = 'measured')}
-        >
-          {t('mockup.telemetryMeasured')}
-        </button>
-      </div>
+      {#if !daemon.isTauri}
+        <div class="sim-group" role="radiogroup" aria-label={t('mockup.telemetryLabel')}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mock.telemetryMode === 'estimated'}
+            class:on={mock.telemetryMode === 'estimated'}
+            onclick={() => (mock.telemetryMode = 'estimated')}
+          >
+            {t('mockup.telemetryEstimated')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mock.telemetryMode === 'measured'}
+            class:on={mock.telemetryMode === 'measured'}
+            onclick={() => (mock.telemetryMode = 'measured')}
+          >
+            {t('mockup.telemetryMeasured')}
+          </button>
+        </div>
+      {/if}
     </div>
   </div>
 

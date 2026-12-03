@@ -112,7 +112,10 @@ function isTrustTrusted(val: unknown): boolean {
 class MockMachine {
   scenario = $state<ScenarioId>(daemon.isTauri ? 'empty' : 'setup');
   situation = $state<SimSituation>(daemon.isTauri ? 'idle' : 'ready');
-  telemetryMode = $state<TelemetryMode>(daemon.isTauri ? 'measured' : 'estimated');
+  positionProvenance = $state<'unknown' | 'simulated' | 'queue_projected' | 'controller_st50'>(
+    daemon.isTauri ? 'simulated' : 'simulated',
+  );
+  telemetryMode = $state<TelemetryMode>('estimated');
   expertMode = $state(false);
 
   // Programme chargé + géométrie réelle issue de `fabsbp-sbp` côté démon (M9.2).
@@ -132,6 +135,7 @@ class MockMachine {
   activeProfileRevision = $state(4);
   activeProfileLifecycle = $state('draft');
   activeProfilePlaceholderCount = $state(5);
+  activeProfileIsFallback = $state(false);
   activeJobOverride = $state.raw<JobSetupOverrideDto | null>(null);
   resolvedRequirements = $state.raw<JobSetupRequirementsDto>({
     required_homing_axes: ['X', 'Y'],
@@ -307,6 +311,8 @@ class MockMachine {
     this.liveMode = snap.live_mode;
     this.liveDryRunUnlocked = snap.live_dry_run_unlocked;
     this.liveInhibitedOutputs = snap.live_inhibited_outputs;
+    this.positionProvenance = snap.position_provenance ?? 'simulated';
+    this.telemetryMode = this.positionProvenance === 'controller_st50' ? 'measured' : 'estimated';
     this.liveMoving = snap.live_moving;
     this.liveLastError = snap.live_last_error;
     this.liveActiveOperation = snap.live_active_operation;
@@ -326,6 +332,7 @@ class MockMachine {
     this.activeProfileRevision = snap.active_profile_revision;
     this.activeProfileLifecycle = snap.active_profile_lifecycle;
     this.activeProfilePlaceholderCount = snap.active_profile_placeholder_count;
+    this.activeProfileIsFallback = snap.active_profile_is_fallback ?? false;
     this.activeJobOverride = snap.active_job_override;
     this.resolvedRequirements = snap.resolved_requirements;
     this.jobSetupState = snap.job_setup_state;

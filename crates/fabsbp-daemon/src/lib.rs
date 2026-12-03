@@ -63,6 +63,7 @@ pub struct DaemonSnapshot {
     pub live_dry_run_unlocked: bool,
     pub live_inhibited_outputs: u64,
     pub live_jog_lease_id: Option<u64>,
+    pub position_provenance: fabsbp_protocol::live_manual::PositionProvenance,
     pub live_moving: bool,
     pub live_last_error: Option<String>,
     pub live_active_operation: Option<String>,
@@ -81,6 +82,7 @@ pub struct DaemonSnapshot {
     pub active_profile_revision: u32,
     pub active_profile_lifecycle: String,
     pub active_profile_placeholder_count: usize,
+    pub active_profile_is_fallback: bool,
     pub active_job_override: Option<JobSetupOverride>,
     pub resolved_requirements: JobSetupRequirements,
     pub workflow: WorkflowSnapshotDto,
@@ -374,6 +376,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_dry_run_unlocked: false,
             live_inhibited_outputs: 0,
             live_jog_lease_id: None,
+            position_provenance: fabsbp_protocol::live_manual::PositionProvenance::Simulated,
             live_moving: false,
             live_last_error: None,
             live_active_operation: None,
@@ -392,6 +395,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             active_profile_revision: active_profile.revision,
             active_profile_lifecycle: lifecycle_stage_label(&active_profile.lifecycle).to_owned(),
             active_profile_placeholder_count: active_validation.placeholder_fields.len(),
+            active_profile_is_fallback: self.sim.profile_is_fallback,
             active_job_override: self.sim.active_job_override.clone(),
             resolved_requirements: self.sim.resolved_requirements(),
             workflow: self.sim.workflow_snapshot(),
@@ -453,6 +457,22 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 })
             }
             DaemonRequest::LiveConnectManual => {
+                if self.sim.profile_is_fallback {
+                    return Err(DaemonError::Ipc(
+                        "connexion matérielle V2xx refusée : aucun profil machine TOML valide chargé (profil de repli simulation actif — sélectionnez un profil atelier valide)"
+                            .to_owned(),
+                    ));
+                }
+                let report = validate_profile(self.sim.engine.profile());
+                if !report.is_valid() {
+                    let first = report
+                        .errors
+                        .first()
+                        .map_or("erreur de validation profil", |e| e.message.as_str());
+                    return Err(DaemonError::Ipc(format!(
+                        "connexion matérielle V2xx refusée : profil machine invalide ({first})"
+                    )));
+                }
                 if self.live.is_none() {
                     let bridge = LiveManualBridge::connect()?;
                     self.live = Some(bridge);
@@ -1932,5 +1952,33 @@ mod tests {
                 payload: DaemonRequest::LoadSbpFile { path: path_str },
             })
             .expect("load allowed after abort");
+    }
+
+    #[test]
+    fn fallback_profile_blocks_live_connect_and_speed_clamp_never_panics_on_low_ceiling() {
+        use crate::live_bridge::safe_clamp_speed;
+
+        // Low profile ceiling (< 8 mm/s start speed) must never panic!
+        assert!((safe_clamp_speed(25.0, 8.0, 2.0) - 2.0).abs() < 1e-6);
+        assert!((safe_clamp_speed(0.1, 8.0, 0.2) - 0.5).abs() < 1e-6);
+
+        // Fallback profile strictly blocks live hardware connection before USB!
+        let mut daemon = MachineDaemon::new_offline();
+        daemon.sim.profile_is_fallback = true;
+        let snap = daemon.snapshot();
+        assert!(snap.active_profile_is_fallback);
+        assert_eq!(
+            snap.position_provenance,
+            fabsbp_protocol::live_manual::PositionProvenance::Simulated
+        );
+        let err = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 99,
+            payload: DaemonRequest::LiveConnectManual,
+        });
+        assert!(
+            err.is_err(),
+            "LiveConnectManual must fail closed when active profile is a simulation fallback"
+        );
     }
 }

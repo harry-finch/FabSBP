@@ -15,6 +15,7 @@ use crate::workflow::{
 use crate::DaemonError;
 use fabsbp_core::{ExecutionLifecycle, Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
 use fabsbp_journal::{FailureClass, RecoveryPlan};
+use fabsbp_profile::validate_profile;
 use fabsbp_profile::{
     default_tool_change_actions, parse_profile_toml, DustExtractionConfig, DustExtractionMode,
     HomingConfig, JobSetupOverride, JobSetupRequirements, MachineCapabilities, MachineProfile,
@@ -34,6 +35,7 @@ pub struct SimSession {
     pub engine: SimulationEngine,
     pub profiles_dir: PathBuf,
     pub active_profile_path: PathBuf,
+    pub profile_is_fallback: bool,
     pub active_job_override: Option<JobSetupOverride>,
     pub workflow: WorkflowTracker,
     pub preview: Option<JobPreviewDto>,
@@ -51,7 +53,8 @@ impl SimSession {
 
     /// Creates a simulation session anchored to an explicit profiles directory (useful in tests).
     pub fn with_profiles_dir(profiles_dir: PathBuf) -> Self {
-        let (profile, active_profile_path) = load_default_workshop_profile(&profiles_dir);
+        let (profile, active_profile_path, profile_is_fallback) =
+            load_default_workshop_profile(&profiles_dir);
         let session_seq = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let journal_path = std::env::temp_dir().join(format!(
             "fabsbp-daemon-job-{}-{session_seq}.ndjson",
@@ -61,6 +64,7 @@ impl SimSession {
             engine: SimulationEngine::new(profile),
             profiles_dir,
             active_profile_path,
+            profile_is_fallback,
             active_job_override: None,
             workflow: WorkflowTracker::default(),
             preview: None,
@@ -99,6 +103,7 @@ impl SimSession {
             )));
         }
         self.active_profile_path = path;
+        self.profile_is_fallback = false;
         self.active_job_override = None;
         self.workflow.reset_all_steps();
         self.engine.set_profile(doc.profile.clone());
@@ -117,6 +122,7 @@ impl SimSession {
         if let SaveProfileOutcome::Saved(ref doc) = outcome {
             if activate || doc.profile.id == self.engine.profile().id {
                 self.active_profile_path = PathBuf::from(&doc.path);
+                self.profile_is_fallback = false;
                 self.workflow.reset_all_steps();
                 self.engine.set_profile(doc.profile.clone());
                 self.refresh_preflight();
@@ -618,7 +624,7 @@ impl Default for SimSession {
     }
 }
 
-fn load_default_workshop_profile(profiles_dir: &Path) -> (MachineProfile, PathBuf) {
+fn load_default_workshop_profile(profiles_dir: &Path) -> (MachineProfile, PathBuf, bool) {
     let default_path = profiles_dir.join("shopbot-prs-atelier.toml");
     let candidates = [
         default_path.clone(),
@@ -627,38 +633,56 @@ fn load_default_workshop_profile(profiles_dir: &Path) -> (MachineProfile, PathBu
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles/shopbot-prs-atelier.toml"),
     ];
     for candidate in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&candidate) {
-            if let Ok(profile) = parse_profile_toml(&raw) {
-                return (profile, candidate);
+        if let Ok(profile) = std::fs::read_to_string(&candidate)
+            .ok()
+            .and_then(|raw| parse_profile_toml(&raw).ok())
+            .ok_or(())
+        {
+            if validate_profile(&profile).is_valid() {
+                return (profile, candidate, false);
             }
         }
     }
-    (fallback_workshop_profile(), default_path)
+    (fallback_demo_profile(), default_path, true)
 }
 
-fn fallback_workshop_profile() -> MachineProfile {
+/// Strictly simulation-only fallback profile when no valid TOML profile could be loaded (`AUD-012`).
+///
+/// Uses a distinct ID (`demo-fallback-simulation`) and `Draft`/`Placeholder` metadata so it can
+/// NEVER masquerade as the workshop profile or authorize live hardware motion.
+#[allow(clippy::too_many_lines)]
+fn fallback_demo_profile() -> MachineProfile {
     MachineProfile {
         format_version: PROFILE_FORMAT_VERSION,
-        id: "shopbot-prs-atelier".to_owned(),
-        name: "ShopBot PRS Atelier (600 × 1200 mm)".to_owned(),
-        revision: 3,
-        lifecycle: ProfileLifecycle::Configured,
+        id: "demo-fallback-simulation".to_owned(),
+        name: "Profil de repli (simulation uniquement)".to_owned(),
+        revision: 1,
+        lifecycle: ProfileLifecycle::Draft,
         capabilities: MachineCapabilities {
-            controller_family: "ShopBot V2xx (fw 222)".to_owned(),
+            controller_family: "ShopBot V2xx (simulation)".to_owned(),
             envelope_mm: WorkingEnvelopeMm {
                 x_max_mm: MeasuredValue::Confirmed { value: 600.0 },
                 y_max_mm: MeasuredValue::Confirmed { value: 1200.0 },
                 z_travel_mm: MeasuredValue::Confirmed { value: 152.4 },
             },
             motion_limits: MotionLimitsMmMin {
-                max_cut_feed_xy: MeasuredValue::Confirmed { value: 3000.0 },
-                max_cut_feed_z: MeasuredValue::Confirmed { value: 1200.0 },
+                max_cut_feed_xy: MeasuredValue::Placeholder {
+                    value: 3000.0,
+                    note: "Profil de repli simulation uniquement".to_owned(),
+                },
+                max_cut_feed_z: MeasuredValue::Placeholder {
+                    value: 1200.0,
+                    note: "Profil de repli simulation uniquement".to_owned(),
+                },
                 max_jog_xy: MeasuredValue::Confirmed { value: 9144.0 },
                 max_jog_z: MeasuredValue::Confirmed { value: 4572.0 },
             },
             spindle: SpindleConfig {
                 kind: SpindleKind::Vfd,
-                min_rpm: MeasuredValue::Confirmed { value: 6000 },
+                min_rpm: MeasuredValue::Placeholder {
+                    value: 6000,
+                    note: "Profil de repli simulation uniquement".to_owned(),
+                },
                 max_rpm: MeasuredValue::Confirmed { value: 18000 },
                 warmup_seconds: 2,
                 speed_controlled_by_software: true,
@@ -678,7 +702,10 @@ fn fallback_workshop_profile() -> MachineProfile {
                 enabled: true,
                 thickness_mm: MeasuredValue::Confirmed { value: 3.2 },
                 input_pin: MeasuredValue::Confirmed { value: 1 },
-                approach_feed_mm_min: MeasuredValue::Confirmed { value: 300.0 },
+                approach_feed_mm_min: MeasuredValue::Placeholder {
+                    value: 300.0,
+                    note: "Profil de repli simulation uniquement".to_owned(),
+                },
             }),
             dust_extraction: DustExtractionConfig {
                 wired: true,

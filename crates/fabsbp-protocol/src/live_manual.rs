@@ -61,6 +61,17 @@ impl ControllerTransport for LiveManualV2xxTransport {
     }
 }
 
+/// Honest provenance of the currently displayed tool position (`AUD-007` / `ADR-0002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionProvenance {
+    #[default]
+    Unknown,
+    Simulated,
+    QueueProjected,
+    ControllerSt50,
+}
+
 /// Live telemetry snapshot continuously maintained by the background V2xx worker thread.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,7 +81,9 @@ pub struct LiveV2xxTelemetry {
     pub identity_ascii: String,
     pub firmware_version: u8,
     pub axis_steps: [i32; 3],
+    pub last_st50_axis_steps: [i32; 3],
     pub position_mm: Point3Mm,
+    pub position_provenance: PositionProvenance,
     pub inputs_low: u8,
     pub inputs_high: u8,
     pub outputs_low: u8,
@@ -105,7 +118,9 @@ impl LiveV2xxTelemetry {
     fn apply_st50(&mut self, st: &V2xxStatus50) {
         self.firmware_version = st.firmware_version;
         self.axis_steps = st.axis_steps;
+        self.last_st50_axis_steps = st.axis_steps;
         self.position_mm = steps_to_mm(st.axis_steps);
+        self.position_provenance = PositionProvenance::ControllerSt50;
         self.inputs_low = st.inputs_low;
         self.inputs_high = st.inputs_high;
         self.outputs_low = st.outputs_low;
@@ -388,6 +403,7 @@ impl LiveV2xxManualSession {
     /// Connects to the unique `V2xxController` over `nusb` CP210x userspace USB (`LEVEL 5`).
     ///
     /// Fails closed BEFORE opening USB if `authority < Level5ManualMotion`.
+    #[allow(clippy::too_many_lines)]
     pub fn connect(authority: HardwareAuthorityLevel) -> Result<Self, ProtocolError> {
         ensure_authority(authority, HardwareAuthorityLevel::Level5ManualMotion)?;
 
@@ -421,7 +437,9 @@ impl LiveV2xxManualSession {
             identity_ascii,
             firmware_version: st_initial.firmware_version,
             axis_steps: st_initial.axis_steps,
+            last_st50_axis_steps: st_initial.axis_steps,
             position_mm: steps_to_mm(st_initial.axis_steps),
+            position_provenance: PositionProvenance::ControllerSt50,
             inputs_low: st_initial.inputs_low,
             inputs_high: st_initial.inputs_high,
             outputs_low: st_initial.outputs_low,

@@ -2,11 +2,30 @@
   // Affichage des coordonnées Travail (pièce) et Machine (portique) en
   // tabular-nums, avec étiquetage honnête Position estimée (plan) vs mesurée.
   import { Compass, Radio } from '@lucide/svelte';
+  import { daemon } from '../lib/daemonClient.svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
   let { layout = 'stacked' }: { layout?: 'stacked' | 'ribbon' } = $props();
+
+  const provenanceLabel = $derived.by(() => {
+    if (!daemon.isTauri) {
+      return mock.telemetryMode === 'measured'
+        ? t('coords.positionMeasured')
+        : t('coords.positionEstimated');
+    }
+    switch (mock.positionProvenance) {
+      case 'controller_st50':
+        return 'Compteur V2xx (ST50)';
+      case 'queue_projected':
+        return 'Position projetée (file ACK6)';
+      case 'simulated':
+        return 'Position simulée (hors machine)';
+      default:
+        return 'Position inconnue';
+    }
+  });
 </script>
 
 <div class="coords" class:ribbon={layout === 'ribbon'}>
@@ -57,10 +76,10 @@
   >
     {#if mock.telemetryMode === 'measured'}
       <Radio size={12} />
-      <span>{t('coords.positionMeasured')}</span>
+      <span>{provenanceLabel}</span>
     {:else}
       <Compass size={12} />
-      <span>{t('coords.positionEstimated')}</span>
+      <span>{provenanceLabel}</span>
     {/if}
   </div>
 </div>

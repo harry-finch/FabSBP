@@ -154,13 +154,17 @@ impl LiveManualBridge {
             .min(MANUAL_MAX_SPEED_Z_MM_S);
 
         let cruise = if has_z {
-            speed_mm_s
-                .unwrap_or(self.default_jog_speed_z_mm_s)
-                .clamp(MANUAL_START_SPEED_MM_S, profile_max_z)
+            safe_clamp_speed(
+                speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
+                MANUAL_START_SPEED_MM_S,
+                profile_max_z,
+            )
         } else {
-            speed_mm_s
-                .unwrap_or(self.default_jog_speed_xy_mm_s)
-                .clamp(MANUAL_START_SPEED_MM_S, profile_max_xy)
+            safe_clamp_speed(
+                speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
+                MANUAL_START_SPEED_MM_S,
+                profile_max_xy,
+            )
         };
 
         self.session
@@ -221,12 +225,16 @@ impl LiveManualBridge {
             .min(MANUAL_MAX_SPEED_XY_MM_S);
         let profile_max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
             .min(MANUAL_MAX_SPEED_Z_MM_S);
-        let xy_speed = speed_mm_s
-            .unwrap_or(self.default_jog_speed_xy_mm_s)
-            .clamp(MANUAL_START_SPEED_MM_S, profile_max_xy);
-        let z_speed = speed_mm_s
-            .unwrap_or(self.default_jog_speed_z_mm_s)
-            .clamp(MANUAL_START_SPEED_MM_S, profile_max_z);
+        let xy_speed = safe_clamp_speed(
+            speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
+            MANUAL_START_SPEED_MM_S,
+            profile_max_xy,
+        );
+        let z_speed = safe_clamp_speed(
+            speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
+            MANUAL_START_SPEED_MM_S,
+            profile_max_z,
+        );
 
         let target_steps = [
             (target_machine.x * STEPS_PER_MM_XY).round() as i32,
@@ -311,9 +319,11 @@ impl LiveManualBridge {
             ConstrainedAxis::X => {
                 let lim = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_XY_MM_S);
-                let spd = speed_mm_s
-                    .unwrap_or(self.default_jog_speed_xy_mm_s)
-                    .clamp(MANUAL_START_SPEED_MM_S, lim);
+                let spd = safe_clamp_speed(
+                    speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
+                    MANUAL_START_SPEED_MM_S,
+                    lim,
+                );
                 let budget_mm = if self.is_axis_homed(Axis::X) {
                     if dir > 0 {
                         (x_max - tel.position_mm.x).max(0.0)
@@ -328,9 +338,11 @@ impl LiveManualBridge {
             ConstrainedAxis::Y => {
                 let lim = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_XY_MM_S);
-                let spd = speed_mm_s
-                    .unwrap_or(self.default_jog_speed_xy_mm_s)
-                    .clamp(MANUAL_START_SPEED_MM_S, lim);
+                let spd = safe_clamp_speed(
+                    speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
+                    MANUAL_START_SPEED_MM_S,
+                    lim,
+                );
                 let budget_mm = if self.is_axis_homed(Axis::Y) {
                     if dir > 0 {
                         (y_max - tel.position_mm.y).max(0.0)
@@ -345,9 +357,11 @@ impl LiveManualBridge {
             ConstrainedAxis::Z => {
                 let lim = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_Z_MM_S);
-                let spd = speed_mm_s
-                    .unwrap_or(self.default_jog_speed_z_mm_s)
-                    .clamp(MANUAL_START_SPEED_MM_S, lim);
+                let spd = safe_clamp_speed(
+                    speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
+                    MANUAL_START_SPEED_MM_S,
+                    lim,
+                );
                 let effective_origin = self.effective_work_origin(&tel);
                 let cur_work_z = tel.position_mm.z - effective_origin.z;
                 let (z_trusted, z_surface) = self.effective_z_trust_and_surface(&tel);
@@ -641,6 +655,7 @@ impl LiveManualBridge {
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
         snap.live_jog_lease_id = self.session.active_jog_lease_id();
+        snap.position_provenance = tel.position_provenance;
         snap.live_moving = tel.moving;
         snap.live_last_error.clone_from(&tel.last_error);
         snap.live_active_operation.clone_from(&tel.active_operation);
@@ -709,7 +724,8 @@ impl LiveManualBridge {
             }
         }
         machine_state.estop_active = Some(tel.in4_stop);
-        machine_state.spindle_physically_stopped_known = (tel.outputs_low & 0x01) == 0;
+        // Never infer physical spindle stillness solely from OUT1==0 without COM7 Modbus evidence (`AUD-007`).
+        machine_state.spindle_physically_stopped_known = false;
         snap.machine_state = machine_state;
 
         snap.execution_state.lifecycle = if tel.in4_stop || !tel.connected {
@@ -773,7 +789,8 @@ impl LiveManualBridge {
             engine_tel.work_origin_machine_mm = effective_origin;
             engine_tel.controller_state = snap.controller_state.clone();
             engine_tel.machine_state = snap.machine_state.clone();
-            engine_tel.spindle_rpm_confirmed = Some(0);
+            // Do NOT report `Some(0)` RPM without an actual COM7 Modbus read (`AUD-007`).
+            engine_tel.spindle_rpm_confirmed = None;
             if live_eta.is_some() {
                 engine_tel.eta = live_eta;
             }
@@ -1053,6 +1070,14 @@ pub fn compile_plan_to_dry_run_steps(
         }
     }
     steps
+}
+
+/// Panic-free speed clamping when a profile defines a low ceiling (`AUD-012`).
+#[must_use]
+pub fn safe_clamp_speed(speed_mm_s: f64, floor_mm_s: f64, ceiling_mm_s: f64) -> f64 {
+    let hi = ceiling_mm_s.max(0.5);
+    let lo = floor_mm_s.min(hi);
+    speed_mm_s.clamp(lo, hi)
 }
 
 /// Computes the safe continuous-jog Z travel budget (`mm`) honoring the spoilboard floor (`AUD-004`).

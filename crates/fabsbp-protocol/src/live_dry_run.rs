@@ -14,7 +14,7 @@ use crate::live_manual::{
     await_completion_and_idle, build_immediate_end_block, encode_ramped_linear_steps,
     exchange_st50, execute_move_segments, pack_stream_192, prepare_stream_192,
     push_interpolated_segment_steps, set_active_op, LiveV2xxTelemetry, ManualMoveSegment,
-    MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
+    PositionProvenance, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
 };
 use crate::live_readonly::{Cp210xReadOnlyLink, IO_TIMEOUT};
 use crate::stepgen::{
@@ -644,6 +644,7 @@ fn stream_blocks_interruptible(
             guard.in4_stop = in4;
             guard.axis_steps = live_steps;
             guard.position_mm = steps_to_mm(live_steps);
+            guard.position_provenance = PositionProvenance::QueueProjected;
             if let Some(ev_i) = live_ev {
                 guard.job_completed_events = guard.job_completed_events.max(ev_i);
             }
@@ -1346,7 +1347,9 @@ pub(crate) fn execute_dry_run_job(
         guard.job_paused_s = paused_total_s;
         guard.outputs_low = st_end.outputs_low;
         guard.axis_steps = st_end.axis_steps;
+        guard.last_st50_axis_steps = st_end.axis_steps;
         guard.position_mm = steps_to_mm(st_end.axis_steps);
+        guard.position_provenance = PositionProvenance::ControllerSt50;
     }
     Ok(())
 }
