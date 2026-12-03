@@ -2,7 +2,7 @@
 
 Repo-local Codex skills and a master project prompt for **FabSBP**, a modern open-source ShopBot controller application written primarily in Rust.
 
-**Status:** offline Rust workspace and `M1` static research in progress (`LEVEL 0 — OFFLINE / PASSIVE ONLY`, no UI or hardware driver yet). See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the 26 active roadmap items across the 21 planned milestones.
+**Status:** autonomous macOS ShopBot V2xx controller and OpenSBP (`.sbp`) runner validated up to **`M13` (`LEVEL 6 — AUTOMATED NON-CUTTING JOB`, `OUT == 0x00`)** on real ShopBot PRS hardware, backed by a 7-crate isolated Rust workspace (`fabsbp-daemon` + `fabsbp-protocol` + `fabsbp-sbp` + `fabsbp-journal` + `fabsbp-profile` + `fabsbp-core` + `fabsbp-cli`) and a Tauri v2 / Svelte 5 / Three.js desktop UI (`ui/`). See [STATUS.md](STATUS.md) for the verified state and [ROADMAP.md](ROADMAP.md) for the active roadmap items across the 21 planned milestones.
 
 ## Purpose
 
@@ -18,22 +18,35 @@ Its goals are to:
 - support robust crash/interruption recovery,
 - preserve a clear boundary between software state and physically trusted machine state.
 
-The project MUST begin with protocol and hardware research. No motion implementation should occur until explicitly unlocked by a later milestone.
+Hardware authority is unlocked strictly milestone by milestone (`LEVEL 0` → `LEVEL 8`) after supervised workshop validation. Spindle/output activation (`LEVEL 7`, `M15`) and cutting (`LEVEL 8`, `M16`–`M17`) remain locked until `M14` recovery validation and explicit operator authorization.
 
 ## Run and develop
 
-Requires Rust `1.80+` (`rustc` / `cargo` / `clippy` / `rustfmt`) and FabBoard for roadmap checks. There is no desktop UI (`package.json`) or live V2xx hardware connection yet (`LEVEL 0 — OFFLINE / PASSIVE ONLY`).
+Requires Rust `1.88+` (`rustc` / `cargo` / `clippy` / `rustfmt`), Node.js `20+` (`npm`) for `ui/`, and FabBoard for roadmap checks.
 
 From the project root:
 
 ```sh
 cargo fmt --all -- --check
+cargo fmt --manifest-path ui/src-tauri/Cargo.toml -- --check
 cargo check --workspace
+cargo check --manifest-path ui/src-tauri/Cargo.toml
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p fabsbp-cli -- info
 cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml
 cargo run -p fabsbp-cli -- sbp inspect tests/fixtures/sbp/synthetic/01-contour-metrique.sbp
+```
+
+Desktop UI (`ui/`):
+
+```sh
+cd ui
+npm ci
+npm run check
+npm run build
+# Launch native macOS Tauri v2 desktop app (connects to isolated fabsbp-daemon via Unix socket):
+npm run tauri dev
 ```
 
 Documentation and roadmap checks:
@@ -58,7 +71,7 @@ fabboard doctor .
 | `DEVLOG.md` | Chronological session and milestone log |
 | `roadmap/`, `ROADMAP.md` | FabBoard records and generated roadmap |
 | `docs/ARCHITECTURE.md` | Conceptual subsystem boundaries, 5 state domains, and workflow model |
-| `docs/SAFETY.md` | Hardware authority scale (currently `LEVEL 0 — OFFLINE ONLY`) and workshop safety gates |
+| `docs/SAFETY.md` | Hardware authority scale (currently validated up to `LEVEL 6 — AUTOMATED NON-CUTTING JOB`, `OUT == 0x00`) and workshop safety gates |
 | `docs/TESTING.md` | Graduated validation strategy and evidence classification |
 | `docs/protocol/RESEARCH_PLAN.md` | `M1`–`M2` hardware/protocol inventory checklist and 6 critical V2xx questions |
 | `docs/hardware/`, `docs/adr/`, `docs/recovery/` | Reference directories for upcoming hardware notes, ADRs, and recovery design |

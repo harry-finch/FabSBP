@@ -48,7 +48,10 @@ struct WorkshopFixtureInfo {
 
 fn repo_root_dir() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
 }
 
 fn find_daemon_binary() -> Option<PathBuf> {
@@ -70,10 +73,7 @@ fn find_daemon_binary() -> Option<PathBuf> {
 
     if let Some(repo_root) = repo_root_dir() {
         for profile in ["debug", "release"] {
-            let candidate = repo_root
-                .join("target")
-                .join(profile)
-                .join("fabsbp-daemon");
+            let candidate = repo_root.join("target").join(profile).join("fabsbp-daemon");
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -85,8 +85,28 @@ fn find_daemon_binary() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
-    if fabsbp_daemon::ipc_unix::ping_unix_daemon(socket_path).is_ok() {
+    use fabsbp_daemon::ipc_unix::{ping_unix_daemon, probe_unix_socket, UnixSocketProbe};
+
+    if ping_unix_daemon(socket_path).is_ok() {
         return Ok(());
+    }
+
+    match probe_unix_socket(socket_path) {
+        UnixSocketProbe::Active => {
+            // Daemon is already listening and momentarily busy; never spawn a duplicate daemon.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                if ping_unix_daemon(socket_path).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "fabsbp-daemon écoute déjà sur {} mais ne répond pas au ping après 2 s",
+                socket_path.display()
+            ));
+        }
+        UnixSocketProbe::UnsafeOrError(msg) => return Err(msg),
+        UnixSocketProbe::Missing | UnixSocketProbe::Stale => {}
     }
 
     let bin = find_daemon_binary().ok_or_else(|| {
@@ -103,7 +123,7 @@ fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("impossible de lancer {} : {e}", bin.display()))?;
 
     for _ in 0..40 {
-        if fabsbp_daemon::ipc_unix::ping_unix_daemon(socket_path).is_ok() {
+        if ping_unix_daemon(socket_path).is_ok() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -117,10 +137,7 @@ fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn send_to_daemon(
-    state: &BridgeState,
-    payload: DaemonRequest,
-) -> Result<DaemonResponse, String> {
+fn send_to_daemon(state: &BridgeState, payload: DaemonRequest) -> Result<DaemonResponse, String> {
     ensure_daemon_running(&state.socket_path)?;
     let envelope = DaemonRequestEnvelope {
         protocol_version: IPC_PROTOCOL_VERSION,
@@ -132,10 +149,7 @@ fn send_to_daemon(
 }
 
 #[cfg(not(unix))]
-fn send_to_daemon(
-    _state: &BridgeState,
-    _payload: DaemonRequest,
-) -> Result<DaemonResponse, String> {
+fn send_to_daemon(_state: &BridgeState, _payload: DaemonRequest) -> Result<DaemonResponse, String> {
     Err("IPC Named Pipe Windows non encore activé en M9.2 (cible macOS v1)".to_owned())
 }
 
@@ -205,7 +219,9 @@ async fn pick_sbp_file(app: tauri::AppHandle) -> Result<Option<String>, String> 
     }
 
     let picked = builder.blocking_pick_file();
-    Ok(picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().into_owned()))
+    Ok(picked
+        .and_then(|fp| fp.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]

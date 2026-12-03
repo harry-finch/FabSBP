@@ -31,8 +31,12 @@ use fabsbp_protocol::live_readonly::{list_shopbot_usb_devices, ShopBotUsbRole};
 use fabsbp_protocol::{ControllerTransport, OfflineNullTransport};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Cache TTL for passive USB presence enumeration inside `DaemonSnapshot` (`1 Hz` instead of `12.5 Hz`).
+const USB_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Current version of the local NDJSON IPC contract (`ADR-0001`).
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -256,6 +260,8 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     heartbeat_count: u64,
     sim: SimSession,
     live: Option<LiveManualBridge>,
+    usb_presence_cache: Mutex<Option<(Instant, bool, bool)>>,
+    profile_placeholder_cache: Mutex<Option<(String, u32, usize)>>,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -283,6 +289,8 @@ impl MachineDaemon<OfflineNullTransport> {
             heartbeat_count: 0,
             sim: SimSession::with_profiles_dir(profiles_dir),
             live: None,
+            usb_presence_cache: Mutex::new(None),
+            profile_placeholder_cache: Mutex::new(None),
         }
     }
 }
@@ -299,6 +307,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             heartbeat_count: 0,
             sim: SimSession::new(),
             live: None,
+            usb_presence_cache: Mutex::new(None),
+            profile_placeholder_cache: Mutex::new(None),
         }
     }
 
@@ -345,12 +355,15 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         )
     }
 
-    /// Builds a consistent snapshot of all five separated state domains.
-    ///
-    /// Performs only passive `LEVEL 0` USB presence enumeration (never opens any device
-    /// and never blocks or fails when the ShopBot is powered off or unplugged).
-    pub fn snapshot(&self) -> DaemonSnapshot {
-        let (v2xx_usb_present, spindle_usb_present) = list_shopbot_usb_devices()
+    fn cached_usb_presence(&self) -> (bool, bool) {
+        if let Ok(guard) = self.usb_presence_cache.lock() {
+            if let Some((captured_at, v2xx, spindle)) = *guard {
+                if captured_at.elapsed() < USB_PRESENCE_CACHE_TTL {
+                    return (v2xx, spindle);
+                }
+            }
+        }
+        let pair = list_shopbot_usb_devices()
             .map(|devs| {
                 let v2xx = devs
                     .iter()
@@ -361,11 +374,39 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 (v2xx, spindle)
             })
             .unwrap_or((false, false));
+        if let Ok(mut guard) = self.usb_presence_cache.lock() {
+            *guard = Some((Instant::now(), pair.0, pair.1));
+        }
+        pair
+    }
+
+    fn cached_profile_placeholder_count(&self, profile: &MachineProfile) -> usize {
+        if let Ok(guard) = self.profile_placeholder_cache.lock() {
+            if let Some((ref id, rev, count)) = *guard {
+                if *id == profile.id && rev == profile.revision {
+                    return count;
+                }
+            }
+        }
+        let count = validate_profile(profile).placeholder_fields.len();
+        if let Ok(mut guard) = self.profile_placeholder_cache.lock() {
+            *guard = Some((profile.id.clone(), profile.revision, count));
+        }
+        count
+    }
+
+    /// Builds a consistent snapshot of all five separated state domains.
+    ///
+    /// Performs only passive `LEVEL 0` USB presence enumeration (cached at 1 Hz; never opens
+    /// any device and never blocks or fails when the ShopBot is powered off or unplugged).
+    pub fn snapshot(&self) -> DaemonSnapshot {
+        let (v2xx_usb_present, spindle_usb_present) = self.cached_usb_presence();
 
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let tel = self.sim.telemetry();
         let active_profile = self.sim.engine.profile();
-        let active_validation = validate_profile(active_profile);
+        let active_profile_placeholder_count =
+            self.cached_profile_placeholder_count(active_profile);
         let mut snap = DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
@@ -394,7 +435,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             active_profile_name: active_profile.name.clone(),
             active_profile_revision: active_profile.revision,
             active_profile_lifecycle: lifecycle_stage_label(&active_profile.lifecycle).to_owned(),
-            active_profile_placeholder_count: active_validation.placeholder_fields.len(),
+            active_profile_placeholder_count,
             active_profile_is_fallback: self.sim.profile_is_fallback,
             active_job_override: self.sim.active_job_override.clone(),
             resolved_requirements: self.sim.resolved_requirements(),
@@ -2054,6 +2095,91 @@ mod tests {
         .expect("live journal reconciles directly into RecoveryPlan");
         assert_eq!(rec.last_confirmed_event, Some(plan.events[2].id));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_rejects_oversized_request_and_refuses_unlinking_non_socket_file() {
+        use crate::ipc_unix::{
+            probe_unix_socket, serve_unix_socket, UnixSocketProbe, MAX_IPC_REQUEST_BYTES,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // 1. Non-socket path must NEVER be unlinked by serve_unix_socket!
+        let decoy = std::env::temp_dir().join(format!("fabsbp-decoy-{}.txt", std::process::id()));
+        std::fs::write(&decoy, b"keep-me").expect("write decoy");
+        assert!(matches!(
+            probe_unix_socket(&decoy),
+            UnixSocketProbe::UnsafeOrError(_)
+        ));
+        let daemon_ref = Arc::new(Mutex::new(MachineDaemon::new_offline()));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(serve_unix_socket(&decoy, &daemon_ref, &stop).is_err());
+        assert!(decoy.exists(), "regular file must not be deleted");
+        let _ = std::fs::remove_file(&decoy);
+
+        // 2. Oversized NDJSON request (> 1 MiB) is rejected cleanly with PAYLOAD_TOO_LARGE.
+        let sock = std::env::temp_dir().join(format!("fabsbp-aud013-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let server_sock = sock.clone();
+        let server_daemon = Arc::clone(&daemon_ref);
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_unix_socket(&server_sock, &server_daemon, &server_stop);
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let mut stream = UnixStream::connect(&sock).expect("connect to test socket");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let huge = vec![b'a'; MAX_IPC_REQUEST_BYTES + 128];
+        let _ = stream.write_all(&huge);
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader
+            .read_line(&mut resp_line)
+            .expect("read error response");
+        let resp: DaemonResponse = serde_json::from_str(resp_line.trim()).expect("valid json");
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. } if code == "PAYLOAD_TOO_LARGE"
+        ));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn load_sbp_file_reports_first_compile_error_details() {
+        let dir = std::env::temp_dir().join(format!("fabsbp-aud013-sbp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let bad_sbp = dir.join("bad.sbp");
+        std::fs::write(&bad_sbp, "SA\nUNKNOWN_CMD,1,2\n").expect("write bad sbp");
+
+        let mut daemon = MachineDaemon::new_offline();
+        let err = daemon
+            .sim
+            .load_sbp_file(&bad_sbp.to_string_lossy())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ligne 2"),
+            "compile error message must surface the offending line number, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

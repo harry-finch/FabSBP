@@ -384,15 +384,17 @@ impl SimulationEngine {
             });
         }
 
-        let Some(plan) = self.plan.clone() else {
-            return Err(EngineError::NoJobLoaded);
+        let (total_events, ev) = {
+            let Some(plan) = self.plan.as_ref() else {
+                return Err(EngineError::NoJobLoaded);
+            };
+            let total = plan.events.len();
+            if self.next_event_idx >= total {
+                self.finish_job()?;
+                return Ok(None);
+            }
+            (total, plan.events[self.next_event_idx].clone())
         };
-        if self.next_event_idx >= plan.events.len() {
-            self.finish_job()?;
-            return Ok(None);
-        }
-
-        let ev = plan.events[self.next_event_idx].clone();
         let step_result = self.execute_single_event(&ev);
         match step_result {
             Ok((blocks_sent, note, entered_pause)) => {
@@ -407,7 +409,7 @@ impl SimulationEngine {
                 self.next_event_idx += 1;
 
                 if matches!(ev.kind, ExecutionEventKind::ProgramEnd)
-                    || self.next_event_idx >= plan.events.len()
+                    || self.next_event_idx >= total_events
                 {
                     self.finish_job()?;
                 } else if entered_pause {

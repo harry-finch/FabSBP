@@ -10,9 +10,9 @@ agent = "agy"
 
 [[test]]
 type = "url"
-titre = "Maquette UX/UI (M7B)"
+titre = "Application bureau FabSBP (Tauri v2 / Vite dev)"
 url = "http://localhost:5173"
-commande = "npm run dev"
+commande = "npm run tauri dev"
 dossier = "ui"
 
 [tailles]

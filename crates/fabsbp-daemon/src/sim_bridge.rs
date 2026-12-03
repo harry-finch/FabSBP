@@ -144,7 +144,21 @@ impl SimSession {
 
     /// Compiles and loads an `.sbp` file from disk into `SimulationEngine` + preview cache.
     pub fn load_sbp_file(&mut self, path_str: &str) -> Result<JobPreviewDto, DaemonError> {
+        /// Maximum `.sbp` source file size accepted by the daemon (`16 MiB`, `AUD-013`).
+        const MAX_SBP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
         let path = Path::new(path_str);
+        let meta = std::fs::metadata(path).map_err(|e| {
+            DaemonError::Ipc(format!(
+                "lecture métadonnées fichier .sbp impossible ({path_str}) : {e}"
+            ))
+        })?;
+        if meta.len() > MAX_SBP_FILE_BYTES {
+            return Err(DaemonError::Ipc(format!(
+                "fichier .sbp trop volumineux ({} octets, limite {MAX_SBP_FILE_BYTES} octets)",
+                meta.len()
+            )));
+        }
         let raw = std::fs::read_to_string(path).map_err(|e| {
             DaemonError::Ipc(format!(
                 "lecture fichier .sbp impossible ({path_str}) : {e}"
@@ -155,8 +169,11 @@ impl SimSession {
             .and_then(|n| n.to_str())
             .unwrap_or("job.sbp");
         let plan = compile_sbp(display_name, &raw).map_err(|f| {
+            let first_detail = f.errors.first().map_or_else(String::new, |err| {
+                format!(" — ligne {} [{}] : {}", err.line, err.code, err.message)
+            });
             DaemonError::Ipc(format!(
-                "compilation .sbp refusée ({} erreur(s))",
+                "compilation .sbp refusée ({} erreur(s){first_detail})",
                 f.errors.len()
             ))
         })?;

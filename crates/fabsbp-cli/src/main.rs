@@ -684,7 +684,7 @@ fn run_probe_non_motion(
         && v2xx.positions_stable_during_soak
         && spindle
             .as_ref()
-            .map_or(true, |sp| sp.write_ack_ok && sp.restore_ack_ok);
+            .is_none_or(|sp| sp.write_ack_ok && sp.restore_ack_ok);
     if all_ok {
         println!("Verdict M10            : PASS (aucun mouvement ni sortie 0xF0)");
         ExitCode::SUCCESS

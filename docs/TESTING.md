@@ -1,6 +1,6 @@
 # Stratégie de test et de validation
 
-> **État actuel (`M3.1` / `R-022`)** : le workspace Rust multi-crates (`Cargo.toml`) compile et exécute ses tests unitaires hors ligne (`LEVEL 0 — OFFLINE ONLY`). Aucune interface graphique (`package.json`) ni aucun essai matériel n’existe encore.
+> **État actuel (`M13` / `R-017` + `INT-AUDIT-01`)** : le workspace Rust multi-crates (`Cargo.toml`, 7 crates, 60 tests unitaires), la passerelle bureau Tauri v2 (`ui/src-tauri/`) et l’interface Svelte 5 (`ui/`, `svelte-check` 0 erreur/avertissement) sont vérifiés en continu (`.github/workflows/ci.yml`), et la chaîne matérielle macOS est validée en direct sur la ShopBot PRS jusqu’à `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`OUT == 0x00`). La reprise matérielle (`M14`), la broche/sorties (`M15`, `LEVEL 7`) et l’usinage (`M16`–`M17`, `LEVEL 8`) restent à qualifier.
 
 ## 1. Pyramide de vérification
 
