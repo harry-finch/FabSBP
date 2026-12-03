@@ -92,6 +92,37 @@ fn is_xy_homed(machine: &MachineState) -> bool {
         && machine.homed_axes.get(&Axis::Y) == Some(&TrustLevel::Trusted)
 }
 
+fn resolve_resume_start_index(
+    plan: &ExecutionPlan,
+    replay: &JournalReplaySummary,
+) -> Result<(usize, usize), JournalError> {
+    let mut resume_idx = match replay.last_confirmed_event {
+        Some(id) => {
+            let idx = plan
+                .events
+                .iter()
+                .position(|ev| ev.id == id)
+                .ok_or(JournalError::UnknownConfirmedEvent { event_id: id })?;
+            let next = idx + 1;
+            if next >= plan.events.len() {
+                return Err(JournalError::NoResumableEventRemaining);
+            }
+            next
+        }
+        None => 0,
+    };
+
+    let mut skipped_hooks = 0_usize;
+    while resume_idx < plan.events.len() && is_non_replayable(&plan.events[resume_idx].kind) {
+        skipped_hooks += 1;
+        resume_idx += 1;
+    }
+    if resume_idx >= plan.events.len() {
+        return Err(JournalError::NoResumableEventRemaining);
+    }
+    Ok((resume_idx, skipped_hooks))
+}
+
 /// Plans a safe, inspectable recovery from a compiled `ExecutionPlan` and durable journal replay.
 pub fn plan_recovery(
     plan: &ExecutionPlan,
@@ -109,20 +140,7 @@ pub fn plan_recovery(
         return Err(JournalError::EmptyPlan);
     }
 
-    let confirmed_idx = replay
-        .last_confirmed_event
-        .and_then(|id| plan.events.iter().position(|ev| ev.id == id));
-
-    let mut resume_idx = confirmed_idx.map_or(0, |idx| (idx + 1).min(plan.events.len() - 1));
-
-    let mut skipped_hooks = 0_usize;
-    while resume_idx < plan.events.len() && is_non_replayable(&plan.events[resume_idx].kind) {
-        skipped_hooks += 1;
-        resume_idx += 1;
-    }
-    if resume_idx >= plan.events.len() {
-        return Err(JournalError::NoResumableEventRemaining);
-    }
+    let (resume_idx, skipped_hooks) = resolve_resume_start_index(plan, replay)?;
 
     let target_event = &plan.events[resume_idx];
     let restored_program_state = plan

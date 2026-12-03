@@ -1981,4 +1981,79 @@ mod tests {
             "LiveConnectManual must fail closed when active profile is a simulation fallback"
         );
     }
+
+    #[test]
+    fn consecutive_sim_and_live_jobs_preserve_separate_exclusive_journals_readable_for_recovery() {
+        use crate::live_bridge::LiveJournalState;
+        use fabsbp_journal::{load_journal, plan_recovery, FailureClass, JournalRecordKind};
+        use fabsbp_protocol::live_dry_run::LiveJobPhase;
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!("fabsbp-aud010-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp journal dir");
+
+        // 1. Consecutive SimSession loads never overwrite/truncate the previous journal.
+        let mut daemon = MachineDaemon::new_offline();
+        daemon.sim.journals_dir.clone_from(&dir);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        let fixture_str = fixture.to_string_lossy().into_owned();
+
+        daemon
+            .sim
+            .load_sbp_file(&fixture_str)
+            .expect("first sim load");
+        let first_path = daemon.sim.journal_path.clone();
+        daemon
+            .sim
+            .load_sbp_file(&fixture_str)
+            .expect("second sim load");
+        let second_path = daemon.sim.journal_path.clone();
+
+        assert_ne!(
+            first_path, second_path,
+            "consecutive jobs must allocate distinct journal files"
+        );
+        assert!(first_path.exists());
+        assert!(second_path.exists());
+        let first_replay = load_journal(&first_path).expect("first sim journal readable");
+        let second_replay = load_journal(&second_path).expect("second sim journal readable");
+        assert_eq!(first_replay.identity.job_id, "01-contour-metrique.sbp");
+        assert_eq!(second_replay.identity.job_id, "01-contour-metrique.sbp");
+
+        // 2. Live LEVEL 6 bridge writes a genuine fabsbp-journal compatible with plan_recovery.
+        let plan = daemon.sim.engine.plan().expect("plan loaded").clone();
+        let profile = daemon.sim.engine.profile().clone();
+        let mut live_journal = LiveJournalState::new(dir.clone());
+        let live_path = live_journal
+            .start_job(
+                &plan,
+                &profile,
+                HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            )
+            .expect("start live journal");
+        assert_eq!(live_journal.last_path(), Some(&live_path));
+
+        live_journal.sync_progress(3, LiveJobPhase::Running);
+        live_journal.record(JournalRecordKind::PauseRequested, true);
+        live_journal.sync_progress(3, LiveJobPhase::Paused);
+
+        let live_replay = load_journal(&live_path).expect("live journal replays cleanly");
+        assert_eq!(live_replay.last_confirmed_event, Some(plan.events[2].id));
+        assert!(live_replay.paused_cleanly);
+
+        let rec = plan_recovery(
+            &plan,
+            &live_replay.identity,
+            &live_replay,
+            FailureClass::HostUsbDisconnect,
+            &fabsbp_core::MachineState::default(),
+            2.0,
+        )
+        .expect("live journal reconciles directly into RecoveryPlan");
+        assert_eq!(rec.last_confirmed_event, Some(plan.events[2].id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

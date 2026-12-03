@@ -226,7 +226,11 @@ impl SimulationEngine {
         };
 
         self.journal = match journal_path {
-            Some(path) => Some(AppendJournal::create(path, &identity, self.clock_ms)?),
+            Some(path) => Some(AppendJournal::create_exclusive(
+                path,
+                &identity,
+                self.clock_ms,
+            )?),
             None => None,
         };
 

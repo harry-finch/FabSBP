@@ -8,7 +8,8 @@ pub use recovery::{
     ReentryStep,
 };
 pub use store::{
-    load_journal, AppendJournal, ExecutionCheckpoint, JournalEntry, JournalReplaySummary,
+    allocate_unique_journal_path, default_journal_dir, load_journal, AppendJournal,
+    ExecutionCheckpoint, JournalEntry, JournalReplaySummary,
 };
 
 use fabsbp_core::{EventId, HardwareAuthorityLevel};
@@ -24,8 +25,18 @@ pub enum JournalError {
     Serde(String),
     #[error("journal corrompu à la ligne {line} : {detail}")]
     CorruptJournal { line: usize, detail: String },
+    #[error(
+        "discontinuité de séquence du journal à la ligne {line} (attendu {expected}, lu {found})"
+    )]
+    SequenceDiscontinuity {
+        expected: u64,
+        found: u64,
+        line: usize,
+    },
     #[error("en-tête JobLoaded (identité du job) absent du journal")]
     MissingJobIdentity,
+    #[error("événement confirmé {event_id:?} introuvable dans le plan d'exécution")]
+    UnknownConfirmedEvent { event_id: EventId },
     #[error("identité incompatible pour reprise automatique : {0}")]
     IdentityMismatch(String),
     #[error("le job est déjà terminé dans le journal")]
@@ -250,5 +261,102 @@ mod tests {
         .unwrap();
         assert_eq!(rec.strategy, RecoveryStrategy::FastResume);
         assert_eq!(rec.required_operator_checks.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_confirmed_event_instead_of_rewinding_to_zero() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("unknown-ev");
+        let mut journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        let bogus_id = EventId(999_999);
+        journal
+            .append(1100, JournalRecordKind::EventConfirmed(bogus_id), true)
+            .unwrap();
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let err = plan_recovery(
+            &plan,
+            &identity,
+            &replay,
+            FailureClass::DaemonCrash,
+            &MachineState::default(),
+            0.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            JournalError::UnknownConfirmedEvent { event_id: bogus_id }
+        );
+    }
+
+    #[test]
+    fn rejects_resume_when_last_event_is_already_confirmed_without_replaying_it() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("last-ev");
+        let mut journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        let last_ev = plan.events.last().expect("non-empty plan").id;
+        journal
+            .append(1100, JournalRecordKind::EventConfirmed(last_ev), true)
+            .unwrap();
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let err = plan_recovery(
+            &plan,
+            &identity,
+            &replay,
+            FailureClass::DaemonCrash,
+            &MachineState::default(),
+            0.0,
+        )
+        .unwrap_err();
+        assert_eq!(err, JournalError::NoResumableEventRemaining);
+    }
+
+    #[test]
+    fn detects_sequence_gap_or_duplicate_in_journal() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("seq-gap");
+        let journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        drop(journal);
+
+        // Append a valid JSON line skipping seq 2 (jumping straight to seq 4).
+        let bogus = JournalEntry {
+            seq: 4,
+            timestamp_ms: 1200,
+            kind: JournalRecordKind::PauseRequested,
+        };
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(raw, "{}", serde_json::to_string(&bogus).unwrap()).unwrap();
+        drop(raw);
+
+        let err = load_journal(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            err,
+            JournalError::SequenceDiscontinuity {
+                expected: 2,
+                found: 4,
+                line: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn create_exclusive_refuses_to_overwrite_existing_journal() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("exclusive");
+        let _first = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        let err = AppendJournal::create_exclusive(&path, &identity, 2000).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, JournalError::Io(_)));
     }
 }

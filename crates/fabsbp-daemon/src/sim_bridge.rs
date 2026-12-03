@@ -14,7 +14,9 @@ use crate::workflow::{
 };
 use crate::DaemonError;
 use fabsbp_core::{ExecutionLifecycle, Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
-use fabsbp_journal::{FailureClass, RecoveryPlan};
+use fabsbp_journal::{
+    allocate_unique_journal_path, default_journal_dir, FailureClass, RecoveryPlan,
+};
 use fabsbp_profile::validate_profile;
 use fabsbp_profile::{
     default_tool_change_actions, parse_profile_toml, DustExtractionConfig, DustExtractionMode,
@@ -26,9 +28,6 @@ use fabsbp_profile::{
 use fabsbp_protocol::fake::InjectedFault;
 use fabsbp_sbp::compile_sbp;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Active offline simulation session owned by `MachineDaemon` (`LEVEL 0 — OFFLINE ONLY`).
 pub struct SimSession {
@@ -41,6 +40,7 @@ pub struct SimSession {
     pub preview: Option<JobPreviewDto>,
     pub last_preflight: Option<PreflightReport>,
     pub last_recovery_plan: Option<RecoveryPlan>,
+    pub journals_dir: PathBuf,
     pub journal_path: PathBuf,
     pub dust_active: bool,
 }
@@ -55,11 +55,8 @@ impl SimSession {
     pub fn with_profiles_dir(profiles_dir: PathBuf) -> Self {
         let (profile, active_profile_path, profile_is_fallback) =
             load_default_workshop_profile(&profiles_dir);
-        let session_seq = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let journal_path = std::env::temp_dir().join(format!(
-            "fabsbp-daemon-job-{}-{session_seq}.ndjson",
-            std::process::id()
-        ));
+        let journals_dir = default_journal_dir();
+        let journal_path = allocate_unique_journal_path(&journals_dir, "sim-job");
         Self {
             engine: SimulationEngine::new(profile),
             profiles_dir,
@@ -70,6 +67,7 @@ impl SimSession {
             preview: None,
             last_preflight: None,
             last_recovery_plan: None,
+            journals_dir,
             journal_path,
             dust_active: false,
         }
@@ -163,9 +161,11 @@ impl SimSession {
             ))
         })?;
 
+        let next_journal_path = allocate_unique_journal_path(&self.journals_dir, "sim-job");
         self.engine
-            .load_job(display_name, plan.clone(), Some(&self.journal_path))
+            .load_job(display_name, plan.clone(), Some(&next_journal_path))
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.journal_path = next_journal_path;
 
         let timeline = self
             .engine

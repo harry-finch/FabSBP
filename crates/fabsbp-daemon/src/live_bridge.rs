@@ -6,8 +6,12 @@
 
 use crate::{DaemonError, DaemonSnapshot};
 use fabsbp_core::{
-    Axis, ControllerConnection, ExecutionLifecycle, HardwareAuthorityLevel, MachineState, Point3Mm,
-    TrustLevel, ZEstablishmentMethod, ZReferenceSurface,
+    Axis, ControllerConnection, EventId, ExecutionLifecycle, HardwareAuthorityLevel, MachineState,
+    Point3Mm, TrustLevel, ZEstablishmentMethod, ZReferenceSurface,
+};
+use fabsbp_journal::{
+    allocate_unique_journal_path, default_journal_dir, AppendJournal, JobIdentity,
+    JournalRecordKind,
 };
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
@@ -22,10 +26,120 @@ use fabsbp_protocol::ControllerTransport;
 use fabsbp_sbp::{
     ExecutionEventKind, ExecutionPlan, JobTimeline, RuntimeEtaSnapshot, SpindleIntent,
 };
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Durable per-run `fabsbp-journal` state shared across `LEVEL 6` live operations (`AUD-010`).
+pub(crate) struct LiveJournalState {
+    journals_dir: PathBuf,
+    active: Option<AppendJournal>,
+    plan_event_ids: Vec<EventId>,
+    last_recorded_completed_count: usize,
+    last_recorded_phase: LiveJobPhase,
+    last_journal_path: Option<PathBuf>,
+    last_journal_error: Option<String>,
+}
+
+impl LiveJournalState {
+    pub(crate) fn new(journals_dir: PathBuf) -> Self {
+        Self {
+            journals_dir,
+            active: None,
+            plan_event_ids: Vec::new(),
+            last_recorded_completed_count: 0,
+            last_recorded_phase: LiveJobPhase::Idle,
+            last_journal_path: None,
+            last_journal_error: None,
+        }
+    }
+
+    pub(crate) fn start_job(
+        &mut self,
+        plan: &ExecutionPlan,
+        profile: &MachineProfile,
+        authority: HardwareAuthorityLevel,
+    ) -> Result<PathBuf, DaemonError> {
+        let path = allocate_unique_journal_path(&self.journals_dir, "live-m13");
+        let identity = JobIdentity {
+            job_id: plan.source_file.clone(),
+            source_sha256: plan.source_sha256.clone(),
+            plan_sha256: plan.plan_sha256.clone(),
+            compiler_version: plan.compiler_version.clone(),
+            profile_id: profile.id.clone(),
+            profile_revision: profile.revision,
+            authority_at_start: authority,
+        };
+        let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
+            .map_err(|e| DaemonError::Ipc(format!("création du journal durable refusée : {e}")))?;
+        self.active = Some(journal);
+        self.plan_event_ids = plan.events.iter().map(|ev| ev.id).collect();
+        self.last_recorded_completed_count = 0;
+        self.last_recorded_phase = LiveJobPhase::Running;
+        self.last_journal_path = Some(path.clone());
+        self.last_journal_error = None;
+        Ok(path)
+    }
+
+    pub(crate) fn record(&mut self, kind: JournalRecordKind, sync_data: bool) {
+        if let Some(ref mut journal) = self.active {
+            if let Err(err) = journal.append(now_epoch_ms(), kind, sync_data) {
+                self.last_journal_error = Some(format!("erreur écriture journal durable : {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn sync_from_telemetry(&mut self, tel: &LiveV2xxTelemetry) {
+        self.sync_progress(tel.job_completed_events, tel.job_phase);
+    }
+
+    pub(crate) fn sync_progress(&mut self, completed_events: usize, phase: LiveJobPhase) {
+        if self.active.is_none() {
+            return;
+        }
+        let completed = completed_events.min(self.plan_event_ids.len());
+        if completed > self.last_recorded_completed_count {
+            let new_ids: Vec<EventId> =
+                self.plan_event_ids[self.last_recorded_completed_count..completed].to_vec();
+            for ev_id in new_ids {
+                self.record(JournalRecordKind::EventConfirmed(ev_id), false);
+            }
+            self.last_recorded_completed_count = completed;
+        }
+        if phase != self.last_recorded_phase {
+            match phase {
+                LiveJobPhase::Paused => {
+                    self.record(JournalRecordKind::PauseConfirmed, true);
+                }
+                LiveJobPhase::Completed => {
+                    self.record(JournalRecordKind::JobCompleted, true);
+                    self.active = None;
+                }
+                LiveJobPhase::Aborted => {
+                    self.record(JournalRecordKind::Aborted, true);
+                    self.active = None;
+                }
+                LiveJobPhase::Faulted => {
+                    self.record(JournalRecordKind::ControllerLost, true);
+                    self.active = None;
+                }
+                LiveJobPhase::Running | LiveJobPhase::Idle => {}
+            }
+            self.last_recorded_phase = phase;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_path(&self) -> Option<&PathBuf> {
+        self.last_journal_path.as_ref()
+    }
+}
 
 /// Active live V2xx controller state owned by `MachineDaemon` (`LEVEL 5` / `LEVEL 6` dry-run).
 pub struct LiveManualBridge {
@@ -34,7 +148,7 @@ pub struct LiveManualBridge {
     machine_state: MachineState,
     pending_z_probe_surface: Option<ZReferenceSurface>,
     dry_run_unlocked: bool,
-    journal_path: PathBuf,
+    journal: Mutex<LiveJournalState>,
     default_jog_speed_xy_mm_s: f64,
     default_jog_speed_z_mm_s: f64,
 }
@@ -44,15 +158,13 @@ impl LiveManualBridge {
     pub fn connect() -> Result<Self, DaemonError> {
         let session = LiveV2xxManualSession::connect(HardwareAuthorityLevel::Level5ManualMotion)
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
-        let journal_path =
-            std::env::temp_dir().join(format!("fabsbp-m13-live-{}.ndjson", std::process::id()));
         Ok(Self {
             session,
             work_origin_machine_mm: Point3Mm::default(),
             machine_state: MachineState::default(),
             pending_z_probe_surface: None,
             dry_run_unlocked: false,
-            journal_path,
+            journal: Mutex::new(LiveJournalState::new(default_journal_dir())),
             default_jog_speed_xy_mm_s: 35.0,
             default_jog_speed_z_mm_s: 20.0,
         })
@@ -71,39 +183,24 @@ impl LiveManualBridge {
     /// Explicitly unlocks or re-locks `LEVEL 6 — DRY-RUN AUTOMATIC EXECUTION` (`OUT == 0x00`).
     pub fn set_dry_run_unlocked(&mut self, unlocked: bool) {
         self.dry_run_unlocked = unlocked;
-        self.append_journal_event(
-            if unlocked {
-                "level6_dry_run_unlocked"
-            } else {
-                "level6_dry_run_locked"
+        self.record_journal(
+            JournalRecordKind::WorkflowStepExecuted {
+                sequence: "level6_authority".to_owned(),
+                step_index: 0,
+                action: if unlocked {
+                    "level6_dry_run_unlocked".to_owned()
+                } else {
+                    "level6_dry_run_locked".to_owned()
+                },
+                detail: "OUT verrouille a 0x00".to_owned(),
             },
-            "OUT verrouille a 0x00",
+            true,
         );
     }
 
-    fn append_journal_event(&self, kind: &str, detail: &str) {
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let tel = self.session.telemetry();
-        let entry = serde_json::json!({
-            "ts_ms": ts_ms,
-            "kind": kind,
-            "detail": detail,
-            "authority": self.authority().as_u8(),
-            "axis_steps": tel.axis_steps,
-            "outputs_low": tel.outputs_low,
-            "completed_events": tel.job_completed_events,
-            "inhibited_outputs": tel.inhibited_outputs_count,
-        });
-        if let Ok(line) = serde_json::to_string(&entry) {
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.journal_path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+    fn record_journal(&self, kind: JournalRecordKind, sync_data: bool) {
+        if let Ok(mut guard) = self.journal.lock() {
+            guard.record(kind, sync_data);
         }
     }
 
@@ -571,27 +668,36 @@ impl LiveManualBridge {
             safe_z_machine_steps,
             steps,
         };
-        self.append_journal_event(
-            "level6_dry_run_started",
-            &format!("{} ({} ev)", plan.source_file, plan.events.len()),
-        );
-        self.session
-            .start_dry_run_job(self.authority(), job)
-            .map_err(|e| DaemonError::Ipc(e.to_string()))
+        {
+            let mut guard = self
+                .journal
+                .lock()
+                .map_err(|_| DaemonError::Ipc("verrou journal durable corrompu".to_owned()))?;
+            guard.start_job(plan, profile, self.authority())?;
+        }
+        if let Err(err) = self.session.start_dry_run_job(self.authority(), job) {
+            self.record_journal(JournalRecordKind::Aborted, true);
+            if let Ok(mut guard) = self.journal.lock() {
+                guard.active = None;
+                guard.last_recorded_phase = LiveJobPhase::Idle;
+            }
+            return Err(DaemonError::Ipc(err.to_string()));
+        }
+        Ok(())
     }
 
     pub fn pause_job(&self) {
-        self.append_journal_event("level6_pause_requested", "pause propre 0x78 + SafeZ");
+        self.record_journal(JournalRecordKind::PauseRequested, true);
         self.session.pause_job();
     }
 
     pub fn resume_job(&self) {
-        self.append_journal_event("level6_resume_requested", "reprise exacte");
+        self.record_journal(JournalRecordKind::Resumed, true);
         self.session.resume_job();
     }
 
     pub fn abort_job(&self) {
-        self.append_journal_event("level6_abort_requested", "arret propre 0x78 + SafeZ + 0xC0");
+        self.record_journal(JournalRecordKind::Aborted, true);
         self.session.stop_motion();
     }
 
@@ -604,6 +710,7 @@ impl LiveManualBridge {
     }
 
     pub fn set_feed_override(&self, pct: u16) {
+        self.record_journal(JournalRecordKind::FeedOverrideChanged(pct), false);
         self.session.set_feed_override_pct(pct);
     }
 
@@ -641,7 +748,15 @@ impl LiveManualBridge {
         if segs.is_empty() {
             return Ok(());
         }
-        self.append_journal_event("level6_post_job_park", "degagement Z + parcage OUT=0");
+        self.record_journal(
+            JournalRecordKind::WorkflowStepExecuted {
+                sequence: "post_job".to_owned(),
+                step_index: 0,
+                action: "level6_post_job_park".to_owned(),
+                detail: "degagement Z + parcage OUT=0".to_owned(),
+            },
+            true,
+        );
         self.session
             .enqueue_move_segments(segs)
             .map_err(|e| DaemonError::Ipc(e.to_string()))
@@ -651,13 +766,19 @@ impl LiveManualBridge {
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn overlay_snapshot(&self, snap: &mut DaemonSnapshot, timeline: Option<&JobTimeline>) {
         let tel = self.session.telemetry();
+        let journal_err = if let Ok(mut guard) = self.journal.lock() {
+            guard.sync_from_telemetry(&tel);
+            guard.last_journal_error.clone()
+        } else {
+            None
+        };
         snap.live_mode = true;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
         snap.live_jog_lease_id = self.session.active_jog_lease_id();
         snap.position_provenance = tel.position_provenance;
         snap.live_moving = tel.moving;
-        snap.live_last_error.clone_from(&tel.last_error);
+        snap.live_last_error = tel.last_error.clone().or(journal_err);
         snap.live_active_operation.clone_from(&tel.active_operation);
         snap.live_plate_reminder = tel.z_probe_plate_reminder;
         snap.live_homing_repeatability_mm = tel.homing_xy_repeatability_mm;
