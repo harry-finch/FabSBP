@@ -2025,10 +2025,11 @@ mod tests {
 
     #[test]
     fn consecutive_sim_and_live_jobs_preserve_separate_exclusive_journals_readable_for_recovery() {
-        use crate::live_bridge::LiveJournalState;
-        use fabsbp_journal::{load_journal, plan_recovery, FailureClass, JournalRecordKind};
-        use fabsbp_protocol::live_dry_run::LiveJobPhase;
+        use crate::live_bridge::{spawn_live_journal_writer, LiveJournalState};
+        use fabsbp_journal::{load_journal, plan_recovery, FailureClass};
+        use fabsbp_protocol::live_dry_run::LiveJobEvent;
         use std::path::Path;
+        use std::sync::{mpsc, Arc, Mutex};
 
         let dir = std::env::temp_dir().join(format!("fabsbp-aud010-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2063,26 +2064,51 @@ mod tests {
         assert_eq!(first_replay.identity.job_id, "01-contour-metrique.sbp");
         assert_eq!(second_replay.identity.job_id, "01-contour-metrique.sbp");
 
-        // 2. Live LEVEL 6 bridge writes a genuine fabsbp-journal compatible with plan_recovery.
+        // 2. Worker-driven journal writer records transitions WITHOUT any UI polling (`overlay_snapshot`).
         let plan = daemon.sim.engine.plan().expect("plan loaded").clone();
         let profile = daemon.sim.engine.profile().clone();
-        let mut live_journal = LiveJournalState::new(dir.clone());
-        let live_path = live_journal
+        let journal = Arc::new(Mutex::new(LiveJournalState::new(dir.clone())));
+        let (tx, rx) = mpsc::channel();
+        let writer = spawn_live_journal_writer(Arc::clone(&journal), rx).expect("spawn writer");
+
+        let live_path = journal
+            .lock()
+            .unwrap()
             .start_job(
+                10,
                 &plan,
                 &profile,
                 HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
             )
-            .expect("start live journal");
-        assert_eq!(live_journal.last_path(), Some(&live_path));
+            .expect("start live journal run 10");
+        assert_eq!(journal.lock().unwrap().last_path(), Some(&live_path));
 
-        live_journal.sync_progress(3, LiveJobPhase::Running);
-        live_journal.record(JournalRecordKind::PauseRequested, true);
-        live_journal.sync_progress(3, LiveJobPhase::Paused);
+        tx.send(LiveJobEvent::Started { run_id: 10 }).unwrap();
+        tx.send(LiveJobEvent::EventConfirmed {
+            run_id: 10,
+            completed_count: 3,
+        })
+        .unwrap();
+        // Stale/foreign run_id events must NEVER close or alter run 10!
+        tx.send(LiveJobEvent::Completed {
+            run_id: 9,
+            total_events: plan.events.len(),
+        })
+        .unwrap();
+        tx.send(LiveJobEvent::PauseConfirmed { run_id: 10 })
+            .unwrap();
+        drop(tx);
+        writer.join().expect("writer drains cleanly");
 
+        assert_eq!(
+            journal.lock().unwrap().active_run_id(),
+            Some(10),
+            "foreign run_id Completed must not close run 10"
+        );
         let live_replay = load_journal(&live_path).expect("live journal replays cleanly");
         assert_eq!(live_replay.last_confirmed_event, Some(plan.events[2].id));
         assert!(live_replay.paused_cleanly);
+        assert!(!live_replay.completed);
 
         let rec = plan_recovery(
             &plan,
@@ -2094,6 +2120,60 @@ mod tests {
         )
         .expect("live journal reconciles directly into RecoveryPlan");
         assert_eq!(rec.last_confirmed_event, Some(plan.events[2].id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_journal_write_failure_preserves_cursor_and_surfaces_error() {
+        use crate::live_bridge::LiveJournalState;
+        use fabsbp_journal::{load_journal, JournalRecordKind};
+        use fabsbp_protocol::live_dry_run::LiveJobEvent;
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!("fabsbp-aud021-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut daemon = MachineDaemon::new_offline();
+        daemon.sim.journals_dir.clone_from(&dir);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        daemon
+            .sim
+            .load_sbp_file(&fixture.to_string_lossy())
+            .expect("load fixture");
+        let plan = daemon.sim.engine.plan().expect("plan").clone();
+        let profile = daemon.sim.engine.profile().clone();
+
+        let mut failing = LiveJournalState::new(dir.clone());
+        let fail_path = failing
+            .start_job(
+                11,
+                &plan,
+                &profile,
+                HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            )
+            .expect("start run 11");
+        failing.apply_worker_event(&LiveJobEvent::EventConfirmed {
+            run_id: 11,
+            completed_count: 1,
+        });
+        assert_eq!(failing.recorded_completed_count(), 1);
+        failing.fail_next_append = true;
+        failing.apply_worker_event(&LiveJobEvent::EventConfirmed {
+            run_id: 11,
+            completed_count: 3,
+        });
+        assert_eq!(
+            failing.recorded_completed_count(),
+            1,
+            "durable cursor must not advance past a failed journal append"
+        );
+        assert!(failing.last_error().is_some());
+        let fail_replay = load_journal(&fail_path).expect("partial journal stays readable");
+        assert_eq!(fail_replay.last_confirmed_event, Some(plan.events[0].id));
+        assert!(failing.record(JournalRecordKind::PauseRequested, true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

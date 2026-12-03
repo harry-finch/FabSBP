@@ -35,6 +35,8 @@ pub enum JournalError {
     },
     #[error("en-tête JobLoaded (identité du job) absent du journal")]
     MissingJobIdentity,
+    #[error("en-tête JobLoaded dupliqué à la ligne {line}")]
+    DuplicateJobIdentity { line: usize },
     #[error("événement confirmé {event_id:?} introuvable dans le plan d'exécution")]
     UnknownConfirmedEvent { event_id: EventId },
     #[error("identité incompatible pour reprise automatique : {0}")]
@@ -358,5 +360,23 @@ mod tests {
         let err = AppendJournal::create_exclusive(&path, &identity, 2000).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(matches!(err, JournalError::Io(_)));
+    }
+
+    #[test]
+    fn rejects_duplicate_job_loaded_header_in_journal() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("dup-header");
+        let mut journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        let mut altered = identity.clone();
+        altered.job_id = "hijacked.sbp".to_owned();
+        journal
+            .append(1100, JournalRecordKind::JobLoaded(altered), true)
+            .unwrap();
+        drop(journal);
+
+        let err = load_journal(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err, JournalError::DuplicateJobIdentity { line: 2 });
     }
 }

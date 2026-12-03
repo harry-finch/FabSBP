@@ -28,9 +28,25 @@ use fabsbp_core::Point3Mm;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Durable lifecycle & physical-confirmation event pushed directly by the V2xx worker thread
+/// to the daemon's journal writer (`INT-AUDIT-02.1`, strictly decoupled from UI polling).
+///
+/// `EventConfirmed` is ONLY emitted after `ST50` idle confirmation or a completed non-motion
+/// step boundary — NEVER from `ACK6` ring-buffer projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveJobEvent {
+    Started { run_id: u64 },
+    EventConfirmed { run_id: u64, completed_count: usize },
+    PauseConfirmed { run_id: u64 },
+    Resumed { run_id: u64 },
+    Completed { run_id: u64, total_events: usize },
+    Aborted { run_id: u64, detail: Option<String> },
+    Faulted { run_id: u64, detail: String },
+}
 
 /// Live execution phase of an automated `LEVEL 6` dry-run `.sbp` job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,6 +104,7 @@ pub enum LiveDryRunStep {
 /// Complete `LEVEL 6` dry-run job payload dispatched to the live V2xx worker thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveDryRunJob {
+    pub run_id: u64,
     pub source_file: String,
     pub total_plan_events: usize,
     pub planned_duration_s: f64,
@@ -249,6 +266,13 @@ pub struct DryRunControls<'a> {
     pub pause_flag: &'a Arc<AtomicBool>,
     pub resume_flag: &'a Arc<AtomicBool>,
     pub feed_override_pct: &'a Arc<AtomicU16>,
+    pub event_tx: Option<&'a mpsc::Sender<LiveJobEvent>>,
+}
+
+fn emit_job_event(controls: &DryRunControls<'_>, event: LiveJobEvent) {
+    if let Some(tx) = controls.event_tx {
+        let _ = tx.send(event);
+    }
 }
 
 enum StreamOutcome {
@@ -646,7 +670,8 @@ fn stream_blocks_interruptible(
             guard.position_mm = steps_to_mm(live_steps);
             guard.position_provenance = PositionProvenance::QueueProjected;
             if let Some(ev_i) = live_ev {
-                guard.job_completed_events = guard.job_completed_events.max(ev_i);
+                // ACK6 queue projection updates display preview ONLY — NEVER physical confirmation!
+                guard.job_projected_events = guard.job_projected_events.max(ev_i);
             }
             guard.job_elapsed_active_s =
                 (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
@@ -716,6 +741,7 @@ fn safe_retract_z(
 
 fn wait_while_paused(
     link: &mut Cp210xReadOnlyLink,
+    run_id: u64,
     paused_steps: [i32; 3],
     safe_z_steps: i32,
     pause_label: Option<&str>,
@@ -741,6 +767,7 @@ fn wait_while_paused(
         guard.job_phase = LiveJobPhase::Paused;
         guard.active_operation = Some(op_text);
     }
+    emit_job_event(controls, LiveJobEvent::PauseConfirmed { run_id });
 
     // Idle poll 0xE0 at ~10 Hz until Resume or Stop.
     loop {
@@ -758,7 +785,9 @@ fn wait_while_paused(
             guard.outputs_low = st.outputs_low;
             guard.in4_stop = st.in4_stop_triggered();
             guard.axis_steps = st.axis_steps;
+            guard.last_st50_axis_steps = st.axis_steps;
             guard.position_mm = steps_to_mm(st.axis_steps);
+            guard.position_provenance = PositionProvenance::ControllerSt50;
             guard.poll_count = guard.poll_count.saturating_add(1);
         }
         if st.in4_stop_triggered() {
@@ -774,6 +803,7 @@ fn wait_while_paused(
         guard.job_phase = LiveJobPhase::Running;
         guard.active_operation = Some("Reprise — retour à la position de pause...".to_owned());
     }
+    emit_job_event(controls, LiveJobEvent::Resumed { run_id });
     let cur = telemetry.lock().map_or(paused_steps, |g| g.axis_steps);
     let mut reentry = Vec::new();
     let dx = paused_steps[0] - cur[0];
@@ -799,8 +829,10 @@ fn wait_while_paused(
 
 fn clean_abort_disarm(
     link: &mut Cp210xReadOnlyLink,
+    run_id: u64,
     safe_z_steps: i32,
     in4_fault: bool,
+    controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
     if !in4_fault {
@@ -826,11 +858,30 @@ fn clean_abort_disarm(
         };
         guard.outputs_low = st.outputs_low;
         guard.axis_steps = st.axis_steps;
+        guard.last_st50_axis_steps = st.axis_steps;
         guard.position_mm = steps_to_mm(st.axis_steps);
+        guard.position_provenance = PositionProvenance::ControllerSt50;
         if in4_fault {
             guard.last_error =
                 Some("arrêt d'urgence Stop (IN4) déclenché pendant le job".to_owned());
         }
+    }
+    if in4_fault {
+        emit_job_event(
+            controls,
+            LiveJobEvent::Faulted {
+                run_id,
+                detail: "arrêt d'urgence Stop (IN4) déclenché pendant le job".to_owned(),
+            },
+        );
+    } else {
+        emit_job_event(
+            controls,
+            LiveJobEvent::Aborted {
+                run_id,
+                detail: None,
+            },
+        );
     }
     Ok(())
 }
@@ -849,8 +900,16 @@ pub(crate) fn execute_dry_run_job(
         if let Ok(mut guard) = telemetry.lock() {
             guard.moving = false;
             guard.active_operation = None;
+            guard.job_run_id = Some(job.run_id);
             guard.job_phase = LiveJobPhase::Aborted;
         }
+        emit_job_event(
+            controls,
+            LiveJobEvent::Aborted {
+                run_id: job.run_id,
+                detail: Some("annulé avant prise en charge worker".to_owned()),
+            },
+        );
         return Ok(());
     }
 
@@ -873,8 +932,10 @@ pub(crate) fn execute_dry_run_job(
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = true;
         guard.continuous_axis = None;
+        guard.job_run_id = Some(job.run_id);
         guard.job_phase = LiveJobPhase::Running;
-        guard.job_completed_events = 0;
+        guard.job_projected_events = 0;
+        guard.job_confirmed_events = 0;
         guard.job_total_events = job.total_plan_events;
         guard.job_planned_duration_s = job.planned_duration_s;
         guard.job_elapsed_active_s = 0.0;
@@ -883,11 +944,19 @@ pub(crate) fn execute_dry_run_job(
         guard.last_error = None;
         guard.active_operation = Some(format!("À vide (L6) : {}", job.source_file));
     }
+    emit_job_event(controls, LiveJobEvent::Started { run_id: job.run_id });
 
     let mut step_idx = 0_usize;
     while step_idx < job.steps.len() {
         if controls.stop_flag.load(Ordering::SeqCst) {
-            return clean_abort_disarm(link, job.safe_z_machine_steps, false, telemetry);
+            return clean_abort_disarm(
+                link,
+                job.run_id,
+                job.safe_z_machine_steps,
+                false,
+                controls,
+                telemetry,
+            );
         }
 
         if controls.pause_flag.load(Ordering::SeqCst) {
@@ -895,6 +964,7 @@ pub(crate) fn execute_dry_run_job(
             let p0 = Instant::now();
             let resumed = wait_while_paused(
                 link,
+                job.run_id,
                 cur,
                 job.safe_z_machine_steps,
                 None,
@@ -903,7 +973,14 @@ pub(crate) fn execute_dry_run_job(
             )?;
             paused_total_s += p0.elapsed().as_secs_f64();
             if !resumed {
-                return clean_abort_disarm(link, job.safe_z_machine_steps, false, telemetry);
+                return clean_abort_disarm(
+                    link,
+                    job.run_id,
+                    job.safe_z_machine_steps,
+                    false,
+                    controls,
+                    telemetry,
+                );
             }
             continue;
         }
@@ -919,11 +996,20 @@ pub(crate) fn execute_dry_run_job(
             LiveDryRunStep::InhibitedOutput {
                 event_index, label, ..
             } => {
+                let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
                     guard.inhibited_outputs_count = guard.inhibited_outputs_count.saturating_add(1);
-                    guard.job_completed_events = *event_index;
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
                     guard.active_operation = Some(format!("Inhibé (L6 OUT=0) : {label}"));
                 }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
                 step_idx += 1;
             }
             LiveDryRunStep::Dwell {
@@ -940,8 +1026,10 @@ pub(crate) fn execute_dry_run_job(
                     if controls.stop_flag.load(Ordering::SeqCst) {
                         return clean_abort_disarm(
                             link,
+                            job.run_id,
                             job.safe_z_machine_steps,
                             false,
+                            controls,
                             telemetry,
                         );
                     }
@@ -950,6 +1038,7 @@ pub(crate) fn execute_dry_run_job(
                         let p0 = Instant::now();
                         let resumed = wait_while_paused(
                             link,
+                            job.run_id,
                             cur,
                             job.safe_z_machine_steps,
                             None,
@@ -960,20 +1049,31 @@ pub(crate) fn execute_dry_run_job(
                         if !resumed {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 false,
+                                controls,
                                 telemetry,
                             );
                         }
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
+                let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
-                    guard.job_completed_events = *event_index + 1;
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
                     guard.job_elapsed_active_s =
                         (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                     guard.job_paused_s = paused_total_s;
                 }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
                 step_idx += 1;
             }
             LiveDryRunStep::OperatorPause {
@@ -991,6 +1091,7 @@ pub(crate) fn execute_dry_run_job(
                 let p0 = Instant::now();
                 let resumed = wait_while_paused(
                     link,
+                    job.run_id,
                     cur,
                     job.safe_z_machine_steps,
                     Some(&label),
@@ -999,14 +1100,30 @@ pub(crate) fn execute_dry_run_job(
                 )?;
                 paused_total_s += p0.elapsed().as_secs_f64();
                 if !resumed {
-                    return clean_abort_disarm(link, job.safe_z_machine_steps, false, telemetry);
+                    return clean_abort_disarm(
+                        link,
+                        job.run_id,
+                        job.safe_z_machine_steps,
+                        false,
+                        controls,
+                        telemetry,
+                    );
                 }
+                let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
-                    guard.job_completed_events = *event_index + 1;
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
                     guard.job_elapsed_active_s =
                         (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                     guard.job_paused_s = paused_total_s;
                 }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
                 step_idx += 1;
             }
             LiveDryRunStep::Linear {
@@ -1024,6 +1141,18 @@ pub(crate) fn execute_dry_run_job(
                         target_steps[2] - cur[2],
                     ];
                     if delta == [0, 0, 0] {
+                        let confirmed = *event_index + 1;
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                            guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                        }
+                        emit_job_event(
+                            controls,
+                            LiveJobEvent::EventConfirmed {
+                                run_id: job.run_id,
+                                completed_count: confirmed,
+                            },
+                        );
                         step_idx += 1;
                         continue;
                     }
@@ -1049,12 +1178,23 @@ pub(crate) fn execute_dry_run_job(
                         telemetry,
                     )? {
                         StreamOutcome::Finished => {
+                            let confirmed = *event_index + 1;
                             if let Ok(mut guard) = telemetry.lock() {
-                                guard.job_completed_events = *event_index + 1;
+                                guard.job_confirmed_events =
+                                    guard.job_confirmed_events.max(confirmed);
+                                guard.job_projected_events =
+                                    guard.job_projected_events.max(confirmed);
                                 guard.job_elapsed_active_s =
                                     (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                                 guard.job_paused_s = paused_total_s;
                             }
+                            emit_job_event(
+                                controls,
+                                LiveJobEvent::EventConfirmed {
+                                    run_id: job.run_id,
+                                    completed_count: confirmed,
+                                },
+                            );
                             step_idx += 1;
                         }
                         StreamOutcome::Paused => {
@@ -1062,6 +1202,7 @@ pub(crate) fn execute_dry_run_job(
                             let p0 = Instant::now();
                             let resumed = wait_while_paused(
                                 link,
+                                job.run_id,
                                 paused_at,
                                 job.safe_z_machine_steps,
                                 None,
@@ -1072,8 +1213,10 @@ pub(crate) fn execute_dry_run_job(
                             if !resumed {
                                 return clean_abort_disarm(
                                     link,
+                                    job.run_id,
                                     job.safe_z_machine_steps,
                                     false,
+                                    controls,
                                     telemetry,
                                 );
                             }
@@ -1081,16 +1224,20 @@ pub(crate) fn execute_dry_run_job(
                         StreamOutcome::Aborted => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 false,
+                                controls,
                                 telemetry,
                             );
                         }
                         StreamOutcome::In4Fault => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 true,
+                                controls,
                                 telemetry,
                             );
                         }
@@ -1143,6 +1290,18 @@ pub(crate) fn execute_dry_run_job(
                     let last_ev = chain.last().map_or(*event_index, |s| s.event_index);
                     let encoded = encode_continuous_polyline(cur, &chain)?;
                     if encoded.blocks.is_empty() {
+                        let confirmed = last_ev + 1;
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                            guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                        }
+                        emit_job_event(
+                            controls,
+                            LiveJobEvent::EventConfirmed {
+                                run_id: job.run_id,
+                                completed_count: confirmed,
+                            },
+                        );
                         step_idx = chain_end;
                         continue;
                     }
@@ -1172,12 +1331,23 @@ pub(crate) fn execute_dry_run_job(
                         telemetry,
                     )? {
                         StreamOutcome::Finished => {
+                            let confirmed = last_ev + 1;
                             if let Ok(mut guard) = telemetry.lock() {
-                                guard.job_completed_events = last_ev + 1;
+                                guard.job_confirmed_events =
+                                    guard.job_confirmed_events.max(confirmed);
+                                guard.job_projected_events =
+                                    guard.job_projected_events.max(confirmed);
                                 guard.job_elapsed_active_s =
                                     (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                                 guard.job_paused_s = paused_total_s;
                             }
+                            emit_job_event(
+                                controls,
+                                LiveJobEvent::EventConfirmed {
+                                    run_id: job.run_id,
+                                    completed_count: confirmed,
+                                },
+                            );
                             step_idx = chain_end;
                         }
                         StreamOutcome::Paused => {
@@ -1186,6 +1356,7 @@ pub(crate) fn execute_dry_run_job(
                             let p0 = Instant::now();
                             let resumed = wait_while_paused(
                                 link,
+                                job.run_id,
                                 paused_at,
                                 job.safe_z_machine_steps,
                                 None,
@@ -1196,8 +1367,10 @@ pub(crate) fn execute_dry_run_job(
                             if !resumed {
                                 return clean_abort_disarm(
                                     link,
+                                    job.run_id,
                                     job.safe_z_machine_steps,
                                     false,
+                                    controls,
                                     telemetry,
                                 );
                             }
@@ -1206,16 +1379,20 @@ pub(crate) fn execute_dry_run_job(
                         StreamOutcome::Aborted => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 false,
+                                controls,
                                 telemetry,
                             );
                         }
                         StreamOutcome::In4Fault => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 true,
+                                controls,
                                 telemetry,
                             );
                         }
@@ -1274,12 +1451,23 @@ pub(crate) fn execute_dry_run_job(
                         telemetry,
                     )? {
                         StreamOutcome::Finished => {
+                            let confirmed = *event_index + 1;
                             if let Ok(mut guard) = telemetry.lock() {
-                                guard.job_completed_events = *event_index + 1;
+                                guard.job_confirmed_events =
+                                    guard.job_confirmed_events.max(confirmed);
+                                guard.job_projected_events =
+                                    guard.job_projected_events.max(confirmed);
                                 guard.job_elapsed_active_s =
                                     (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                                 guard.job_paused_s = paused_total_s;
                             }
+                            emit_job_event(
+                                controls,
+                                LiveJobEvent::EventConfirmed {
+                                    run_id: job.run_id,
+                                    completed_count: confirmed,
+                                },
+                            );
                             step_idx += 1;
                             break;
                         }
@@ -1288,6 +1476,7 @@ pub(crate) fn execute_dry_run_job(
                             let p0 = Instant::now();
                             let resumed = wait_while_paused(
                                 link,
+                                job.run_id,
                                 paused_at,
                                 job.safe_z_machine_steps,
                                 None,
@@ -1298,8 +1487,10 @@ pub(crate) fn execute_dry_run_job(
                             if !resumed {
                                 return clean_abort_disarm(
                                     link,
+                                    job.run_id,
                                     job.safe_z_machine_steps,
                                     false,
+                                    controls,
                                     telemetry,
                                 );
                             }
@@ -1308,16 +1499,20 @@ pub(crate) fn execute_dry_run_job(
                         StreamOutcome::Aborted => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 false,
+                                controls,
                                 telemetry,
                             );
                         }
                         StreamOutcome::In4Fault => {
                             return clean_abort_disarm(
                                 link,
+                                job.run_id,
                                 job.safe_z_machine_steps,
                                 true,
+                                controls,
                                 telemetry,
                             );
                         }
@@ -1336,13 +1531,21 @@ pub(crate) fn execute_dry_run_job(
         )));
     }
     if st_end.in4_stop_triggered() {
-        return clean_abort_disarm(link, job.safe_z_machine_steps, true, telemetry);
+        return clean_abort_disarm(
+            link,
+            job.run_id,
+            job.safe_z_machine_steps,
+            true,
+            controls,
+            telemetry,
+        );
     }
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.active_operation = None;
         guard.job_phase = LiveJobPhase::Completed;
-        guard.job_completed_events = job.total_plan_events;
+        guard.job_confirmed_events = job.total_plan_events;
+        guard.job_projected_events = job.total_plan_events;
         guard.job_elapsed_active_s = (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
         guard.job_paused_s = paused_total_s;
         guard.outputs_low = st_end.outputs_low;
@@ -1351,5 +1554,12 @@ pub(crate) fn execute_dry_run_job(
         guard.position_mm = steps_to_mm(st_end.axis_steps);
         guard.position_provenance = PositionProvenance::ControllerSt50;
     }
+    emit_job_event(
+        controls,
+        LiveJobEvent::Completed {
+            run_id: job.run_id,
+            total_events: job.total_plan_events,
+        },
+    );
     Ok(())
 }

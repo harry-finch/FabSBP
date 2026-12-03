@@ -12,7 +12,9 @@
 //!   all finite moves cross-check exact `±0` step fidelity via `decode_step_stream`.
 
 use crate::live_constrained_motion::ConstrainedAxis;
-use crate::live_dry_run::{execute_dry_run_job, DryRunControls, LiveDryRunJob, LiveJobPhase};
+use crate::live_dry_run::{
+    execute_dry_run_job, DryRunControls, LiveDryRunJob, LiveJobEvent, LiveJobPhase,
+};
 use crate::live_readonly::{
     find_unique_device, sanitize_ascii, Cp210xReadOnlyLink, DiscoveredShopBotUsb, ShopBotUsbRole,
     SleepInhibitor, IO_TIMEOUT,
@@ -99,8 +101,12 @@ pub struct LiveV2xxTelemetry {
     pub z_probe_completed: bool,
     pub z_probe_repeatability_mm: Option<f64>,
     pub z_probe_plate_reminder: bool,
+    pub job_run_id: Option<u64>,
     pub job_phase: LiveJobPhase,
-    pub job_completed_events: usize,
+    /// Preview-only event progress estimated from `ACK6` queue slots (NEVER written as durable confirmation).
+    pub job_projected_events: usize,
+    /// Physically confirmed event count (`ST50` idle / completed step boundaries only).
+    pub job_confirmed_events: usize,
     pub job_total_events: usize,
     pub job_planned_duration_s: f64,
     pub job_elapsed_active_s: f64,
@@ -322,6 +328,12 @@ impl WorkerArbitration {
         self.cancelled_op_id == Some(op_id)
     }
 
+    /// Returns `true` if a `LEVEL 6` job is currently admitted (even before worker pickup) or active.
+    #[must_use]
+    pub fn has_active_job(&self) -> bool {
+        self.active_op_id.is_some() && self.active_is_job
+    }
+
     /// Returns `true` if any operation is currently admitted/active.
     #[must_use]
     pub fn is_busy(&self) -> bool {
@@ -382,8 +394,35 @@ enum WorkerCommand {
     RunDryRunJob {
         op_id: u64,
         job: LiveDryRunJob,
+        event_tx: Option<mpsc::Sender<LiveJobEvent>>,
     },
     Disconnect,
+}
+
+/// RAII reservation token returned by [`LiveV2xxManualSession::reserve_dry_run_job`].
+///
+/// Guarantees that if journal creation or pre-launch setup fails before
+/// [`LiveV2xxManualSession::launch_reserved_dry_run_job`], the worker reservation is
+/// automatically released without touching any previously running job.
+pub struct ReservedJobToken<'a> {
+    session: &'a LiveV2xxManualSession,
+    op_id: u64,
+    consumed: bool,
+}
+
+impl ReservedJobToken<'_> {
+    #[must_use]
+    pub const fn op_id(&self) -> u64 {
+        self.op_id
+    }
+}
+
+impl Drop for ReservedJobToken<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.session.rollback_admitted_operation(self.op_id);
+        }
+    }
 }
 
 /// Persistent handle to a live V2xx controller running at `LEVEL 5` (or `LEVEL 6` dry-run).
@@ -455,8 +494,10 @@ impl LiveV2xxManualSession {
             z_probe_completed: false,
             z_probe_repeatability_mm: None,
             z_probe_plate_reminder: false,
+            job_run_id: None,
             job_phase: LiveJobPhase::Idle,
-            job_completed_events: 0,
+            job_projected_events: 0,
+            job_confirmed_events: 0,
             job_total_events: 0,
             job_planned_duration_s: 0.0,
             job_elapsed_active_s: 0.0,
@@ -789,14 +830,14 @@ impl LiveV2xxManualSession {
         }
     }
 
-    /// Starts a `LEVEL 6 — DRY-RUN` automated `.sbp` execution (`OUT == 0x00` enforced).
+    /// Atomically reserves the worker for a `LEVEL 6` dry-run job BEFORE creating its journal (`INT-AUDIT-02.1`).
     ///
-    /// Fails closed if `authority < Level6AutomatedNonCuttingJob`.
-    pub fn start_dry_run_job(
+    /// Fails closed if `authority < Level6`, disconnected, `IN4` active, `OUT != 0`, or another
+    /// operation/job is already admitted or running — without disturbing any active job's state.
+    pub fn reserve_dry_run_job(
         &self,
         authority: HardwareAuthorityLevel,
-        job: LiveDryRunJob,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<ReservedJobToken<'_>, ProtocolError> {
         ensure_authority(
             authority,
             HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
@@ -817,15 +858,48 @@ impl LiveV2xxManualSession {
             )));
         }
         let op_id = self.admit_operation(true)?;
+        Ok(ReservedJobToken {
+            session: self,
+            op_id,
+            consumed: false,
+        })
+    }
+
+    /// Launches a previously reserved `LEVEL 6` dry-run job on the worker thread.
+    pub fn launch_reserved_dry_run_job(
+        &self,
+        mut token: ReservedJobToken<'_>,
+        mut job: LiveDryRunJob,
+        event_tx: Option<mpsc::Sender<LiveJobEvent>>,
+    ) -> Result<(), ProtocolError> {
+        let op_id = token.op_id;
+        job.run_id = op_id;
         if self
             .tx
-            .send(WorkerCommand::RunDryRunJob { op_id, job })
+            .send(WorkerCommand::RunDryRunJob {
+                op_id,
+                job,
+                event_tx,
+            })
             .is_err()
         {
-            self.rollback_admitted_operation(op_id);
+            // Drop of `token` will roll back `op_id`.
             return Err(ProtocolError::Disconnected);
         }
+        token.consumed = true;
         Ok(())
+    }
+
+    /// Starts a `LEVEL 6 — DRY-RUN` automated `.sbp` execution (`OUT == 0x00` enforced).
+    ///
+    /// Fails closed if `authority < Level6AutomatedNonCuttingJob`.
+    pub fn start_dry_run_job(
+        &self,
+        authority: HardwareAuthorityLevel,
+        job: LiveDryRunJob,
+    ) -> Result<(), ProtocolError> {
+        let token = self.reserve_dry_run_job(authority)?;
+        self.launch_reserved_dry_run_job(token, job, None)
     }
 
     /// Requests a clean pause (`0x78` + `SafeZ` retract) during a `LEVEL 6` dry-run job.
@@ -1275,16 +1349,27 @@ fn run_worker_loop(
                     }
                 }
             }
-            Ok(WorkerCommand::RunDryRunJob { op_id, job }) => {
+            Ok(WorkerCommand::RunDryRunJob {
+                op_id,
+                job,
+                event_tx,
+            }) => {
                 let _guard = OpFinishGuard {
                     arb: arbitration,
                     op_id,
                 };
                 if is_cancelled(op_id) {
                     if let Ok(mut guard) = telemetry.lock() {
+                        guard.job_run_id = Some(op_id);
                         guard.job_phase = LiveJobPhase::Aborted;
                         guard.moving = false;
                         guard.active_operation = None;
+                    }
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(LiveJobEvent::Aborted {
+                            run_id: op_id,
+                            detail: Some("annulé avant prise en charge worker".to_owned()),
+                        });
                     }
                     continue;
                 }
@@ -1293,12 +1378,20 @@ fn run_worker_loop(
                     pause_flag,
                     resume_flag,
                     feed_override_pct,
+                    event_tx: event_tx.as_ref(),
                 };
                 if let Err(err) = execute_dry_run_job(&mut link, &job, &controls, telemetry) {
                     if let Ok(mut guard) = telemetry.lock() {
+                        guard.job_run_id = Some(op_id);
                         guard.job_phase = LiveJobPhase::Faulted;
                         guard.moving = false;
                         guard.active_operation = None;
+                    }
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(LiveJobEvent::Faulted {
+                            run_id: op_id,
+                            detail: err.to_string(),
+                        });
                     }
                     record_error(telemetry, err.to_string());
                 }

@@ -15,7 +15,7 @@ use fabsbp_journal::{
 };
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
-use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobPhase};
+use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobEvent, LiveJobPhase};
 use fabsbp_protocol::live_manual::{
     HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, LiveV2xxTelemetry,
     ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S,
@@ -27,7 +27,8 @@ use fabsbp_sbp::{
     ExecutionEventKind, ExecutionPlan, JobTimeline, RuntimeEtaSnapshot, SpindleIntent,
 };
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_epoch_ms() -> u64 {
@@ -36,15 +37,20 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Durable per-run `fabsbp-journal` state shared across `LEVEL 6` live operations (`AUD-010`).
+/// Durable per-run `fabsbp-journal` state fed directly by V2xx worker events (`INT-AUDIT-02.1`).
+///
+/// Strictly decoupled from UI polling (`overlay_snapshot`), bound to one explicit `run_id`,
+/// and never advancing its durable cursor past a failed disk write.
 pub(crate) struct LiveJournalState {
     journals_dir: PathBuf,
     active: Option<AppendJournal>,
+    active_run_id: Option<u64>,
     plan_event_ids: Vec<EventId>,
     last_recorded_completed_count: usize,
-    last_recorded_phase: LiveJobPhase,
     last_journal_path: Option<PathBuf>,
     last_journal_error: Option<String>,
+    #[cfg(test)]
+    pub(crate) fail_next_append: bool,
 }
 
 impl LiveJournalState {
@@ -52,16 +58,19 @@ impl LiveJournalState {
         Self {
             journals_dir,
             active: None,
+            active_run_id: None,
             plan_event_ids: Vec::new(),
             last_recorded_completed_count: 0,
-            last_recorded_phase: LiveJobPhase::Idle,
             last_journal_path: None,
             last_journal_error: None,
+            #[cfg(test)]
+            fail_next_append: false,
         }
     }
 
     pub(crate) fn start_job(
         &mut self,
+        run_id: u64,
         plan: &ExecutionPlan,
         profile: &MachineProfile,
         authority: HardwareAuthorityLevel,
@@ -79,59 +88,101 @@ impl LiveJournalState {
         let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
             .map_err(|e| DaemonError::Ipc(format!("création du journal durable refusée : {e}")))?;
         self.active = Some(journal);
+        self.active_run_id = Some(run_id);
         self.plan_event_ids = plan.events.iter().map(|ev| ev.id).collect();
         self.last_recorded_completed_count = 0;
-        self.last_recorded_phase = LiveJobPhase::Running;
         self.last_journal_path = Some(path.clone());
         self.last_journal_error = None;
         Ok(path)
     }
 
-    pub(crate) fn record(&mut self, kind: JournalRecordKind, sync_data: bool) {
-        if let Some(ref mut journal) = self.active {
-            if let Err(err) = journal.append(now_epoch_ms(), kind, sync_data) {
+    /// Appends one record to the active journal; returns `true` strictly on confirmed write success.
+    pub(crate) fn record(&mut self, kind: JournalRecordKind, sync_data: bool) -> bool {
+        #[cfg(test)]
+        if self.fail_next_append {
+            self.fail_next_append = false;
+            self.last_journal_error =
+                Some("erreur écriture journal durable : panne I/O injectée".to_owned());
+            return false;
+        }
+        let Some(ref mut journal) = self.active else {
+            return false;
+        };
+        match journal.append(now_epoch_ms(), kind, sync_data) {
+            Ok(_) => true,
+            Err(err) => {
                 self.last_journal_error = Some(format!("erreur écriture journal durable : {err}"));
+                false
             }
         }
     }
 
-    pub(crate) fn sync_from_telemetry(&mut self, tel: &LiveV2xxTelemetry) {
-        self.sync_progress(tel.job_completed_events, tel.job_phase);
-    }
-
-    pub(crate) fn sync_progress(&mut self, completed_events: usize, phase: LiveJobPhase) {
-        if self.active.is_none() {
+    /// Applies one worker-emitted lifecycle/physical confirmation event strictly scoped to `run_id`.
+    ///
+    /// Events belonging to a different (stale/previous) `run_id` are ignored so a previous job's
+    /// terminal event can never close or corrupt a newly admitted job's journal.
+    pub(crate) fn apply_worker_event(&mut self, event: &LiveJobEvent) {
+        let ev_run_id = match event {
+            LiveJobEvent::Started { run_id }
+            | LiveJobEvent::EventConfirmed { run_id, .. }
+            | LiveJobEvent::PauseConfirmed { run_id }
+            | LiveJobEvent::Resumed { run_id }
+            | LiveJobEvent::Completed { run_id, .. }
+            | LiveJobEvent::Aborted { run_id, .. }
+            | LiveJobEvent::Faulted { run_id, .. } => *run_id,
+        };
+        if self.active.is_none() || self.active_run_id != Some(ev_run_id) {
             return;
         }
-        let completed = completed_events.min(self.plan_event_ids.len());
-        if completed > self.last_recorded_completed_count {
-            let new_ids: Vec<EventId> =
-                self.plan_event_ids[self.last_recorded_completed_count..completed].to_vec();
-            for ev_id in new_ids {
-                self.record(JournalRecordKind::EventConfirmed(ev_id), false);
+        match event {
+            LiveJobEvent::Started { .. } => {}
+            LiveJobEvent::EventConfirmed {
+                completed_count, ..
+            } => {
+                let target = (*completed_count).min(self.plan_event_ids.len());
+                while self.last_recorded_completed_count < target {
+                    let ev_id = self.plan_event_ids[self.last_recorded_completed_count];
+                    // Sync only on the final event of the batch; NEVER advance cursor if write fails!
+                    let is_batch_end = self.last_recorded_completed_count + 1 == target;
+                    if !self.record(JournalRecordKind::EventConfirmed(ev_id), is_batch_end) {
+                        break;
+                    }
+                    self.last_recorded_completed_count += 1;
+                }
             }
-            self.last_recorded_completed_count = completed;
-        }
-        if phase != self.last_recorded_phase {
-            match phase {
-                LiveJobPhase::Paused => {
-                    self.record(JournalRecordKind::PauseConfirmed, true);
-                }
-                LiveJobPhase::Completed => {
-                    self.record(JournalRecordKind::JobCompleted, true);
-                    self.active = None;
-                }
-                LiveJobPhase::Aborted => {
-                    self.record(JournalRecordKind::Aborted, true);
-                    self.active = None;
-                }
-                LiveJobPhase::Faulted => {
-                    self.record(JournalRecordKind::ControllerLost, true);
-                    self.active = None;
-                }
-                LiveJobPhase::Running | LiveJobPhase::Idle => {}
+            LiveJobEvent::PauseConfirmed { .. } => {
+                let _ = self.record(JournalRecordKind::PauseConfirmed, true);
             }
-            self.last_recorded_phase = phase;
+            LiveJobEvent::Resumed { .. } => {
+                let _ = self.record(JournalRecordKind::Resumed, true);
+            }
+            LiveJobEvent::Completed { total_events, .. } => {
+                let target = (*total_events).min(self.plan_event_ids.len());
+                let mut all_ok = true;
+                while self.last_recorded_completed_count < target {
+                    let ev_id = self.plan_event_ids[self.last_recorded_completed_count];
+                    if !self.record(JournalRecordKind::EventConfirmed(ev_id), false) {
+                        all_ok = false;
+                        break;
+                    }
+                    self.last_recorded_completed_count += 1;
+                }
+                if all_ok {
+                    let _ = self.record(JournalRecordKind::JobCompleted, true);
+                }
+                self.active = None;
+                self.active_run_id = None;
+            }
+            LiveJobEvent::Aborted { .. } => {
+                let _ = self.record(JournalRecordKind::Aborted, true);
+                self.active = None;
+                self.active_run_id = None;
+            }
+            LiveJobEvent::Faulted { .. } => {
+                let _ = self.record(JournalRecordKind::ControllerLost, true);
+                self.active = None;
+                self.active_run_id = None;
+            }
         }
     }
 
@@ -139,6 +190,39 @@ impl LiveJournalState {
     pub(crate) fn last_path(&self) -> Option<&PathBuf> {
         self.last_journal_path.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_journal_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_completed_count(&self) -> usize {
+        self.last_recorded_completed_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_run_id(&self) -> Option<u64> {
+        self.active_run_id
+    }
+}
+
+/// Spawns the dedicated background journal consumer thread decoupling disk durability
+/// from both UI polling and the time-critical USB motion loop (`INT-AUDIT-02.1`).
+pub(crate) fn spawn_live_journal_writer(
+    journal: Arc<Mutex<LiveJournalState>>,
+    rx: mpsc::Receiver<LiveJobEvent>,
+) -> Result<JoinHandle<()>, DaemonError> {
+    std::thread::Builder::new()
+        .name("fabsbp-journal-writer".to_owned())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if let Ok(mut guard) = journal.lock() {
+                    guard.apply_worker_event(&ev);
+                }
+            }
+        })
+        .map_err(|e| DaemonError::Ipc(format!("lancement thread journal durable impossible : {e}")))
 }
 
 /// Active live V2xx controller state owned by `MachineDaemon` (`LEVEL 5` / `LEVEL 6` dry-run).
@@ -148,9 +232,21 @@ pub struct LiveManualBridge {
     machine_state: MachineState,
     pending_z_probe_surface: Option<ZReferenceSurface>,
     dry_run_unlocked: bool,
-    journal: Mutex<LiveJournalState>,
+    journal: Arc<Mutex<LiveJournalState>>,
+    journal_event_tx: Option<mpsc::Sender<LiveJobEvent>>,
+    journal_writer: Option<JoinHandle<()>>,
     default_jog_speed_xy_mm_s: f64,
     default_jog_speed_z_mm_s: f64,
+}
+
+impl Drop for LiveManualBridge {
+    fn drop(&mut self) {
+        // Close channel so the background journal writer finishes draining pending events and exits.
+        self.journal_event_tx = None;
+        if let Some(handle) = self.journal_writer.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl LiveManualBridge {
@@ -158,13 +254,18 @@ impl LiveManualBridge {
     pub fn connect() -> Result<Self, DaemonError> {
         let session = LiveV2xxManualSession::connect(HardwareAuthorityLevel::Level5ManualMotion)
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        let journal = Arc::new(Mutex::new(LiveJournalState::new(default_journal_dir())));
+        let (tx, rx) = mpsc::channel();
+        let writer = spawn_live_journal_writer(Arc::clone(&journal), rx)?;
         Ok(Self {
             session,
             work_origin_machine_mm: Point3Mm::default(),
             machine_state: MachineState::default(),
             pending_z_probe_surface: None,
             dry_run_unlocked: false,
-            journal: Mutex::new(LiveJournalState::new(default_journal_dir())),
+            journal,
+            journal_event_tx: Some(tx),
+            journal_writer: Some(writer),
             default_jog_speed_xy_mm_s: 35.0,
             default_jog_speed_z_mm_s: 20.0,
         })
@@ -200,7 +301,7 @@ impl LiveManualBridge {
 
     fn record_journal(&self, kind: JournalRecordKind, sync_data: bool) {
         if let Ok(mut guard) = self.journal.lock() {
-            guard.record(kind, sync_data);
+            let _ = guard.record(kind, sync_data);
         }
     }
 
@@ -661,25 +762,45 @@ impl LiveManualBridge {
         let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
         let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
 
+        // 1. Reserve the worker FIRST (`INT-AUDIT-02.1`): if another job A is already running,
+        //    we fail immediately WITHOUT touching or detaching job A's active journal!
+        let token = self
+            .session
+            .reserve_dry_run_job(self.authority())
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        let run_id = token.op_id();
+
         let job = LiveDryRunJob {
+            run_id,
             source_file: plan.source_file.clone(),
             total_plan_events: plan.events.len(),
             planned_duration_s,
             safe_z_machine_steps,
             steps,
         };
+
+        // 2. Open the exclusive per-run journal bound to `run_id`. If disk creation fails,
+        //    `token` drops automatically and releases the worker reservation with zero motion.
         {
             let mut guard = self
                 .journal
                 .lock()
                 .map_err(|_| DaemonError::Ipc("verrou journal durable corrompu".to_owned()))?;
-            guard.start_job(plan, profile, self.authority())?;
+            guard.start_job(run_id, plan, profile, self.authority())?;
         }
-        if let Err(err) = self.session.start_dry_run_job(self.authority(), job) {
-            self.record_journal(JournalRecordKind::Aborted, true);
+
+        // 3. Dispatch the reserved job along with the worker-driven journal event channel.
+        let event_tx = self.journal_event_tx.clone();
+        if let Err(err) = self
+            .session
+            .launch_reserved_dry_run_job(token, job, event_tx)
+        {
             if let Ok(mut guard) = self.journal.lock() {
-                guard.active = None;
-                guard.last_recorded_phase = LiveJobPhase::Idle;
+                if guard.active_run_id == Some(run_id) {
+                    let _ = guard.record(JournalRecordKind::Aborted, true);
+                    guard.active = None;
+                    guard.active_run_id = None;
+                }
             }
             return Err(DaemonError::Ipc(err.to_string()));
         }
@@ -766,12 +887,11 @@ impl LiveManualBridge {
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn overlay_snapshot(&self, snap: &mut DaemonSnapshot, timeline: Option<&JobTimeline>) {
         let tel = self.session.telemetry();
-        let journal_err = if let Ok(mut guard) = self.journal.lock() {
-            guard.sync_from_telemetry(&tel);
-            guard.last_journal_error.clone()
-        } else {
-            None
-        };
+        let journal_err = self
+            .journal
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_journal_error.clone());
         snap.live_mode = true;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
@@ -862,11 +982,13 @@ impl LiveManualBridge {
             }
         };
 
+        let display_events = tel.job_projected_events.max(tel.job_confirmed_events);
         if tel.job_total_events > 0 {
-            snap.completed_event_index = tel.job_completed_events;
+            snap.completed_event_index = display_events;
             snap.execution_state.total_events = tel.job_total_events as u64;
-            snap.execution_state.last_confirmed_event = if tel.job_completed_events > 0 {
-                Some(fabsbp_core::EventId(tel.job_completed_events as u64))
+            // `last_confirmed_event` uses STRICTLY physically confirmed ST50 events (NEVER ACK6 projection!).
+            snap.execution_state.last_confirmed_event = if tel.job_confirmed_events > 0 {
+                Some(fabsbp_core::EventId(tel.job_confirmed_events as u64))
             } else {
                 None
             };
@@ -876,8 +998,8 @@ impl LiveManualBridge {
         let live_eta = if let Some(tl) = timeline {
             let pct = if tel.job_phase == LiveJobPhase::Completed {
                 100.0
-            } else if tel.job_completed_events > 0 && !tl.entries.is_empty() {
-                let idx = (tel.job_completed_events - 1).min(tl.entries.len() - 1);
+            } else if display_events > 0 && !tl.entries.is_empty() {
+                let idx = (display_events - 1).min(tl.entries.len() - 1);
                 tl.entries[idx].cumulative_progress_pct
             } else {
                 0.0

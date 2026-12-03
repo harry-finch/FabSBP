@@ -182,6 +182,7 @@ impl AppendJournal {
 }
 
 /// Replays a journal file from disk, tolerating a single truncated trailing line from a crash.
+#[allow(clippy::too_many_lines)]
 pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, JournalError> {
     let file = File::open(path.as_ref()).map_err(|e| JournalError::Io(e.to_string()))?;
     let reader = BufReader::new(file);
@@ -231,7 +232,12 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
         expected_seq += 1;
 
         match &entry.kind {
-            JournalRecordKind::JobLoaded(id) => identity = Some(id.clone()),
+            JournalRecordKind::JobLoaded(id) => {
+                if identity.is_some() {
+                    return Err(JournalError::DuplicateJobIdentity { line: idx + 1 });
+                }
+                identity = Some(id.clone());
+            }
             JournalRecordKind::EventBuffered(id) => {
                 last_buffered_event = Some(*id);
                 paused_cleanly = false;
