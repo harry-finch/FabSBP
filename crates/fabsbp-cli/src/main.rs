@@ -10,6 +10,9 @@ use clap::{Parser, Subcommand};
 use fabsbp_core::HardwareAuthorityLevel;
 use fabsbp_daemon::MachineDaemon;
 use fabsbp_profile::{parse_profile_toml, validate_profile};
+use fabsbp_protocol::live_non_motion::{
+    run_spindle_non_motion_rpm_test, run_v2xx_non_motion_test, V2xxNonMotionConfig,
+};
 use fabsbp_protocol::live_readonly::{
     list_shopbot_usb_devices, probe_spindle_read_only, probe_v2xx_read_only,
     V2xxReadOnlyProbeConfig,
@@ -128,6 +131,27 @@ enum ProbeCommand {
         /// Interroge aussi `SpindleControl` (Modbus RTU `FC 0x03`, reg `0x0023`) si relié au Mac.
         #[arg(long)]
         include_spindle: bool,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exécute les écritures contrôlées sans mouvement ni sortie (`M10` — `LEVEL 3` : `0xF9`, `0x81` + restauration, optionnellement RPM `COM7` broche OFF).
+    NonMotion {
+        /// Déverrouille explicitement l'autorité `LEVEL 3 — CONTROLLED NON-MOTION WRITE` (après lecture de `TEST_PROTOCOL_M10.md`).
+        #[arg(long)]
+        live_non_motion: bool,
+        /// Nombre de sondages `0xE0` pour le test de tenue de liaison.
+        #[arg(long, default_value_t = 40)]
+        soak_polls: usize,
+        /// Intervalle entre sondages de tenue de liaison (ms).
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        /// Teste aussi la consigne RPM sur `SpindleControl` (`COM7`, clé broche IMPÉRATIVEMENT sur OFF).
+        #[arg(long)]
+        include_spindle: bool,
+        /// Consigne RPM temporaire à écrire puis restaurer sur `COM7`.
+        #[arg(long, default_value_t = 10_000)]
+        test_rpm: u16,
         /// Sortie structurée au format JSON.
         #[arg(long)]
         json: bool,
@@ -493,6 +517,135 @@ fn run_probe_read_only(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_lines)]
+fn run_probe_non_motion(
+    live_non_motion: bool,
+    soak_polls: usize,
+    interval_ms: u64,
+    include_spindle: bool,
+    test_rpm: u16,
+    json: bool,
+) -> ExitCode {
+    let authority = if live_non_motion {
+        HardwareAuthorityLevel::Level3ControlledNonMotionWrite
+    } else {
+        HardwareAuthorityLevel::Level2ReadOnlyLive
+    };
+    let config = V2xxNonMotionConfig {
+        soak_polls,
+        soak_interval_ms: interval_ms,
+        ..V2xxNonMotionConfig::default()
+    };
+
+    if !json && live_non_motion {
+        println!(
+            "Essai M10 (LEVEL 3 — ÉCRITURES SANS MOUVEMENT) : 0xF9 + 0x81 (écriture/relecture/restauration) + tenue {soak_polls}x 0xE0..."
+        );
+    }
+
+    let v2xx = match run_v2xx_non_motion_test(authority, config) {
+        Ok(rep) => rep,
+        Err(err) => {
+            eprintln!("Essai M10 V2xx refusé ou interrompu : {err}");
+            if !live_non_motion {
+                eprintln!(
+                    "Astuce : ajoutez --live-non-motion uniquement après vérification de docs/protocol/TEST_PROTOCOL_M10.md."
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let spindle = if include_spindle {
+        match run_spindle_non_motion_rpm_test(authority, test_rpm) {
+            Ok(sp) => Some(sp),
+            Err(err) => {
+                eprintln!("Essai M10 SpindleControl (COM7) échoué : {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    if json {
+        let payload = serde_json::json!({ "v2xx": v2xx, "spindle": spindle });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("m10 report JSON")
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    println!("--- Bilan M10 (LEVEL 3 — sans mouvement ni sortie) ---");
+    println!(
+        "Périphérique           : {} (bus {}, addr {})",
+        v2xx.device.serial_number.as_deref().unwrap_or("<inconnu>"),
+        v2xx.device.bus_id,
+        v2xx.device.device_address
+    );
+    println!(
+        "Anti-veille macOS      : {}",
+        if v2xx.sleep_inhibitor_active {
+            "actif (caffeinate)"
+        } else {
+            "inactif"
+        }
+    );
+    println!("Identité 64 B          : {}", v2xx.identity_ascii);
+    println!("Firmware == 222        : {}", v2xx.firmware_matches_222);
+    println!("Config 0xF9 (192 B)    : {}", v2xx.f9_config_ok);
+    println!("Compteurs initiaux     : {:?} pas", v2xx.initial_steps);
+    println!(
+        "Écriture 0x81          : écrit {:?} -> relu {:?} (exact={})",
+        v2xx.test_steps_written, v2xx.test_steps_readback, v2xx.write_81_exact_match
+    );
+    println!(
+        "Restauration 0x81      : relu {:?} (exact={})",
+        v2xx.restored_steps_readback, v2xx.restore_81_exact_match
+    );
+    println!(
+        "Tenue liaison 0xE0     : {} sondages | latence min/moy/max = {}.{:02}/{}.{:02}/{}.{:02} ms | stable={}",
+        v2xx.soak_polls_completed,
+        v2xx.soak_min_latency_us / 1000,
+        (v2xx.soak_min_latency_us % 1000) / 10,
+        v2xx.soak_avg_latency_us / 1000,
+        (v2xx.soak_avg_latency_us % 1000) / 10,
+        v2xx.soak_max_latency_us / 1000,
+        (v2xx.soak_max_latency_us % 1000) / 10,
+        v2xx.positions_stable_during_soak
+    );
+    println!("Sorties == 0x00        : {}", v2xx.outputs_remained_zero);
+    if let Some(sp) = &spindle {
+        println!(
+            "SpindleControl (COM7)  : initial={} -> écrit={} (ACK={}) -> relu={} -> restauré={} (ACK={})",
+            sp.initial_rpm,
+            sp.test_rpm_written,
+            sp.write_ack_ok,
+            sp.test_rpm_readback,
+            sp.restored_rpm_readback,
+            sp.restore_ack_ok
+        );
+    }
+
+    let all_ok = v2xx.firmware_matches_222
+        && v2xx.f9_config_ok
+        && v2xx.write_81_exact_match
+        && v2xx.restore_81_exact_match
+        && v2xx.outputs_remained_zero
+        && v2xx.positions_stable_during_soak
+        && spindle
+            .as_ref()
+            .map_or(true, |sp| sp.write_ack_ok && sp.restore_ack_ok);
+    if all_ok {
+        println!("Verdict M10            : PASS (aucun mouvement ni sortie 0xF0)");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("Verdict M10            : ÉCHEC — vérifier les compteurs ci-dessus");
+        ExitCode::FAILURE
+    }
+}
+
 fn print_probe_summary(
     report: &fabsbp_protocol::live_readonly::V2xxReadOnlyProbeReport,
     spindle_report: Option<&fabsbp_protocol::live_readonly::SpindleReadOnlyProbeReport>,
@@ -585,6 +738,21 @@ fn main() -> ExitCode {
                 include_spindle,
                 json,
             } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
+            ProbeCommand::NonMotion {
+                live_non_motion,
+                soak_polls,
+                interval_ms,
+                include_spindle,
+                test_rpm,
+                json,
+            } => run_probe_non_motion(
+                live_non_motion,
+                soak_polls,
+                interval_ms,
+                include_spindle,
+                test_rpm,
+                json,
+            ),
         },
         Command::Sim {
             action:

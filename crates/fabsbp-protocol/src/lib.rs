@@ -3,6 +3,7 @@
 //! (`M3.2` / `R-004`), and explicitly gated read-only live USB probe (`M4.1` / `R-005`).
 
 pub mod fake;
+pub mod live_non_motion;
 pub mod live_readonly;
 pub mod pcap;
 pub mod spindle_modbus;
@@ -164,6 +165,34 @@ mod tests {
         assert_eq!(
             classify_shopbot_serial(None),
             ShopBotUsbRole::UnknownShopBotCp210x
+        );
+    }
+
+    #[test]
+    fn level_two_denies_level_three_non_motion_writes_before_usb() {
+        let err = live_non_motion::run_v2xx_non_motion_test(
+            HardwareAuthorityLevel::Level2ReadOnlyLive,
+            live_non_motion::V2xxNonMotionConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::AuthorityDenied {
+                active: HardwareAuthorityLevel::Level2ReadOnlyLive,
+                required: HardwareAuthorityLevel::Level3ControlledNonMotionWrite,
+            }
+        );
+        let sp_err = live_non_motion::run_spindle_non_motion_rpm_test(
+            HardwareAuthorityLevel::Level2ReadOnlyLive,
+            10_000,
+        )
+        .unwrap_err();
+        assert_eq!(
+            sp_err,
+            ProtocolError::AuthorityDenied {
+                active: HardwareAuthorityLevel::Level2ReadOnlyLive,
+                required: HardwareAuthorityLevel::Level3ControlledNonMotionWrite,
+            }
         );
     }
 

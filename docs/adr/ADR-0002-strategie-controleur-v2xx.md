@@ -1,6 +1,6 @@
 # ADR-0002 — Stratégie contrôleur V2xx (Issue A : pilotage direct natif macOS/Windows)
 
-- **Statut** : Proposé pour validation utilisateur (`M4.2` / `R-023`)
+- **Statut** : Accepté par l’utilisateur le 3 décembre 2026 (`M4.2` / `R-023` livré)
 - **Date** : 3 décembre 2026
 - **Décideur** : Utilisateur (opérateur atelier ShopBot PRS)
 - **Références** : [V2XX_VIABILITY_ASSESSMENT.md](../protocol/V2XX_VIABILITY_ASSESSMENT.md), [V2XX_WIRE_FORMAT.md](../protocol/V2XX_WIRE_FORMAT.md), [TEST_PROTOCOL_M4_1.md](../protocol/TEST_PROTOCOL_M4_1.md), [SAFETY.md](../SAFETY.md)

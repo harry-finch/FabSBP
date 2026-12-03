@@ -2,11 +2,11 @@
 id: R-023
 titre: "M4.2 — Porte de viabilité V2xx et arbitrage d’architecture"
 resume: "Évaluer sur preuves la faisabilité du contrôle direct V2xx (issues A/B/C/D) et le transport USB macOS avant de développer le moteur complet."
-statut: a-tester
+statut: livree
 jalon: M4
 cree: 2026-11-29
 maj: 2026-12-03
-livree:
+livree: 2026-12-03
 ---
 ## But
 

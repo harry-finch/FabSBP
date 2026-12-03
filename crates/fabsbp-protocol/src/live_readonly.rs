@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 const EP_BULK_OUT: u8 = 0x01;
 const EP_BULK_IN: u8 = 0x81;
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
-const IO_TIMEOUT: Duration = Duration::from_millis(1_000);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// Functional role of a discovered ShopBot CP210x (`0x10C4:0x83C4`) USB interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +287,7 @@ fn discovered_from_info(info: &DeviceInfo) -> DiscoveredShopBotUsb {
     }
 }
 
-fn find_unique_device(
+pub(crate) fn find_unique_device(
     target_role: ShopBotUsbRole,
 ) -> Result<(DeviceInfo, DiscoveredShopBotUsb), ProtocolError> {
     let devices = nusb::list_devices()
@@ -316,7 +316,7 @@ fn find_unique_device(
 }
 
 /// Minimal CP210x USB bulk link configured with the exact M2 vendor control sequence.
-struct Cp210xReadOnlyLink {
+pub(crate) struct Cp210xReadOnlyLink {
     interface: Interface,
     ep_out: Endpoint<Bulk, Out>,
     ep_in: Endpoint<Bulk, In>,
@@ -357,7 +357,7 @@ impl Cp210xReadOnlyLink {
     }
 
     /// Exact M2 `COM6` V2xx CP210x initialization (`921 600 bps 8N1`, DTR=0, RTS=0).
-    fn open_v2xx(info: &DeviceInfo) -> Result<Self, ProtocolError> {
+    pub(crate) fn open_v2xx(info: &DeviceInfo) -> Result<Self, ProtocolError> {
         let link = Self::open_base(info)?;
         link.vendor_out(0x11, 0x0000, &[])?; // RESET
         link.vendor_out(0x00, 0x0001, &[])?; // IFC_ENABLE = 1
@@ -379,7 +379,7 @@ impl Cp210xReadOnlyLink {
     }
 
     /// Exact M2 `COM7` `SpindleControl` CP210x initialization (`9 600 bps 8N1`, DTR=1, RTS=1).
-    fn open_spindle(info: &DeviceInfo) -> Result<Self, ProtocolError> {
+    pub(crate) fn open_spindle(info: &DeviceInfo) -> Result<Self, ProtocolError> {
         let link = Self::open_base(info)?;
         link.vendor_out(0x11, 0x0000, &[])?; // RESET
         link.vendor_out(0x00, 0x0001, &[])?; // IFC_ENABLE = 1
@@ -399,7 +399,12 @@ impl Cp210xReadOnlyLink {
         Ok(link)
     }
 
-    fn vendor_out(&self, request: u8, value: u16, data: &[u8]) -> Result<(), ProtocolError> {
+    pub(crate) fn vendor_out(
+        &self,
+        request: u8,
+        value: u16,
+        data: &[u8],
+    ) -> Result<(), ProtocolError> {
         self.interface
             .control_out(
                 ControlOut {
@@ -420,7 +425,7 @@ impl Cp210xReadOnlyLink {
             })
     }
 
-    fn bulk_write(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+    pub(crate) fn bulk_write(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
         let completion = self
             .ep_out
             .transfer_blocking(Buffer::from(bytes.to_vec()), IO_TIMEOUT);
@@ -430,7 +435,7 @@ impl Cp210xReadOnlyLink {
         Ok(())
     }
 
-    fn bulk_read_exact(
+    pub(crate) fn bulk_read_exact(
         &mut self,
         expected_len: usize,
         timeout: Duration,
@@ -475,12 +480,12 @@ impl Drop for Cp210xReadOnlyLink {
 }
 
 /// RAII macOS idle-sleep inhibitor (`caffeinate -i -w <pid>`), zero `unsafe`.
-struct SleepInhibitor {
+pub(crate) struct SleepInhibitor {
     child: Option<Child>,
 }
 
 impl SleepInhibitor {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         #[cfg(target_os = "macos")]
         {
             let pid = std::process::id().to_string();
@@ -499,7 +504,7 @@ impl SleepInhibitor {
         }
     }
 
-    const fn is_active(&self) -> bool {
+    pub(crate) const fn is_active(&self) -> bool {
         self.child.is_some()
     }
 }
@@ -522,7 +527,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sanitize_ascii(bytes: &[u8]) -> String {
+pub(crate) fn sanitize_ascii(bytes: &[u8]) -> String {
     bytes
         .iter()
         .map(|&b| {
