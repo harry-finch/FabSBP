@@ -469,3 +469,29 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 ### Vérification
 
 - `cargo test --workspace` (**40/40 verts**), `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `fabsbp profile validate` (`rev 6`, OK), `cd ui && npm run check && npm run build` (**0 erreur, 0 avertissement**), `fabboard roadmap lint` & `fabboard doctor .` conformes.
+
+
+## 2026-12-03 — `M4.1` (`R-005`) validé sur machine réelle & livraison de la porte `M4.2` (`R-023` / `ADR-0002`)
+
+### Entrées
+
+- Essai atelier réel exécuté en direct depuis macOS devant la ShopBot PRS (`PRSS052016I2SCB04414`, broche coupée, sans fraise, E-stop accessible) selon [docs/protocol/TEST_PROTOCOL_M4_1.md](docs/protocol/TEST_PROTOCOL_M4_1.md).
+
+### Preuves terrain (`M4.1` — `LEVEL 2 — READ-ONLY LIVE`)
+
+- `probe list` (`LEVEL 0`) : détection native des deux interfaces CP210x `0x10C4:0x83C4` sans pilote noyau : `ShopBotController0000000000000000001` (`V204ShopBot`, `bus=01 addr=1`) et `SpindleControl0000000000000000000001` (`bus=03 addr=1`).
+- `probe read-only --live-read-only` (`103` sondages `0xE0` + `3` `0x80 40` répartis en 3 passes) : identité `PRSS052016I2S"(04414??? XXXXXX 0 212RBKMachines 3D`, `fw=222`, `OUT=0x00`, `XYZ=(0, 0, 0)` strictement immobiles, `caffeinate` actif, fermeture propre `IFC_ENABLE = 0`, zéro erreur USB.
+- Basculements d’entrées confirmés en direct :
+  - **Platine Z (`IN1`, masque `0x10`)** : `IN_lo` `0x1F (IN1=1) ↔ 0x0F (IN1=0)`.
+  - **Bouton rouge Stop (`IN4`, masque `0x80`)** : `IN_lo` `0x1F (IN4=0) ↔ 0x9F (IN4=1)`.
+- **`SpindleControl` (`COM7`, Modbus RTU `FC 0x03`, reg `0x0023`)** : **`12 007 tr/min`** lu en direct sans écriture.
+- **Retour nominal Windows SB3** : les deux câbles rebranchés sur Windows, connexion SB3 + Spindle Control confirmée nominale par l’opérateur (`A-017` clôturée, `R-005` → `livree`).
+
+### Choix (`M4.2` / `R-023`)
+
+- Rédaction de [docs/protocol/V2XX_VIABILITY_ASSESSMENT.md](docs/protocol/V2XX_VIABILITY_ASSESSMENT.md) et de [docs/adr/ADR-0002-strategie-controleur-v2xx.md](docs/adr/ADR-0002-strategie-controleur-v2xx.md) recommandant l’**Issue A** (pilotage direct V2xx + `SpindleControl` depuis macOS/Windows via `nusb` CP210x espace utilisateur), avec mise à jour de cohérence dans [docs/SAFETY.md](docs/SAFETY.md) (`LEVEL 2`) et [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- Passage de `R-023` à `a-tester` et création de l’action de décision `A-024`.
+
+### Non fait
+
+- Aucune écriture (`LEVEL 3` / `M10`) ni mouvement (`LEVEL 4` / `M11`) avant validation explicite de `ADR-0002` (`A-024`).

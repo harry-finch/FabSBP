@@ -1,6 +1,6 @@
-# Architecture conceptuelle de FabSBP
+# Architecture de FabSBP
 
-> **Statut : cadrage conceptuel (`M0`).** Aucun code applicatif ni schéma détaillé définitif n’est encore figé. Les décisions structurantes seront formalisées par ADR dans [docs/adr/](adr/README.md) au fur et à mesure des jalons (`M3.1`, `M4.2`, `M6`).
+> **Statut : validé sur socle applicatif hors ligne (`M0`–`M3.2`, `M5`–`M9.4`, `M9A`) et connexion réelle macOS lecture seule (`M4.1`).** Les décisions structurantes sont consignées dans [ADR-0001](adr/ADR-0001-isolation-demon-et-ipc.md) (isolation démon ↔ UI sur socket Unix `0600`) et [ADR-0002](adr/ADR-0002-strategie-controleur-v2xx.md) (arbitrage `M4.2` — Issue A : pilotage direct V2xx via `nusb` CP210x espace utilisateur).
 
 ## 1. Périmètre et frontière produit
 

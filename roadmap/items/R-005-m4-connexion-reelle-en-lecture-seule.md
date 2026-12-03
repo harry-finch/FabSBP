@@ -2,11 +2,11 @@
 id: R-005
 titre: "M4.1 — Connexion réelle en lecture seule"
 resume: "Connecter FabSBP depuis macOS uniquement pour des requêtes dont l’innocuité et le caractère de lecture seule sont prouvés."
-statut: en-cours
+statut: livree
 jalon: M4
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-03
+livree: 2026-12-03
 ---
 ## But
 

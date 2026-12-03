@@ -1,8 +1,8 @@
 # Sécurité et autorité matérielle
 
-> **Niveau d’autorité matérielle actif : `LEVEL 0 — OFFLINE ONLY`**
+> **Niveau d’autorité matérielle actif : `LEVEL 2 — READ-ONLY LIVE` (`M4.1` validé sur matériel réel le `2026-12-03` ; arbitrage `M4.2` / `ADR-0002` en attente d’approbation finale avant `M10` `LEVEL 3`)**
 >
-> Aucune communication avec le contrôleur ShopBot V2xx, aucune ouverture de port USB/série, aucune écriture de sortie et aucun mouvement physique ne sont autorisés à ce stade.
+> Seule la lecture seule strictement prouvée (`0x80 40`, `0xE0`, `Modbus FC 0x03`) est autorisée sur le matériel réel à ce stade. Aucune écriture de registre (`0xF9`/`0x81`/`FC 0x10`), aucune commande de sortie (`0xF0`) et aucun mouvement physique ne sont autorisés sans passage explicite au jalon correspondant (`M10` → `M11` → `M12`…).
 
 ## 1. Principes non négociables
 
