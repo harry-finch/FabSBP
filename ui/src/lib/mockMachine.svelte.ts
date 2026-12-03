@@ -237,6 +237,14 @@ class MockMachine {
   liveMode = $state(false);
   liveMoving = $state(false);
   liveLastError = $state<string | null>(null);
+  liveActiveOperation = $state<string | null>(null);
+  livePlateReminder = $state(false);
+  liveHomingRepeatabilityMm = $state<[number, number] | null>(null);
+  liveZProbeRepeatabilityMm = $state<number | null>(null);
+  in1ZPlateHigh = $state(true);
+  in2XProx = $state(false);
+  in3YProx = $state(false);
+  in4Stop = $state(false);
   private continuousTimer: ReturnType<typeof setInterval> | null = null;
   private continuousInFlight = false;
 
@@ -264,6 +272,15 @@ class MockMachine {
     this.liveMode = snap.live_mode;
     this.liveMoving = snap.live_moving;
     this.liveLastError = snap.live_last_error;
+    this.liveActiveOperation = snap.live_active_operation;
+    this.livePlateReminder = snap.live_plate_reminder;
+    this.liveHomingRepeatabilityMm = snap.live_homing_repeatability_mm;
+    this.liveZProbeRepeatabilityMm = snap.live_z_probe_repeatability_mm;
+    const inputs = snap.controller_state.reported_inputs ?? {};
+    this.in1ZPlateHigh = inputs['1'] !== undefined ? Boolean(inputs['1']) : true;
+    this.in2XProx = Boolean(inputs['2']);
+    this.in3YProx = Boolean(inputs['3']);
+    this.in4Stop = Boolean(inputs['4']);
     this.livePreview = preview;
     this.completedEventIndex = snap.completed_event_index;
     this.dustActive = snap.dust_active;
@@ -683,7 +700,16 @@ class MockMachine {
   homeXY() {
     if (this.situation === 'running') return;
     if (daemon.isTauri) {
-      void daemon.sendAction({ kind: 'sim_home_xy' }).then(() => ui.toast(t('zero.homeToast')));
+      void daemon
+        .sendAction({ kind: 'sim_home_xy' })
+        .then(() =>
+          ui.toast(
+            this.liveMode
+              ? 'Référencement machine XY lancé (approches X sur IN2 puis Y sur IN3 — Stop disponible à tout instant).'
+              : t('zero.homeToast'),
+          ),
+        )
+        .catch((err) => ui.toast(String(err)));
       return;
     }
     this.xyHomed = true;
@@ -774,8 +800,13 @@ class MockMachine {
         .then(() => {
           const surfaceLabel =
             this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
-          ui.toast(t('zero.z0ProbeToast', { surface: surfaceLabel }));
-        });
+          ui.toast(
+            this.liveMode
+              ? `Double palpage Z lancé sur platine 3,2 mm (IN1) — surface ${surfaceLabel}.`
+              : t('zero.z0ProbeToast', { surface: surfaceLabel }),
+          );
+        })
+        .catch((err) => ui.toast(String(err)));
       return;
     }
     this.zRefTrusted = true;

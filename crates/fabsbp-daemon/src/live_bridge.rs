@@ -12,8 +12,8 @@ use fabsbp_core::{
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
 use fabsbp_protocol::live_manual::{
-    LiveManualV2xxTransport, LiveV2xxManualSession, ManualMoveSegment, MANUAL_MAX_SPEED_XY_MM_S,
-    MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
+    HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, ManualMoveSegment, ProbeZConfig,
+    MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
 };
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
@@ -23,6 +23,7 @@ pub struct LiveManualBridge {
     session: LiveV2xxManualSession,
     work_origin_machine_mm: Point3Mm,
     machine_state: MachineState,
+    pending_z_probe_surface: Option<ZReferenceSurface>,
     default_jog_speed_xy_mm_s: f64,
     default_jog_speed_z_mm_s: f64,
 }
@@ -36,6 +37,7 @@ impl LiveManualBridge {
             session,
             work_origin_machine_mm: Point3Mm::default(),
             machine_state: MachineState::default(),
+            pending_z_probe_surface: None,
             default_jog_speed_xy_mm_s: 35.0,
             default_jog_speed_z_mm_s: 20.0,
         })
@@ -105,6 +107,24 @@ impl LiveManualBridge {
             .map_err(|e| DaemonError::Ipc(e.to_string()))
     }
 
+    /// Single source of truth for the active work origin (`machine - work`) used identically
+    /// by `overlay_snapshot` AND `go_to_work` so displayed and commanded positions never diverge.
+    fn effective_work_origin(
+        &self,
+        tel: &fabsbp_protocol::live_manual::LiveV2xxTelemetry,
+    ) -> Point3Mm {
+        let origin_z = if tel.z_probe_completed && self.pending_z_probe_surface.is_some() {
+            0.0
+        } else {
+            self.work_origin_machine_mm.z
+        };
+        Point3Mm {
+            x: self.work_origin_machine_mm.x,
+            y: self.work_origin_machine_mm.y,
+            z: origin_z,
+        }
+    }
+
     /// Moves the real ShopBot to target work coordinates (`safe_z_first` supported, soft-limit checked).
     #[allow(clippy::cast_possible_truncation, clippy::similar_names)]
     pub fn go_to_work(
@@ -119,12 +139,13 @@ impl LiveManualBridge {
         if !work_x_mm.is_finite() || !work_y_mm.is_finite() || !work_z_mm.is_finite() {
             return Err(DaemonError::Ipc("coordonnées GoTo invalides".to_owned()));
         }
-        let target_machine = Point3Mm {
-            x: work_x_mm + self.work_origin_machine_mm.x,
-            y: work_y_mm + self.work_origin_machine_mm.y,
-            z: work_z_mm + self.work_origin_machine_mm.z,
-        };
         let tel = self.session.telemetry();
+        let origin = self.effective_work_origin(&tel);
+        let target_machine = Point3Mm {
+            x: work_x_mm + origin.x,
+            y: work_y_mm + origin.y,
+            z: work_z_mm + origin.z,
+        };
         let total_delta = Point3Mm {
             x: target_machine.x - tel.position_mm.x,
             y: target_machine.y - tel.position_mm.y,
@@ -149,15 +170,19 @@ impl LiveManualBridge {
             (target_machine.z * STEPS_PER_MM_Z).round() as i32,
         ];
         let cur_steps = tel.axis_steps;
+        let dx = target_steps[0] - cur_steps[0];
+        let dy = target_steps[1] - cur_steps[1];
         let mut segments = Vec::new();
 
-        if safe_z_first {
+        // Only climb to SafeZ first when XY actually moves (`dx != 0 || dy != 0`);
+        // a pure Z-only GoTo moves directly to the target Z height.
+        if safe_z_first && (dx != 0 || dy != 0) {
             // Retract Z cleanly to max(current_z, target_z, work_z=25 mm) before XY traverse.
             let desired_safe_z = tel
                 .position_mm
                 .z
                 .max(target_machine.z)
-                .max(self.work_origin_machine_mm.z + 25.0)
+                .max(origin.z + 25.0)
                 .min(profile.capabilities.envelope_mm.z_travel_mm.value());
             let safe_z_steps = (desired_safe_z * STEPS_PER_MM_Z).round() as i32;
             let dz_up = safe_z_steps - cur_steps[2];
@@ -167,14 +192,10 @@ impl LiveManualBridge {
                     cruise_speed_mm_s: z_speed,
                 });
             }
-            let dx = target_steps[0] - cur_steps[0];
-            let dy = target_steps[1] - cur_steps[1];
-            if dx != 0 || dy != 0 {
-                segments.push(ManualMoveSegment {
-                    delta_steps: [dx, dy, 0],
-                    cruise_speed_mm_s: xy_speed,
-                });
-            }
+            segments.push(ManualMoveSegment {
+                delta_steps: [dx, dy, 0],
+                cruise_speed_mm_s: xy_speed,
+            });
             let z_after_retract = cur_steps[2] + dz_up.max(0);
             let dz_final = target_steps[2] - z_after_retract;
             if dz_final != 0 {
@@ -184,8 +205,6 @@ impl LiveManualBridge {
                 });
             }
         } else {
-            let dx = target_steps[0] - cur_steps[0];
-            let dy = target_steps[1] - cur_steps[1];
             let dz = target_steps[2] - cur_steps[2];
             if dx != 0 || dy != 0 {
                 segments.push(ManualMoveSegment {
@@ -291,24 +310,79 @@ impl LiveManualBridge {
         self.machine_state.xy_work_origin_trust = TrustLevel::Trusted;
     }
 
-    /// Sets manual Z0 reference (`ManualShimOrPaper` only in `M12.1`) without altering XY origins.
-    pub fn set_manual_z_reference(
-        &mut self,
-        surface: ZReferenceSurface,
-        method: ZEstablishmentMethod,
-    ) -> Result<(), DaemonError> {
-        if method != ZEstablishmentMethod::ManualShimOrPaper {
+    /// Starts the `M12.2` two-pass XY machine homing cycle (`IN2` X prox, `IN3` Y prox).
+    pub fn start_home_xy(&mut self, profile: &MachineProfile) -> Result<(), DaemonError> {
+        if !profile.workshop.homing.x_has_switch || !profile.workshop.homing.y_has_switch {
             return Err(DaemonError::Ipc(
-                "palpage Z motorisé (IN1) réservé au jalon M12.2 — utilisez la pose Z0 manuelle en M12.1"
+                "référencement XY refusé : capteurs X/Y non activés dans le profil machine"
                     .to_owned(),
             ));
         }
-        let cur_z = self.session.telemetry().position_mm.z;
-        self.work_origin_machine_mm.z = cur_z;
-        self.machine_state.z_reference_surface = Some(surface);
-        self.machine_state.z_reference_trust = TrustLevel::Trusted;
-        self.machine_state.z_establishment_method = Some(ZEstablishmentMethod::ManualShimOrPaper);
-        Ok(())
+        let cfg = HomeXyConfig {
+            max_x_travel_mm: profile.capabilities.envelope_mm.x_max_mm.value() + 50.0,
+            max_y_travel_mm: profile.capabilities.envelope_mm.y_max_mm.value() + 50.0,
+            ..HomeXyConfig::default()
+        };
+        self.session
+            .start_home_xy(cfg)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))
+    }
+
+    /// Sets manual Z0 reference OR starts the `M12.2` double-touch motorized Z-plate probe (`IN1`).
+    pub fn set_z_reference(
+        &mut self,
+        surface: ZReferenceSurface,
+        method: ZEstablishmentMethod,
+        profile: &MachineProfile,
+    ) -> Result<(), DaemonError> {
+        match method {
+            ZEstablishmentMethod::ManualShimOrPaper => {
+                // Anchor hardware Z counter directly to 0 steps (`0x81`, preserving X & Y)
+                // and reset `work_origin_machine_mm.z = 0.0` so Z has zero stale offset.
+                self.session
+                    .set_hardware_z_steps(0)
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                self.work_origin_machine_mm.z = 0.0;
+                self.pending_z_probe_surface = None;
+                self.machine_state.z_reference_surface = Some(surface);
+                self.machine_state.z_reference_trust = TrustLevel::Trusted;
+                self.machine_state.z_establishment_method =
+                    Some(ZEstablishmentMethod::ManualShimOrPaper);
+                Ok(())
+            }
+            ZEstablishmentMethod::MotorizedZPlate => {
+                let Some(ref z_plate) = profile.workshop.z_plate else {
+                    return Err(DaemonError::Ipc(
+                        "palpage Z refusé : aucune platine Z configurée dans le profil machine"
+                            .to_owned(),
+                    ));
+                };
+                if !z_plate.enabled {
+                    return Err(DaemonError::Ipc(
+                        "palpage Z refusé : platine Z désactivée dans le profil machine".to_owned(),
+                    ));
+                }
+                let approach_mm_s = (z_plate.approach_feed_mm_min.value() / 60.0).clamp(3.5, 8.0);
+                let cfg = ProbeZConfig {
+                    plate_thickness_mm: z_plate.thickness_mm.value(),
+                    fast_speed_mm_s: approach_mm_s,
+                    slow_speed_mm_s: 3.5,
+                    max_travel_mm: profile
+                        .capabilities
+                        .envelope_mm
+                        .z_travel_mm
+                        .value()
+                        .min(130.0),
+                    ..ProbeZConfig::default()
+                };
+                // Clear any previous manual Z offset BEFORE probing so GoTo never adds a stale offset!
+                self.work_origin_machine_mm.z = 0.0;
+                self.pending_z_probe_surface = Some(surface);
+                self.session
+                    .start_probe_z(cfg)
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))
+            }
+        }
     }
 
     /// Confirms tool & fixture readiness on live `MachineState`.
@@ -323,6 +397,10 @@ impl LiveManualBridge {
         snap.live_mode = true;
         snap.live_moving = tel.moving;
         snap.live_last_error.clone_from(&tel.last_error);
+        snap.live_active_operation.clone_from(&tel.active_operation);
+        snap.live_plate_reminder = tel.z_probe_plate_reminder;
+        snap.live_homing_repeatability_mm = tel.homing_xy_repeatability_mm;
+        snap.live_z_probe_repeatability_mm = tel.z_probe_repeatability_mm;
         snap.authority = HardwareAuthorityLevel::Level5ManualMotion;
         LiveManualV2xxTransport
             .transport_name()
@@ -335,11 +413,14 @@ impl LiveManualBridge {
             ControllerConnection::Faulted
         };
         snap.controller_state.firmware_version = Some(tel.firmware_version.to_string());
+
+        let effective_origin = self.effective_work_origin(&tel);
+
         // Report work coordinates (`machine - work_origin`) matching the daemon & UI convention.
         let work_pos = Point3Mm {
-            x: tel.position_mm.x - self.work_origin_machine_mm.x,
-            y: tel.position_mm.y - self.work_origin_machine_mm.y,
-            z: tel.position_mm.z - self.work_origin_machine_mm.z,
+            x: tel.position_mm.x - effective_origin.x,
+            y: tel.position_mm.y - effective_origin.y,
+            z: tel.position_mm.z - effective_origin.z,
         };
         snap.controller_state.reported_position_mm = Some(work_pos);
 
@@ -366,6 +447,21 @@ impl LiveManualBridge {
             .insert(4, (tel.outputs_low & 0x08) != 0);
 
         let mut machine_state = self.machine_state.clone();
+        if tel.homing_xy_completed {
+            machine_state
+                .homed_axes
+                .insert(Axis::X, TrustLevel::Trusted);
+            machine_state
+                .homed_axes
+                .insert(Axis::Y, TrustLevel::Trusted);
+        }
+        if tel.z_probe_completed {
+            if let Some(surface) = self.pending_z_probe_surface {
+                machine_state.z_reference_surface = Some(surface);
+                machine_state.z_reference_trust = TrustLevel::Trusted;
+                machine_state.z_establishment_method = Some(ZEstablishmentMethod::MotorizedZPlate);
+            }
+        }
         machine_state.estop_active = Some(tel.in4_stop);
         machine_state.spindle_physically_stopped_known = (tel.outputs_low & 0x01) == 0;
         snap.machine_state = machine_state;
@@ -378,7 +474,7 @@ impl LiveManualBridge {
 
         if let Some(ref mut engine_tel) = snap.engine_telemetry {
             engine_tel.lifecycle = snap.execution_state.lifecycle;
-            engine_tel.work_origin_machine_mm = self.work_origin_machine_mm;
+            engine_tel.work_origin_machine_mm = effective_origin;
             engine_tel.controller_state = snap.controller_state.clone();
             engine_tel.machine_state = snap.machine_state.clone();
             engine_tel.spindle_rpm_confirmed = Some(0);
@@ -386,6 +482,9 @@ impl LiveManualBridge {
     }
 
     fn is_axis_homed(&self, axis: Axis) -> bool {
+        if matches!(axis, Axis::X | Axis::Y) && self.session.telemetry().homing_xy_completed {
+            return true;
+        }
         matches!(
             self.machine_state.homed_axes.get(&axis),
             Some(TrustLevel::Trusted)
@@ -438,6 +537,23 @@ impl LiveManualBridge {
             return Err(DaemonError::Ipc(format!(
                 "butée logicielle Y atteinte : cible {:.2} mm hors [0, {y_max:.1}] mm",
                 target_machine.y
+            )));
+        }
+        // Protect spoilboard when Z0 is established on Spoilboard (never dive below Z = 0).
+        let tel = self.session.telemetry();
+        let z_surface = if tel.z_probe_completed {
+            self.pending_z_probe_surface
+                .or(self.machine_state.z_reference_surface)
+        } else {
+            self.machine_state.z_reference_surface
+        };
+        let z_trusted =
+            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
+        if z_trusted && z_surface == Some(ZReferenceSurface::Spoilboard) && target_machine.z < -0.05
+        {
+            return Err(DaemonError::Ipc(format!(
+                "butée plateau Z : cible Z={:.2} mm sous le martyr (Z0=Plateau)",
+                target_machine.z
             )));
         }
         Ok(())

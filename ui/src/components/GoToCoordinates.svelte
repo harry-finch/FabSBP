@@ -47,10 +47,27 @@
     if (!Number.isFinite(parsedX) || !Number.isFinite(parsedY) || !Number.isFinite(parsedZ)) {
       return t('goto.errInvalid');
     }
-    if (mock.liveMode && !mock.xyHomed) {
-      if (Math.abs(targetMachineX - mock.machineX) > TABLE_X_MM) return t('goto.errX', { max: String(TABLE_X_MM) });
-      if (Math.abs(targetMachineY - mock.machineY) > TABLE_Y_MM) return t('goto.errY', { max: String(TABLE_Y_MM) });
-      if (Math.abs(targetMachineZ - mock.machineZ) > TABLE_Z_MM) return t('goto.errZ', { max: String(TABLE_Z_MM) });
+    // En mode réel : vérifier les butées absolues XY uniquement si XY est référencé,
+    // et la borne Z >= 0 uniquement si Z0 est établi (pas de fin de course Z sur cette PRS).
+    if (mock.liveMode) {
+      if (mock.xyHomed) {
+        if (targetMachineX < -0.05 || targetMachineX > TABLE_X_MM + 0.05) {
+          return t('goto.errX', { max: String(TABLE_X_MM) });
+        }
+        if (targetMachineY < -0.05 || targetMachineY > TABLE_Y_MM + 0.05) {
+          return t('goto.errY', { max: String(TABLE_Y_MM) });
+        }
+      } else {
+        if (Math.abs(targetMachineX - mock.machineX) > TABLE_X_MM) return t('goto.errX', { max: String(TABLE_X_MM) });
+        if (Math.abs(targetMachineY - mock.machineY) > TABLE_Y_MM) return t('goto.errY', { max: String(TABLE_Y_MM) });
+      }
+      if (mock.zRefTrusted) {
+        if (targetMachineZ < -0.05 || targetMachineZ > TABLE_Z_MM + 0.05) {
+          return t('goto.errZ', { max: String(TABLE_Z_MM) });
+        }
+      } else if (Math.abs(targetMachineZ - mock.machineZ) > TABLE_Z_MM) {
+        return t('goto.errZ', { max: String(TABLE_Z_MM) });
+      }
       return null;
     }
     if (targetMachineX < 0 || targetMachineX > TABLE_X_MM) {

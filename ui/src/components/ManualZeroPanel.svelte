@@ -1,8 +1,8 @@
 <script lang="ts">
-  // Définition manuelle séparée de X0, Y0 et Z0, référencement XY (IN2/IN3),
-  // palpage Z (platine 3,2 mm) et choix explicite de la surface de référence Z
-  // (Dessus du brut vs Plateau / martyr) avec alerte de discordance immédiate.
-  import { AlertTriangle, BookOpen, CheckCircle2, Crosshair, Home, Target, Wrench } from '@lucide/svelte';
+  // Panneau compact des origines : référencement XY (IN2/IN3), pose séparée X0/Y0,
+  // choix de surface Z0 (Dessus du brut vs Plateau / martyr), Z0 manuel / Palper Z
+  // et position changement d'outil. L'état détaillé des capteurs est en mode Expert (panneau droit).
+  import { AlertTriangle, BookOpen, Crosshair, Home, Target, Wrench } from '@lucide/svelte';
   import { mock, type ZSurface } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
@@ -10,35 +10,52 @@
 
   let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
-  const disabled = $derived(mock.situation === 'running');
-  const motorizedBlocked = $derived(disabled || mock.liveMode);
+  const disabled = $derived(mock.situation === 'running' || mock.liveMoving);
+  const homeDisabled = $derived(
+    disabled || (mock.liveMode && (mock.in2XProx || mock.in3YProx || mock.in4Stop)),
+  );
+  const probeZDisabled = $derived(
+    disabled || (mock.liveMode && (!mock.in1ZPlateHigh || mock.in4Stop)),
+  );
 </script>
 
 <div class="zero-panel">
-  <!-- 1. Référencement machine XY (fins de course IN2 / IN3 uniquement) -->
-  <div class="row-head">
-    <span class="sublabel">{t('zero.homeTitle')}</span>
-    <button class="link-btn" type="button" onclick={() => onOpenDiagram('axes')}>
-      <BookOpen size={11} />{t('zero.diagramBtn')}
-    </button>
-  </div>
+  {#if mock.liveMode}
+    {#if mock.liveActiveOperation}
+      <div class="op-banner">{mock.liveActiveOperation}</div>
+    {/if}
+
+    {#if mock.liveLastError}
+      <div class="op-err" role="alert">{mock.liveLastError}</div>
+    {/if}
+
+    {#if mock.livePlateReminder}
+      <div class="plate-warn" role="status">
+        <AlertTriangle size={13} />
+        <span>
+          Palpage Z validé
+          {#if mock.liveZProbeRepeatabilityMm !== null}
+            (±{mock.liveZProbeRepeatabilityMm.toFixed(2)} mm)
+          {/if}
+          — <strong>retirez la platine Z !</strong>
+        </span>
+      </div>
+    {/if}
+  {/if}
+
+  <!-- 1. Référencement machine XY + Origines manuelles X0 / Y0 -->
   <button
     class="btn"
     type="button"
-    disabled={motorizedBlocked}
+    disabled={homeDisabled}
     onclick={() => mock.homeXY()}
-    use:tip={mock.liveMode ? 'Référencement XY motorisé réservé au jalon M12.2 (utilisez les zéros manuels en M12.1).' : t('trust.xyHomeTip')}
+    use:tip={mock.liveMode && (mock.in2XProx || mock.in3YProx)
+      ? 'Capteur IN2 ou IN3 déjà actif : dégagez l’axe avant de lancer le référencement XY.'
+      : t('trust.xyHomeTip')}
   >
-    <Home size={13} />{t('panels.btnHomeXY')}{mock.liveMode ? ' (M12.2)' : ''}
+    <Home size={13} />{t('panels.btnHomeXY')}
   </button>
 
-  <!-- 2. Définition manuelle séparée X0 / Y0 -->
-  <div class="row-head">
-    <span class="sublabel">{t('zero.xyTitle')}</span>
-    <button class="link-btn" type="button" onclick={() => onOpenDiagram('xy_origin')}>
-      <BookOpen size={11} />{t('zero.diagramBtn')}
-    </button>
-  </div>
   <div class="xy-btns">
     <button class="btn" type="button" {disabled} onclick={() => mock.setManualZero('x')} use:tip={t('zero.x0Tip')}>
       <Crosshair size={13} />{t('zero.setX0')}
@@ -48,14 +65,7 @@
     </button>
   </div>
 
-  <!-- 3. Référence Z0 : choix explicite Dessus du brut vs Plateau / martyr -->
-  <div class="row-head">
-    <span class="sublabel">{t('zero.zTitle')}</span>
-    <button class="link-btn" type="button" onclick={() => onOpenDiagram('z_reference')}>
-      <BookOpen size={11} />{t('zero.diagramBtn')}
-    </button>
-  </div>
-
+  <!-- 2. Référence Z0 : choix surface Brut / Plateau + Z0 manuel / Palper Z -->
   <div class="surface-pick" role="radiogroup" aria-label={t('zero.surfaceLabel')}>
     {#each [['stock_top', t('zero.surfaceStock')], ['spoilboard', t('zero.surfaceSpoilboard')]] as [val, lbl] (val)}
       <button
@@ -70,23 +80,18 @@
     {/each}
   </div>
 
-  {#if mock.loadedJob}
-    <div class="z-check" class:mismatch={mock.zSurfaceMismatch}>
-      {#if mock.zSurfaceMismatch}
-        <AlertTriangle size={12} />
-        <span>
-          {t('zero.mismatchText', {
-            file: mock.loadedJob.name,
-            expected:
-              mock.loadedJob.declaredZSurface === 'spoilboard'
-                ? t('zero.surfaceSpoilboard')
-                : t('zero.surfaceStock'),
-          })}
-        </span>
-      {:else}
-        <CheckCircle2 size={12} />
-        <span>{t('zero.matchText', { file: mock.loadedJob.name })}</span>
-      {/if}
+  {#if mock.loadedJob && mock.zSurfaceMismatch}
+    <div class="z-check mismatch" role="alert">
+      <AlertTriangle size={12} />
+      <span>
+        {t('zero.mismatchText', {
+          file: mock.loadedJob.name,
+          expected:
+            mock.loadedJob.declaredZSurface === 'spoilboard'
+              ? t('zero.surfaceSpoilboard')
+              : t('zero.surfaceStock'),
+        })}
+      </span>
     </div>
   {/if}
 
@@ -97,27 +102,36 @@
     <button
       class="btn"
       type="button"
-      disabled={motorizedBlocked}
+      disabled={probeZDisabled}
       onclick={() => mock.probeZPlate()}
-      use:tip={mock.liveMode ? 'Palpage Z motorisé sur platine IN1 réservé au jalon M12.2.' : t('zero.z0ProbeTip')}
+      use:tip={mock.liveMode && !mock.in1ZPlateHigh
+        ? 'Platine Z (IN1) déjà en contact : vérifiez la platine et la pince crocodile avant de palper.'
+        : t('zero.z0ProbeTip')}
     >
-      <Target size={13} />{t('zero.probeZ')}{mock.liveMode ? ' (M12.2)' : ''}
+      <Target size={13} />{t('zero.probeZ')}
     </button>
   </div>
 
-  <button
-    class="btn"
-    type="button"
-    {disabled}
-    onclick={() => void mock.goToToolChangePosition()}
-    use:tip={t('zero.toolChangeTip')}
-  >
-    <Wrench size={13} />{t('zero.toolChangeBtn')}
-  </button>
-
-  <button class="link-btn left-align" type="button" onclick={() => onOpenDiagram('z_plate')}>
-    <BookOpen size={11} />{t('zero.plateDiagramBtn')}
-  </button>
+  <div class="foot-row">
+    <button
+      class="btn grow"
+      type="button"
+      {disabled}
+      onclick={() => void mock.goToToolChangePosition()}
+      use:tip={t('zero.toolChangeTip')}
+    >
+      <Wrench size={13} />{t('zero.toolChangeBtn')}
+    </button>
+    <button
+      class="btn quiet icon"
+      type="button"
+      onclick={() => onOpenDiagram('z_reference')}
+      use:tip={'Voir les schémas d’axes, origines et platine Z'}
+      aria-label={t('zero.diagramBtn')}
+    >
+      <BookOpen size={13} />
+    </button>
+  </div>
 </div>
 
 <style>
@@ -126,49 +140,20 @@
     gap: 6px;
   }
 
-  .row-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 4px;
-  }
-
-  .row-head:first-child {
-    margin-top: 0;
-  }
-
-  .sublabel {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-section);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .link-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: 0;
-    background: none;
-    padding: 1px 4px;
-    border-radius: var(--radius);
-    color: var(--accent-text);
-    font-size: var(--fs-xs);
-  }
-
-  .link-btn:hover {
-    background: var(--bg-hover);
-  }
-
-  .link-btn.left-align {
-    justify-self: start;
-  }
-
   .xy-btns {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
+  }
+
+  .foot-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .grow {
+    flex: 1;
   }
 
   .surface-pick {
@@ -197,22 +182,48 @@
     box-shadow: inset 0 0 0 1px var(--border-strong);
   }
 
-  .z-check {
+  .z-check.mismatch {
     display: flex;
     align-items: flex-start;
     gap: 6px;
     padding: 5px 7px;
     border-radius: var(--radius);
-    background: var(--success-tint);
-    border: 1px solid var(--success-border);
-    color: var(--success);
+    background: var(--danger-tint);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
     font-size: var(--fs-xs);
     line-height: 1.3;
   }
 
-  .z-check.mismatch {
+  .op-banner {
+    padding: 5px 7px;
+    border-radius: var(--radius);
+    background: var(--accent-tint, rgba(56, 189, 248, 0.12));
+    border: 1px solid var(--accent);
+    color: var(--text-primary);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+
+  .op-err {
+    padding: 5px 7px;
+    border-radius: var(--radius);
     background: var(--danger-tint);
-    border-color: var(--danger-border);
+    border: 1px solid var(--danger-border);
     color: var(--danger-text);
+    font-size: var(--fs-xs);
+  }
+
+  .plate-warn {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius);
+    background: var(--warning-tint);
+    border: 1px solid var(--warning-border);
+    color: var(--warning);
+    font-size: var(--fs-xs);
+    line-height: 1.35;
   }
 </style>

@@ -103,28 +103,41 @@
 <div class="app">
   <AppBar />
 
-  <!-- Barre de simulation M7B (7 scénarios hors machine) -->
+  <!-- Barre d'outils d'atelier (scénarios masqués en mode machine réelle) -->
   <div class="sim-bar">
-    <span class="sim-badge" use:tip={t('mockup.compareTip')}>
-      <FlaskConical size={12} />
-      {t('mockup.badge')}
-    </span>
+    {#if mock.liveMode}
+      <span class="sim-badge live">
+        ShopBot V2xx · Mode réel (LEVEL 5)
+      </span>
+    {:else if !daemon.isTauri}
+      <span class="sim-badge" use:tip={t('mockup.compareTip')}>
+        <FlaskConical size={12} />
+        {t('mockup.badge')}
+      </span>
+    {:else}
+      <span class="sim-badge">
+        <FlaskConical size={12} />
+        Simulation hors machine
+      </span>
+    {/if}
 
-    <div class="sim-group" role="radiogroup" aria-label={t('mockup.scenarioLabel')}>
-      {#each scenarios as sc (sc)}
-        <button
-          type="button"
-          role="radio"
-          aria-checked={mock.scenario === sc}
-          class:on={mock.scenario === sc}
-          disabled={sc === 'profile' && !mock.expertMode}
-          use:tip={sc === 'profile' && !mock.expertMode ? 'Profil machine réservé au mode Expert' : ''}
-          onclick={() => mock.selectScenario(sc)}
-        >
-          {t(`mockup.scenarios.${sc}`)}
-        </button>
-      {/each}
-    </div>
+    {#if !mock.liveMode}
+      <div class="sim-group" role="radiogroup" aria-label={t('mockup.scenarioLabel')}>
+        {#each scenarios as sc (sc)}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mock.scenario === sc}
+            class:on={mock.scenario === sc}
+            disabled={sc === 'profile' && !mock.expertMode}
+            use:tip={sc === 'profile' && !mock.expertMode ? 'Profil machine réservé au mode Expert' : ''}
+            onclick={() => mock.selectScenario(sc)}
+          >
+            {t(`mockup.scenarios.${sc}`)}
+          </button>
+        {/each}
+      </div>
+    {/if}
 
     <div class="right-tools">
       <button class="btn primary sm" type="button" onclick={() => void mock.openNativeSbpFile()}>
@@ -226,6 +239,27 @@
           {#if mock.expertMode}
             <div class="expert-box">
               <div class="sec-kicker">{t('panels.expertHeader')}</div>
+              {#if mock.liveMode}
+                <div class="sensor-strip" aria-label="État capteurs V2xx en direct">
+                  <span class="sbadge" class:hit={!mock.in1ZPlateHigh}>
+                    IN1 Z {!mock.in1ZPlateHigh ? 'CONTACT' : 'Libre'}
+                  </span>
+                  <span class="sbadge" class:hit={mock.in2XProx}>
+                    IN2 X {mock.in2XProx ? 'ACTIF' : 'Libre'}
+                  </span>
+                  <span class="sbadge" class:hit={mock.in3YProx}>
+                    IN3 Y {mock.in3YProx ? 'ACTIF' : 'Libre'}
+                  </span>
+                  <span class="sbadge" class:danger={mock.in4Stop}>
+                    IN4 {mock.in4Stop ? 'STOP' : 'OK'}
+                  </span>
+                </div>
+                {#if mock.liveHomingRepeatabilityMm}
+                  <div class="rep-note tabular">
+                    Répétabilité XY : X {mock.liveHomingRepeatabilityMm[0].toFixed(2)} · Y {mock.liveHomingRepeatabilityMm[1].toFixed(2)} mm
+                  </div>
+                {/if}
+              {/if}
               <dl class="kv mono">
                 <dt>{t('panels.expertCom6')}</dt><dd>CP210x 10C4:83C4</dd>
                 <dt>{t('panels.expertCom7')}</dt>
@@ -276,7 +310,7 @@
     <span class="sep"></span>
     <span>{machineLinkLabel}</span>
     <span class="sep"></span>
-    <span>{t('status.authority')}</span>
+    <span>{mock.liveMode ? 'Autorité : LEVEL 5 — Manuel & capteurs (OUT = 0x00)' : t('status.authority')}</span>
     {#snippet right()}
       {#if daemon.isTauri && daemon.linkState === 'disconnected'}
         <button class="btn sm" type="button" onclick={() => void daemon.refresh()}>
@@ -552,5 +586,47 @@
     color: var(--tooltip-text);
     font-size: var(--fs-sm);
     box-shadow: var(--shadow-pop);
+  }
+
+  .sensor-strip {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    margin-bottom: 6px;
+  }
+
+  .sbadge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 5px;
+    border-radius: 3px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .sbadge.hit {
+    background: var(--warning-tint);
+    border-color: var(--warning-border);
+    color: var(--warning);
+  }
+
+  .sbadge.danger {
+    background: var(--danger-tint);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .rep-note {
+    font-size: var(--fs-xs);
+    color: var(--success);
+    margin-bottom: 6px;
+  }
+
+  .sim-badge.live {
+    border-color: var(--warning);
+    background: var(--warning-tint);
+    color: var(--warning);
   }
 </style>

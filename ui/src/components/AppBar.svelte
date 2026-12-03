@@ -425,9 +425,11 @@
   .live-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     height: 24px;
-    padding: 0 8px;
+    padding: 0 10px;
+    white-space: nowrap;
+    flex-shrink: 0;
     border-radius: var(--radius);
     border: 1px solid var(--border);
     background: var(--bg-elevated);

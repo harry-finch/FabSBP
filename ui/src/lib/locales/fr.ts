@@ -37,11 +37,11 @@ const fr = {
     menu: 'Profil machine',
   },
   status: {
-    ready: 'Démon simulé (LEVEL 0)',
+    ready: 'Prêt',
     loading: 'Synchronisation…',
     failed: 'Défaut contrôleur',
     engine: 'Plan {v}',
-    authority: 'Autorité : LEVEL 0 — Maquette hors machine',
+    authority: 'Autorité : LEVEL 0 — Simulation hors machine',
     profile: 'ShopBot PRS · 600 × 1200 mm (fw 222 · COM6 + COM7)',
   },
   alerts: {

@@ -40,11 +40,11 @@ const en: Shape<typeof fr> = {
     menu: 'Machine profile',
   },
   status: {
-    ready: 'Simulated daemon (LEVEL 0)',
+    ready: 'Ready',
     loading: 'Syncing…',
     failed: 'Controller fault',
     engine: 'Plan {v}',
-    authority: 'Authority: LEVEL 0 — Offline mockup',
+    authority: 'Authority: LEVEL 0 — Offline simulation',
     profile: 'ShopBot PRS · 600 × 1200 mm (fw 222 · COM6 + COM7)',
   },
   alerts: {

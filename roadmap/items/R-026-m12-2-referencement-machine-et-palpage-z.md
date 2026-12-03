@@ -2,11 +2,11 @@
 id: R-026
 titre: "M12.2 — Référencement machine et palpage Z motorisé"
 resume: "Qualifier séparément les fins de course XY (IN2/IN3) et la platine Z (IN1), puis implémenter le référencement XY double passe et le double palpage Z supervisés."
-statut: en-cours
+statut: livree
 jalon: M12
 cree: 2026-11-29
 maj: 2026-12-03
-livree:
+livree: 2026-12-03
 ---
 ## But
 

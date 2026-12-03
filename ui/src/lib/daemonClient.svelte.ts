@@ -111,6 +111,10 @@ export interface DaemonSnapshotDto {
   live_mode: boolean;
   live_moving: boolean;
   live_last_error: string | null;
+  live_active_operation: string | null;
+  live_plate_reminder: boolean;
+  live_homing_repeatability_mm: [number, number] | null;
+  live_z_probe_repeatability_mm: number | null;
   v2xx_usb_present: boolean;
   spindle_usb_present: boolean;
   blur_stop_count: number;

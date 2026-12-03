@@ -62,6 +62,10 @@ pub struct DaemonSnapshot {
     pub live_mode: bool,
     pub live_moving: bool,
     pub live_last_error: Option<String>,
+    pub live_active_operation: Option<String>,
+    pub live_plate_reminder: bool,
+    pub live_homing_repeatability_mm: Option<[f64; 2]>,
+    pub live_z_probe_repeatability_mm: Option<f64>,
     pub v2xx_usb_present: bool,
     pub spindle_usb_present: bool,
     pub blur_stop_count: u64,
@@ -340,6 +344,10 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_mode: false,
             live_moving: false,
             live_last_error: None,
+            live_active_operation: None,
+            live_plate_reminder: false,
+            live_homing_repeatability_mm: None,
+            live_z_probe_repeatability_mm: None,
             v2xx_usb_present,
             spindle_usb_present,
             blur_stop_count: self.blur_stop_count,
@@ -620,7 +628,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 live.set_work_origin_xy(*x_mm, *y_mm);
             }
             DaemonRequest::SimSetZReference { surface, method } => {
-                live.set_manual_z_reference(*surface, *method)?;
+                live.set_z_reference(*surface, *method, &profile)?;
             }
             DaemonRequest::SimConfirmToolFixture => {
                 live.confirm_tool_fixture();
@@ -629,9 +637,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 live.stop_motion();
             }
             DaemonRequest::SimHomeXy => {
-                return Err(DaemonError::Ipc(
-                    "référencement XY motorisé (IN2/IN3) réservé au jalon M12.2 (R-026)".to_owned(),
-                ));
+                live.start_home_xy(&profile)?;
             }
             DaemonRequest::SimStartJob | DaemonRequest::SimResumeJob => {
                 return Err(DaemonError::Ipc(

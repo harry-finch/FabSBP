@@ -18,6 +18,7 @@ use crate::live_readonly::{
 };
 use crate::stepgen::{
     compute_timer_reload, steps_to_mm, STEPS_PER_MM_XY, STEPS_PER_MM_Z, V2XX_CUT_BLOCK_LEN,
+    V2XX_PROBE_BLOCK_LEN,
 };
 use crate::v2xx::{
     decode_step_stream, frame_motion_block, input_bits, verify_motion_block, V2xxControlCommand,
@@ -78,6 +79,12 @@ pub struct LiveV2xxTelemetry {
     pub in4_stop: bool,
     pub moving: bool,
     pub continuous_axis: Option<(ConstrainedAxis, i8)>,
+    pub active_operation: Option<String>,
+    pub homing_xy_completed: bool,
+    pub homing_xy_repeatability_mm: Option<[f64; 2]>,
+    pub z_probe_completed: bool,
+    pub z_probe_repeatability_mm: Option<f64>,
+    pub z_probe_plate_reminder: bool,
     pub sleep_inhibitor_active: bool,
     pub poll_count: u64,
     pub last_error: Option<String>,
@@ -105,6 +112,72 @@ pub struct ManualMoveSegment {
     pub cruise_speed_mm_s: f64,
 }
 
+/// Configuration for the `M12.2` two-pass XY homing cycle (`IN2` X prox, `IN3` Y prox).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeXyConfig {
+    /// Confirmed X proximity sensor offset in steps (`-94` steps = `-1.30 mm` from `07-xy0.pcapng`).
+    pub x_sensor_offset_steps: i32,
+    /// Confirmed Y proximity sensor offset in steps (`-72` steps = `-1.00 mm` from `07-xy0.pcapng`).
+    pub y_sensor_offset_steps: i32,
+    /// First-pass approach speed (`mm/s`).
+    pub fast_speed_mm_s: f64,
+    /// Second-pass precision confirmation speed (`mm/s`).
+    pub slow_speed_mm_s: f64,
+    /// Retract distance between fast and slow pass (`mm`, `25.4 mm` in SB3 `C3`).
+    pub backoff_mm: f64,
+    /// Maximum allowed search travel on X (`mm`).
+    pub max_x_travel_mm: f64,
+    /// Maximum allowed search travel on Y (`mm`).
+    pub max_y_travel_mm: f64,
+}
+
+impl Default for HomeXyConfig {
+    fn default() -> Self {
+        Self {
+            x_sensor_offset_steps: -94,
+            y_sensor_offset_steps: -72,
+            fast_speed_mm_s: 35.0,
+            slow_speed_mm_s: 8.0,
+            backoff_mm: 25.4,
+            max_x_travel_mm: 650.0,
+            max_y_travel_mm: 1250.0,
+        }
+    }
+}
+
+/// Configuration for the `M12.2` double-touch Z-plate probing cycle (`IN1` active low).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbeZConfig {
+    /// Physical Z-plate thickness (`3.2 mm` confirmed for workshop ShopBot PRS).
+    pub plate_thickness_mm: f64,
+    /// Clearance height above Z0 after probing completes (`25.4 mm`).
+    pub retract_height_mm: f64,
+    /// First-pass descent speed (`mm/s`, conservative `5.0 mm/s`).
+    pub fast_speed_mm_s: f64,
+    /// Second-pass precision descent speed (`mm/s`, `3.5 mm/s`).
+    pub slow_speed_mm_s: f64,
+    /// Retract between touch 1 and touch 2 (`mm`).
+    pub inter_touch_retract_mm: f64,
+    /// Maximum allowed downward search travel (`mm`).
+    pub max_travel_mm: f64,
+    /// Maximum allowed discrepancy between touch 1 and touch 2 (`0.20 mm` per `R-026`).
+    pub max_repeatability_mm: f64,
+}
+
+impl Default for ProbeZConfig {
+    fn default() -> Self {
+        Self {
+            plate_thickness_mm: 3.2,
+            retract_height_mm: 25.4,
+            fast_speed_mm_s: 5.0,
+            slow_speed_mm_s: 3.5,
+            inter_touch_retract_mm: 12.0,
+            max_travel_mm: 120.0,
+            max_repeatability_mm: 0.20,
+        }
+    }
+}
+
 enum WorkerCommand {
     MoveSegments(Vec<ManualMoveSegment>),
     StartContinuousJog {
@@ -113,6 +186,9 @@ enum WorkerCommand {
         speed_mm_s: f64,
         max_steps: Option<u32>,
     },
+    HomeXy(HomeXyConfig),
+    ProbeZ(ProbeZConfig),
+    SetHardwareZSteps(i32),
     Disconnect,
 }
 
@@ -171,6 +247,12 @@ impl LiveV2xxManualSession {
             in4_stop: st_initial.in4_stop_triggered(),
             moving: false,
             continuous_axis: None,
+            active_operation: None,
+            homing_xy_completed: false,
+            homing_xy_repeatability_mm: None,
+            z_probe_completed: false,
+            z_probe_repeatability_mm: None,
+            z_probe_plate_reminder: false,
             sleep_inhibitor_active: sleep_guard.is_active(),
             poll_count: 1,
             last_error: None,
@@ -287,6 +369,105 @@ impl LiveV2xxManualSession {
                 speed_mm_s,
                 max_steps,
             })
+            .map_err(|_| ProtocolError::Disconnected)
+    }
+
+    /// Starts the `M12.2` two-pass XY homing cycle (`IN2` X prox, `IN3` Y prox).
+    ///
+    /// Fails closed before emitting any motion if `IN2`, `IN3`, `IN4` is already active
+    /// or `OUT != 0x00`.
+    pub fn start_home_xy(&self, config: HomeXyConfig) -> Result<(), ProtocolError> {
+        let snap = self.telemetry();
+        if !snap.connected {
+            return Err(ProtocolError::Disconnected);
+        }
+        if snap.moving {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "un mouvement est déjà en cours".to_owned(),
+            ));
+        }
+        if snap.in4_stop {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "bouton Stop (IN4) actif — référencement XY refusé".to_owned(),
+            ));
+        }
+        if snap.outputs_low != 0 {
+            return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                "sorties non nulles (OUT=0x{:02X}) — référencement XY refusé",
+                snap.outputs_low
+            )));
+        }
+        if snap.in2_x_prox {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "capteur fin de course X (IN2) déjà actif — dégagez l'axe X (+X) avant de référencer"
+                    .to_owned(),
+            ));
+        }
+        if snap.in3_y_prox {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "capteur fin de course Y (IN3) déjà actif — dégagez l'axe Y (+Y) avant de référencer"
+                    .to_owned(),
+            ));
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.tx
+            .send(WorkerCommand::HomeXy(config))
+            .map_err(|_| ProtocolError::Disconnected)
+    }
+
+    /// Starts the `M12.2` double-touch Z-plate probing cycle (`IN1` active low, `128 B` blocks).
+    ///
+    /// Fails closed before emitting any motion if `IN1` is already triggered (`0`),
+    /// `IN4` is active, or `OUT != 0x00`.
+    pub fn start_probe_z(&self, config: ProbeZConfig) -> Result<(), ProtocolError> {
+        let snap = self.telemetry();
+        if !snap.connected {
+            return Err(ProtocolError::Disconnected);
+        }
+        if snap.moving {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "un mouvement est déjà en cours".to_owned(),
+            ));
+        }
+        if snap.in4_stop {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "bouton Stop (IN4) actif — palpage Z refusé".to_owned(),
+            ));
+        }
+        if snap.outputs_low != 0 {
+            return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                "sorties non nulles (OUT=0x{:02X}) — palpage Z refusé",
+                snap.outputs_low
+            )));
+        }
+        if !snap.in1_z_plate {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "platine Z (IN1) déjà en contact ou court-circuitée (IN1=0) — vérifiez la platine et la pince crocodile avant de palper"
+                    .to_owned(),
+            ));
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.tx
+            .send(WorkerCommand::ProbeZ(config))
+            .map_err(|_| ProtocolError::Disconnected)
+    }
+
+    /// Writes the V2xx hardware Z step counter (`0x81`) while preserving X and Y counters.
+    ///
+    /// Used by manual `Z0` touch-off so hardware `Z` is directly anchored to `0.00 mm`
+    /// without leaving a stale software Z offset.
+    pub fn set_hardware_z_steps(&self, z_steps: i32) -> Result<(), ProtocolError> {
+        let snap = self.telemetry();
+        if !snap.connected {
+            return Err(ProtocolError::Disconnected);
+        }
+        if snap.moving {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "impossible de poser Z0 pendant un mouvement".to_owned(),
+            ));
+        }
+        self.tx
+            .send(WorkerCommand::SetHardwareZSteps(z_steps))
             .map_err(|_| ProtocolError::Disconnected)
     }
 
@@ -532,6 +713,26 @@ fn run_worker_loop(
                     record_error(telemetry, err.to_string());
                 }
             }
+            Ok(WorkerCommand::HomeXy(cfg)) => {
+                if let Err(err) = execute_home_xy(&mut link, cfg, stop_flag, telemetry) {
+                    record_error(telemetry, err.to_string());
+                }
+            }
+            Ok(WorkerCommand::ProbeZ(cfg)) => {
+                if let Err(err) = execute_probe_z(&mut link, cfg, stop_flag, telemetry) {
+                    record_error(telemetry, err.to_string());
+                }
+            }
+            Ok(WorkerCommand::SetHardwareZSteps(z_steps)) => {
+                let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                if let Err(err) =
+                    write_hardware_axis_steps(&mut link, [cur[0], cur[1], z_steps], telemetry)
+                {
+                    record_error(telemetry, err.to_string());
+                } else if let Ok(mut guard) = telemetry.lock() {
+                    guard.z_probe_plate_reminder = false;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 match exchange_st50(&mut link, &V2xxControlCommand::PollStatus) {
                     Ok(st) => {
@@ -573,6 +774,7 @@ fn record_error(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, msg: String) {
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.continuous_axis = None;
+        guard.active_operation = None;
         guard.last_error = Some(msg);
     }
 }
@@ -840,6 +1042,601 @@ fn execute_continuous_jog(
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.continuous_axis = None;
+    }
+    Ok(())
+}
+
+fn set_active_op(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, label: Option<&str>) {
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.moving = label.is_some();
+        guard.active_operation = label.map(ToOwned::to_owned);
+    }
+}
+
+fn prepare_stream_with_len(
+    link: &mut Cp210xReadOnlyLink,
+    block_len: usize,
+) -> Result<V2xxStatus50, ProtocolError> {
+    let payload_len = u16::try_from(block_len.saturating_sub(1)).map_err(|_| {
+        ProtocolError::InvalidFrameLength {
+            context: "prepare_stream_with_len",
+            expected: V2XX_CUT_BLOCK_LEN,
+            actual: block_len,
+        }
+    })?;
+    let st_f9 = exchange_st50(
+        link,
+        &V2xxControlCommand::SetStreamBlockSize { payload_len },
+    )?;
+    if st_f9.outputs_low != 0 {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "sorties non nulles après 0xF9 : OUT=0x{:02X}",
+            st_f9.outputs_low
+        )));
+    }
+    if st_f9.in4_stop_triggered() {
+        return Err(ProtocolError::PreFlightSafetyBlocked(
+            "bouton Stop (IN4) actif — flux refusé".to_owned(),
+        ));
+    }
+    // Exact SB3 pre-stream CP210x PURGE RX FIFO (`bReq=0x12, wVal=0x0008`).
+    link.vendor_out(0x12, 0x0008, &[])?;
+    Ok(st_f9)
+}
+
+/// Builds the exact `M2`-verified termination block sent after a hardware input trigger:
+/// `[0x00; block_len - 2, 0x78, 0x78]` (checksum == `0x78`).
+fn build_trigger_end_block(block_len: usize) -> Result<Vec<u8>, ProtocolError> {
+    let mut payload = vec![0_u8; block_len.saturating_sub(1)];
+    if let Some(last) = payload.last_mut() {
+        *last = 0x78;
+    }
+    frame_motion_block(&payload, block_len)
+}
+
+fn write_hardware_axis_steps(
+    link: &mut Cp210xReadOnlyLink,
+    steps: [i32; 3],
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<V2xxStatus50, ProtocolError> {
+    let st = exchange_st50(
+        link,
+        &V2xxControlCommand::WriteAxisPositions([steps[0], steps[1], steps[2], 0, 0, 0, 0, 0]),
+    )?;
+    let st_verify = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.apply_st50(&st_verify);
+    }
+    let _ = st;
+    Ok(st_verify)
+}
+
+struct SeekInputSpec {
+    axis: ConstrainedAxis,
+    dir: i8,
+    expected_low: u8,
+    mask_low: u8,
+    block_len: usize,
+    speed_mm_s: f64,
+    max_travel_mm: f64,
+    sensor_name: &'static str,
+}
+
+/// Executes a hardware-armed seek until `(ST50[1] ^ expected_low) & mask_low != 0`.
+///
+/// Faithfully reproduces the `M2`-confirmed V2xx stop-on-input protocol (`02` & `07`):
+/// verifies sensor is NOT already active, streams armed `0x40` blocks, sends the `0x78`
+/// termination block the instant `ACK6[2]` shows the trigger, and returns the exact `ST50`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+fn execute_seek_until_input(
+    link: &mut Cp210xReadOnlyLink,
+    spec: &SeekInputSpec,
+    stop_flag: &Arc<AtomicBool>,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<V2xxStatus50, ProtocolError> {
+    let st_pre = prepare_stream_with_len(link, spec.block_len)?;
+    if ((st_pre.inputs_low ^ spec.expected_low) & spec.mask_low) != 0 {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "capteur {} déjà déclenché avant départ (IN_lo=0x{:02X})",
+            spec.sensor_name, st_pre.inputs_low
+        )));
+    }
+
+    let spm = spec.axis.steps_per_mm();
+    let max_steps = (spec.max_travel_mm * spm).round().max(1.0) as u32;
+    let dir_byte = if spec.dir > 0 {
+        spec.axis.dir_bit_positive()
+    } else {
+        0x00
+    };
+    let step_bit = spec.axis.step_bit();
+    let payload_cap = spec.block_len - 1;
+    let start_speed = spec.speed_mm_s.clamp(3.5, MANUAL_START_SPEED_MM_S);
+    let target_speed = spec.speed_mm_s.max(3.5);
+
+    let mut steps_emitted = 0_u32;
+    let mut block_index = 0_u32;
+    let mut current_speed = start_speed;
+    let mut last_reload = 0_u16;
+    let mut triggered = false;
+    let mut aborted = false;
+
+    while steps_emitted < max_steps {
+        if stop_flag.load(Ordering::SeqCst) {
+            aborted = true;
+            break;
+        }
+
+        let mut payload = Vec::with_capacity(payload_cap);
+        if block_index == 0 {
+            payload.extend_from_slice(&[0x74, 0x00]);
+            let r0 = compute_timer_reload(current_speed * spm);
+            let h_reload = r0.min(0xEFFF);
+            let [h_hi, h_lo] = h_reload.to_be_bytes();
+            payload.extend_from_slice(&[
+                0x40,
+                dir_byte,
+                0x00,
+                spec.expected_low,
+                0x00,
+                spec.mask_low,
+                h_hi,
+                h_lo,
+            ]);
+            if r0 >= 0xF000 {
+                let [r_hi, r_lo] = r0.to_be_bytes();
+                payload.push(0x60 | (r_hi & 0x0F));
+                payload.push(r_lo);
+            }
+            last_reload = r0;
+        }
+
+        let remaining = (max_steps - steps_emitted) as usize;
+        let mut block_steps = 0_usize;
+        while payload.len() < payload_cap && block_steps < remaining {
+            if current_speed < target_speed && block_steps > 0 && block_steps % 24 == 0 {
+                let next_speed = (current_speed + 4.0).min(target_speed);
+                let next_reload = compute_timer_reload(next_speed * spm);
+                let op_bytes = if next_reload >= 0xF000 { 2 } else { 8 };
+                if next_reload != last_reload && payload.len() + op_bytes < payload_cap {
+                    if next_reload >= 0xF000 {
+                        let [r_hi, r_lo] = next_reload.to_be_bytes();
+                        payload.push(0x60 | (r_hi & 0x0F));
+                        payload.push(r_lo);
+                    } else {
+                        let [h_hi, h_lo] = next_reload.to_be_bytes();
+                        payload.extend_from_slice(&[
+                            0x40,
+                            dir_byte,
+                            0x00,
+                            spec.expected_low,
+                            0x00,
+                            spec.mask_low,
+                            h_hi,
+                            h_lo,
+                        ]);
+                    }
+                    current_speed = next_speed;
+                    last_reload = next_reload;
+                    continue;
+                }
+            }
+            payload.push(step_bit);
+            block_steps += 1;
+        }
+
+        let reached_budget = steps_emitted + (block_steps as u32) >= max_steps;
+        if reached_budget {
+            if payload.len() >= payload_cap {
+                payload.truncate(payload_cap - 1);
+            }
+            payload.push(0x78);
+        }
+
+        let block = frame_motion_block(&payload, spec.block_len)?;
+        verify_motion_block(&block)?;
+        link.bulk_write(&block)?;
+        let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
+        let ack = V2xxMotionAck6::decode(&ack_raw)?;
+        steps_emitted = steps_emitted.saturating_add(block_steps as u32);
+        block_index = block_index.saturating_add(1);
+
+        let in4 = (ack.inputs_low & input_bits::IN4_STOP) != 0;
+        let sensor_hit = ((ack.inputs_low ^ spec.expected_low) & spec.mask_low) != 0;
+        if let Ok(mut guard) = telemetry.lock() {
+            guard.inputs_low = ack.inputs_low;
+            guard.inputs_high = ack.inputs_high;
+            guard.in4_stop = in4;
+            guard.in1_z_plate = (ack.inputs_low & input_bits::IN1_Z_PLATE) != 0;
+            guard.in2_x_prox = (ack.inputs_low & input_bits::IN2_X_PROX) != 0;
+            guard.in3_y_prox = (ack.inputs_low & input_bits::IN3_Y_PROX) != 0;
+        }
+
+        if in4 {
+            stop_flag.store(true, Ordering::SeqCst);
+            if !reached_budget {
+                let end_blk = build_trigger_end_block(spec.block_len)?;
+                let _ = link.bulk_write(&end_blk);
+                let _ = link.bulk_read_exact(6, IO_TIMEOUT);
+            }
+            aborted = true;
+            break;
+        }
+        if sensor_hit {
+            if !reached_budget {
+                let end_blk = build_trigger_end_block(spec.block_len)?;
+                link.bulk_write(&end_blk)?;
+                let end_ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
+                let _ = V2xxMotionAck6::decode(&end_ack_raw)?;
+            }
+            triggered = true;
+            break;
+        }
+        if reached_budget {
+            break;
+        }
+
+        // Keep 2-3 blocks queued (`free_slots >= 5`) so hardware stops immediately on contact.
+        if ack.free_slots <= 5 {
+            let block_ms = ((f64::from(u32::try_from(block_steps).unwrap_or(120))
+                / (current_speed * spm))
+                * 1000.0)
+                .round() as u64;
+            let wait_ms = (block_ms / 2).clamp(8, 50);
+            let mut waited = 0_u64;
+            while waited < wait_ms && !stop_flag.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+                waited += 5;
+            }
+        }
+    }
+
+    if aborted && block_index > 0 && steps_emitted < max_steps {
+        // Ensure clean termination if stop_flag fired right at loop top.
+        let end_blk = build_trigger_end_block(spec.block_len)?;
+        let _ = link.bulk_write(&end_blk);
+        let _ = link.bulk_read_exact(6, IO_TIMEOUT);
+    }
+
+    let st_complete = await_completion_and_idle(link, telemetry)?;
+    let final_triggered =
+        triggered || ((st_complete.inputs_low ^ spec.expected_low) & spec.mask_low) != 0;
+
+    if aborted {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "recherche capteur {} interrompue par Stop",
+            spec.sensor_name
+        )));
+    }
+    if !final_triggered {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "course maximale ({:.1} mm) atteinte sans contact du capteur {}",
+            spec.max_travel_mm, spec.sensor_name
+        )));
+    }
+    Ok(st_complete)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+fn execute_home_xy(
+    link: &mut Cp210xReadOnlyLink,
+    cfg: HomeXyConfig,
+    stop_flag: &Arc<AtomicBool>,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<(), ProtocolError> {
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.moving = true;
+        guard.continuous_axis = None;
+        guard.homing_xy_completed = false;
+        guard.homing_xy_repeatability_mm = None;
+        guard.last_error = None;
+    }
+
+    let backoff_steps = (cfg.backoff_mm * STEPS_PER_MM_XY).round() as i32;
+
+    // --- 1. Home X on IN2 (active HIGH, mask 0x20) ---
+    set_active_op(
+        telemetry,
+        Some("Référencement X — approche rapide (IN2)..."),
+    );
+    let st_x1 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::X,
+            dir: -1,
+            expected_low: 0x00,
+            mask_low: input_bits::IN2_X_PROX,
+            block_len: V2XX_CUT_BLOCK_LEN,
+            speed_mm_s: cfg.fast_speed_mm_s,
+            max_travel_mm: cfg.max_x_travel_mm,
+            sensor_name: "IN2 (prox X)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+    let _ = write_hardware_axis_steps(
+        link,
+        [
+            cfg.x_sensor_offset_steps,
+            st_x1.axis_steps[1],
+            st_x1.axis_steps[2],
+        ],
+        telemetry,
+    )?;
+
+    set_active_op(telemetry, Some("Référencement X — recul +25,4 mm..."));
+    execute_move_segments(
+        link,
+        &[ManualMoveSegment {
+            delta_steps: [backoff_steps, 0, 0],
+            cruise_speed_mm_s: 25.0,
+        }],
+        stop_flag,
+        telemetry,
+    )?;
+
+    set_active_op(
+        telemetry,
+        Some("Référencement X — passe lente de précision..."),
+    );
+    let st_x2 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::X,
+            dir: -1,
+            expected_low: 0x00,
+            mask_low: input_bits::IN2_X_PROX,
+            block_len: V2XX_CUT_BLOCK_LEN,
+            speed_mm_s: cfg.slow_speed_mm_s,
+            max_travel_mm: cfg.backoff_mm + 15.0,
+            sensor_name: "IN2 (prox X passe 2)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+    let x_repeat_mm =
+        f64::from((st_x2.axis_steps[0] - cfg.x_sensor_offset_steps).abs()) / STEPS_PER_MM_XY;
+    let _ = write_hardware_axis_steps(
+        link,
+        [
+            cfg.x_sensor_offset_steps,
+            st_x2.axis_steps[1],
+            st_x2.axis_steps[2],
+        ],
+        telemetry,
+    )?;
+    if cfg.x_sensor_offset_steps != 0 {
+        set_active_op(telemetry, Some("Référencement X — retour à X = 0,00 mm..."));
+        execute_move_segments(
+            link,
+            &[ManualMoveSegment {
+                delta_steps: [-cfg.x_sensor_offset_steps, 0, 0],
+                cruise_speed_mm_s: 15.0,
+            }],
+            stop_flag,
+            telemetry,
+        )?;
+    }
+
+    // --- 2. Home Y on IN3 (active HIGH, mask 0x40) ---
+    set_active_op(
+        telemetry,
+        Some("Référencement Y — approche rapide (IN3)..."),
+    );
+    let st_y1 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::Y,
+            dir: -1,
+            expected_low: 0x00,
+            mask_low: input_bits::IN3_Y_PROX,
+            block_len: V2XX_CUT_BLOCK_LEN,
+            speed_mm_s: cfg.fast_speed_mm_s,
+            max_travel_mm: cfg.max_y_travel_mm,
+            sensor_name: "IN3 (prox Y)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+    let _ = write_hardware_axis_steps(
+        link,
+        [
+            st_y1.axis_steps[0],
+            cfg.y_sensor_offset_steps,
+            st_y1.axis_steps[2],
+        ],
+        telemetry,
+    )?;
+
+    set_active_op(telemetry, Some("Référencement Y — recul +25,4 mm..."));
+    execute_move_segments(
+        link,
+        &[ManualMoveSegment {
+            delta_steps: [0, backoff_steps, 0],
+            cruise_speed_mm_s: 25.0,
+        }],
+        stop_flag,
+        telemetry,
+    )?;
+
+    set_active_op(
+        telemetry,
+        Some("Référencement Y — passe lente de précision..."),
+    );
+    let st_y2 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::Y,
+            dir: -1,
+            expected_low: 0x00,
+            mask_low: input_bits::IN3_Y_PROX,
+            block_len: V2XX_CUT_BLOCK_LEN,
+            speed_mm_s: cfg.slow_speed_mm_s,
+            max_travel_mm: cfg.backoff_mm + 15.0,
+            sensor_name: "IN3 (prox Y passe 2)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+    let y_repeat_mm =
+        f64::from((st_y2.axis_steps[1] - cfg.y_sensor_offset_steps).abs()) / STEPS_PER_MM_XY;
+    let _ = write_hardware_axis_steps(
+        link,
+        [
+            st_y2.axis_steps[0],
+            cfg.y_sensor_offset_steps,
+            st_y2.axis_steps[2],
+        ],
+        telemetry,
+    )?;
+    if cfg.y_sensor_offset_steps != 0 {
+        set_active_op(telemetry, Some("Référencement Y — retour à Y = 0,00 mm..."));
+        execute_move_segments(
+            link,
+            &[ManualMoveSegment {
+                delta_steps: [0, -cfg.y_sensor_offset_steps, 0],
+                cruise_speed_mm_s: 15.0,
+            }],
+            stop_flag,
+            telemetry,
+        )?;
+    }
+
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.moving = false;
+        guard.active_operation = None;
+        guard.homing_xy_completed = true;
+        guard.homing_xy_repeatability_mm = Some([x_repeat_mm, y_repeat_mm]);
+    }
+    Ok(())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+fn execute_probe_z(
+    link: &mut Cp210xReadOnlyLink,
+    cfg: ProbeZConfig,
+    stop_flag: &Arc<AtomicBool>,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<(), ProtocolError> {
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.moving = true;
+        guard.continuous_axis = None;
+        guard.z_probe_completed = false;
+        guard.z_probe_repeatability_mm = None;
+        guard.z_probe_plate_reminder = false;
+        guard.last_error = None;
+    }
+
+    let plate_steps = (cfg.plate_thickness_mm * STEPS_PER_MM_Z).round() as i32;
+    let inter_retract_steps = (cfg.inter_touch_retract_mm * STEPS_PER_MM_Z).round() as i32;
+    let final_retract_steps =
+        ((cfg.retract_height_mm - cfg.plate_thickness_mm).max(5.0) * STEPS_PER_MM_Z).round() as i32;
+
+    // --- Touch 1 (128 B blocks, armed on IN1 active LOW: exp_lo=0x10, mask_lo=0x10) ---
+    set_active_op(telemetry, Some("Palpage Z — touche 1/2 (platine IN1)..."));
+    let st_z1 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::Z,
+            dir: -1,
+            expected_low: input_bits::IN1_Z_PLATE,
+            mask_low: input_bits::IN1_Z_PLATE,
+            block_len: V2XX_PROBE_BLOCK_LEN,
+            speed_mm_s: cfg.fast_speed_mm_s,
+            max_travel_mm: cfg.max_travel_mm,
+            sensor_name: "IN1 (platine Z)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+
+    // Set Z hardware counter to plate thickness (e.g. 289 steps = 3.20 mm), preserving X & Y!
+    let _ = write_hardware_axis_steps(
+        link,
+        [st_z1.axis_steps[0], st_z1.axis_steps[1], plate_steps],
+        telemetry,
+    )?;
+
+    // Retract between touches so IN1 releases cleanly back to 1.
+    set_active_op(telemetry, Some("Palpage Z — dégagement intermédiaire..."));
+    execute_move_segments(
+        link,
+        &[ManualMoveSegment {
+            delta_steps: [0, 0, inter_retract_steps],
+            cruise_speed_mm_s: 15.0,
+        }],
+        stop_flag,
+        telemetry,
+    )?;
+
+    // --- Touch 2 (ultra-slow precision confirmation + mandatory repeatability check < 0.2 mm) ---
+    set_active_op(telemetry, Some("Palpage Z — touche 2/2 (vérification)..."));
+    let st_z2 = execute_seek_until_input(
+        link,
+        &SeekInputSpec {
+            axis: ConstrainedAxis::Z,
+            dir: -1,
+            expected_low: input_bits::IN1_Z_PLATE,
+            mask_low: input_bits::IN1_Z_PLATE,
+            block_len: V2XX_PROBE_BLOCK_LEN,
+            speed_mm_s: cfg.slow_speed_mm_s,
+            max_travel_mm: cfg.inter_touch_retract_mm + 5.0,
+            sensor_name: "IN1 (platine Z touche 2)",
+        },
+        stop_flag,
+        telemetry,
+    )?;
+
+    let diff_mm = f64::from((st_z2.axis_steps[2] - plate_steps).abs()) / STEPS_PER_MM_Z;
+    if diff_mm >= cfg.max_repeatability_mm {
+        // Safely retract before returning repeatability failure!
+        let _ = execute_move_segments(
+            link,
+            &[ManualMoveSegment {
+                delta_steps: [0, 0, inter_retract_steps],
+                cruise_speed_mm_s: 15.0,
+            }],
+            stop_flag,
+            telemetry,
+        );
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "répétabilité palpage Z insuffisante : écart {diff_mm:.3} mm >= {:.2} mm entre touche 1 et touche 2 — Z0 NON validé",
+            cfg.max_repeatability_mm
+        )));
+    }
+
+    // Write final exact Z = plate_thickness (preserving X & Y!) then retract cleanly to SafeZ.
+    let _ = write_hardware_axis_steps(
+        link,
+        [st_z2.axis_steps[0], st_z2.axis_steps[1], plate_steps],
+        telemetry,
+    )?;
+
+    set_active_op(telemetry, Some("Palpage Z — remontée dégagement SafeZ..."));
+    execute_move_segments(
+        link,
+        &[ManualMoveSegment {
+            delta_steps: [0, 0, final_retract_steps],
+            cruise_speed_mm_s: 20.0,
+        }],
+        stop_flag,
+        telemetry,
+    )?;
+
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.moving = false;
+        guard.active_operation = None;
+        guard.z_probe_completed = true;
+        guard.z_probe_repeatability_mm = Some(diff_mm);
+        guard.z_probe_plate_reminder = true;
     }
     Ok(())
 }

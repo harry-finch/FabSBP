@@ -554,3 +554,32 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Référencement machine XY motorisé (`IN2`/`IN3`) et double palpage Z sur platine `3,2 mm` (`IN1`) (`M12.2` / `R-026`, prochain jalon).
 - Retour nominal Windows SB3 à confirmer à la fin de la séance atelier.
+
+
+## 2026-12-03 — `M12.2` (`R-026`) validé sur ShopBot PRS réelle : référencement XY `IN2`/`IN3` et double palpage Z `IN1`
+
+### Entrées
+
+- Validation utilisateur de `M12.1` (`8090deb`) et vérification des captures `M2` (`02-entrees-statut-16h40.pcapng` et `07-xy0.pcapng`) confirmant la trame de terminaison exacte `[0x00..., 0x78, 0x78]` envoyée par l’hôte dès que `ACK6[2]` reflète le déclenchement capteur matériel `0x40`.
+
+### Choix & corrections terrain
+
+- **Protocole d’arrêt matériel sur entrée (`0x40`)** dans [crates/fabsbp-protocol/src/live_manual.rs](crates/fabsbp-protocol/src/live_manual.rs) :
+  - Primitives `execute_seek_until_input`, `execute_home_xy` (`IN2` X offset `-94 pas` / `IN3` Y offset `-72 pas`, recul `25,4 mm`, passe lente `8 mm/s`, retour `0,00 mm`) et `execute_probe_z` (blocs `128 B`, `IN1` actif bas, double touche `5 mm/s` + `3,5 mm/s`, contrôle automatique de répétabilité `< 0,20 mm`, écriture `0x81` `3,20 mm`, remontée `SafeZ = 25,40 mm`).
+  - Blocage *fail-closed* avant départ si `IN1` déjà en contact, `IN2`/`IN3` déjà actif, `IN4` Stop actif ou `OUT != 0x00`.
+- **Correction critique d’ancrage Z & garde plateau** ([live_bridge.rs](crates/fabsbp-daemon/src/live_bridge.rs), [GoToCoordinates.svelte](ui/src/components/GoToCoordinates.svelte)) :
+  - `Définir Z0 (manuel)` écrit désormais directement `0` dans le compteur matériel Z (`0x81`, sans toucher X/Y) et remet `work_origin_machine_mm.z = 0.0` (source unique de vérité `effective_work_origin()` partagée entre affichage et `GoTo`), éliminant tout décalage résiduel après un palpage Z.
+  - Ajout d’une **butée logicielle plateau Z >= 0** côté démon quand `Z0` est posé sur `Plateau / martyr`.
+  - Un `GoTo` uniquement sur Z ne fait plus de détour inutile par `Z sécurité` (réservé aux déplacements où X ou Y bouge).
+- **Allègement ergonomique validé par l’opérateur** ([ManualZeroPanel.svelte](ui/src/components/ManualZeroPanel.svelte), [App.svelte](ui/src/App.svelte), [AppBar.svelte](ui/src/components/AppBar.svelte)) :
+  - Panneau gauche allégé (retrait des sous-titres et liens répétés), état des capteurs `IN1`–`IN4` déplacé dans la section **`Expert`** du panneau droit, bouton `V2xx LIVE · L5` stabilisé (`white-space: nowrap`) et retrait de la mention `Maquette M7B` dans l’application bureau.
+
+### Vérification
+
+- Essais réels validés par l’opérateur sur la ShopBot PRS (`M12.2` → `livree`) : référencement XY double passe, `Z0` manuel, double palpage Z sur platine `3,2 mm`, `GoTo` Z direct et sécurité plateau, `OUT = 0x00`.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `cargo test --workspace` (**43/43 verts**), `cd ui && npm run check && npm run build` (0 erreur/avertissement), `fabboard roadmap lint` & `fabboard doctor .` conformes.
+
+### Non fait
+
+- Exécution automatique `.sbp` à vide sans broche (`M13` / `R-017`, `LEVEL 6`).
+- Contrôle final de retour nominal sous Windows SB3 en fin de séance atelier.
