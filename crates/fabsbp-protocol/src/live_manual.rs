@@ -99,6 +99,8 @@ pub struct LiveV2xxTelemetry {
     pub homing_xy_completed: bool,
     pub homing_xy_repeatability_mm: Option<[f64; 2]>,
     pub z_probe_completed: bool,
+    /// Exact operation ID (`op_id`) that produced `z_probe_completed == true` (`INT-AUDIT-02.2`).
+    pub z_probe_completed_op_id: Option<u64>,
     pub z_probe_repeatability_mm: Option<f64>,
     pub z_probe_plate_reminder: bool,
     pub job_run_id: Option<u64>,
@@ -429,6 +431,8 @@ impl Drop for ReservedJobToken<'_> {
 pub struct LiveV2xxManualSession {
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
+    /// Dedicated second-Stop flag allowing an operator to interrupt an abort's `SafeZ` retract (`INT-AUDIT-02.2`).
+    abort_retract_stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     resume_flag: Arc<AtomicBool>,
     feed_override_pct: Arc<AtomicU16>,
@@ -492,6 +496,7 @@ impl LiveV2xxManualSession {
             homing_xy_completed: false,
             homing_xy_repeatability_mm: None,
             z_probe_completed: false,
+            z_probe_completed_op_id: None,
             z_probe_repeatability_mm: None,
             z_probe_plate_reminder: false,
             job_run_id: None,
@@ -513,6 +518,7 @@ impl LiveV2xxManualSession {
 
         let telemetry = Arc::new(Mutex::new(initial_telemetry));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_retract_stop_flag = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let resume_flag = Arc::new(AtomicBool::new(false));
         let feed_override_pct = Arc::new(AtomicU16::new(100));
@@ -522,6 +528,7 @@ impl LiveV2xxManualSession {
 
         let worker_tel = Arc::clone(&telemetry);
         let worker_stop = Arc::clone(&stop_flag);
+        let worker_abort_retract_stop = Arc::clone(&abort_retract_stop_flag);
         let worker_pause = Arc::clone(&pause_flag);
         let worker_resume = Arc::clone(&resume_flag);
         let worker_override = Arc::clone(&feed_override_pct);
@@ -535,6 +542,7 @@ impl LiveV2xxManualSession {
                     sleep_guard,
                     &rx,
                     &worker_stop,
+                    &worker_abort_retract_stop,
                     &worker_pause,
                     &worker_resume,
                     &worker_override,
@@ -548,6 +556,7 @@ impl LiveV2xxManualSession {
         Ok(Self {
             tx,
             stop_flag,
+            abort_retract_stop_flag,
             pause_flag,
             resume_flag,
             feed_override_pct,
@@ -585,15 +594,47 @@ impl LiveV2xxManualSession {
 
     /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`).
     ///
-    /// Also records cancellation on the admitted operation ID (preventing race loss before
-    /// worker pickup) and revokes any active continuous-jog lease.
+    /// - 1st Stop: triggers controlled abort (with `SafeZ` retract) and cancels any admitted op.
+    /// - 2nd Stop (while `stop_flag` is already set): also sets `abort_retract_stop_flag` so an
+    ///   ongoing abort `SafeZ` retract halts immediately (`INT-AUDIT-02.2`).
     pub fn stop_motion(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
+        if already_stopping {
+            self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut arb) = self.arbitration.lock() {
             arb.cancel_active();
         }
         if let Ok(mut lease) = self.jog_lease.lock() {
             lease.revoke(None);
+        }
+    }
+
+    /// Returns `true` when a `LEVEL 6` job is admitted (even before worker pickup), running, or paused.
+    #[must_use]
+    pub fn has_active_job_or_admitted(&self) -> bool {
+        if self.arbitration.lock().is_ok_and(|a| a.has_active_job()) {
+            return true;
+        }
+        matches!(
+            self.telemetry().job_phase,
+            LiveJobPhase::Running | LiveJobPhase::Paused
+        )
+    }
+
+    /// Returns `true` when ANY manual or automated operation is admitted or actively moving.
+    #[must_use]
+    pub fn has_active_operation(&self) -> bool {
+        self.arbitration.lock().is_ok_and(|a| a.is_busy()) || self.telemetry().moving
+    }
+
+    /// Clears any prior motorized Z-probe completion flags so a previous probe can never
+    /// resurrect `Trusted` Z state after a failed manual Z0 write or tool change (`INT-AUDIT-02.2`).
+    pub fn invalidate_z_probe_state(&self) {
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.z_probe_completed = false;
+            guard.z_probe_completed_op_id = None;
+            guard.z_probe_plate_reminder = false;
         }
     }
 
@@ -604,6 +645,7 @@ impl LiveV2xxManualSession {
             .map_err(|_| ProtocolError::Io("verrou d'arbitrage worker corrompu".to_owned()))?;
         let op_id = arb.try_admit(is_job)?;
         self.stop_flag.store(false, Ordering::SeqCst);
+        self.abort_retract_stop_flag.store(false, Ordering::SeqCst);
         if is_job {
             self.pause_flag.store(false, Ordering::SeqCst);
             self.resume_flag.store(false, Ordering::SeqCst);
@@ -760,9 +802,11 @@ impl LiveV2xxManualSession {
 
     /// Starts the `M12.2` double-touch Z-plate probing cycle (`IN1` active low, `128 B` blocks).
     ///
+    /// Returns the admitted operation ID (`op_id`) so the caller can bind the declared Z surface
+    /// strictly to this specific probe operation (`INT-AUDIT-02.2`).
     /// Fails closed before emitting any motion if `IN1` is already triggered (`0`),
     /// `IN4` is active, or `OUT != 0x00`.
-    pub fn start_probe_z(&self, config: ProbeZConfig) -> Result<(), ProtocolError> {
+    pub fn start_probe_z(&self, config: ProbeZConfig) -> Result<u64, ProtocolError> {
         let snap = self.telemetry();
         if !snap.connected {
             return Err(ProtocolError::Disconnected);
@@ -785,6 +829,7 @@ impl LiveV2xxManualSession {
             ));
         }
         let op_id = self.admit_operation(false)?;
+        self.invalidate_z_probe_state();
         if self
             .tx
             .send(WorkerCommand::ProbeZ { op_id, config })
@@ -793,7 +838,7 @@ impl LiveV2xxManualSession {
             self.rollback_admitted_operation(op_id);
             return Err(ProtocolError::Disconnected);
         }
-        Ok(())
+        Ok(op_id)
     }
 
     /// Writes the V2xx hardware Z step counter (`0x81`) while preserving X and Y counters,
@@ -804,6 +849,7 @@ impl LiveV2xxManualSession {
             return Err(ProtocolError::Disconnected);
         }
         let op_id = self.admit_operation(false)?;
+        self.invalidate_z_probe_state();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
@@ -1236,6 +1282,7 @@ fn run_worker_loop(
     sleep_guard: SleepInhibitor,
     rx: &mpsc::Receiver<WorkerCommand>,
     stop_flag: &Arc<AtomicBool>,
+    abort_retract_stop_flag: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
     resume_flag: &Arc<AtomicBool>,
     feed_override_pct: &Arc<AtomicU16>,
@@ -1316,7 +1363,7 @@ fn run_worker_loop(
                 if is_cancelled(op_id) {
                     continue;
                 }
-                if let Err(err) = execute_probe_z(&mut link, config, stop_flag, telemetry) {
+                if let Err(err) = execute_probe_z(&mut link, op_id, config, stop_flag, telemetry) {
                     record_error(telemetry, err.to_string());
                 }
             }
@@ -1375,6 +1422,7 @@ fn run_worker_loop(
                 }
                 let controls = DryRunControls {
                     stop_flag,
+                    abort_retract_stop_flag,
                     pause_flag,
                     resume_flag,
                     feed_override_pct,
@@ -2218,6 +2266,7 @@ fn execute_home_xy(
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 fn execute_probe_z(
     link: &mut Cp210xReadOnlyLink,
+    op_id: u64,
     cfg: ProbeZConfig,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
@@ -2226,6 +2275,7 @@ fn execute_probe_z(
         guard.moving = true;
         guard.continuous_axis = None;
         guard.z_probe_completed = false;
+        guard.z_probe_completed_op_id = None;
         guard.z_probe_repeatability_mm = None;
         guard.z_probe_plate_reminder = false;
         guard.last_error = None;
@@ -2331,6 +2381,7 @@ fn execute_probe_z(
         guard.moving = false;
         guard.active_operation = None;
         guard.z_probe_completed = true;
+        guard.z_probe_completed_op_id = Some(op_id);
         guard.z_probe_repeatability_mm = Some(diff_mm);
         guard.z_probe_plate_reminder = true;
     }

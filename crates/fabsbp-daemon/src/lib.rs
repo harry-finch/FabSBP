@@ -341,18 +341,19 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         )
     }
 
-    /// Returns `true` when no job or live manual move is actively executing.
+    /// Returns `true` when no job (admitted, running, or paused) or live manual move is active.
     pub fn is_idle_for_shutdown(&self) -> bool {
-        if self.live.as_ref().is_some_and(LiveManualBridge::is_moving) {
+        if self.has_active_job() {
             return false;
         }
-        let lifecycle = self.sim.telemetry().lifecycle;
-        !matches!(
-            lifecycle,
-            ExecutionLifecycle::Running
-                | ExecutionLifecycle::PauseRequested
-                | ExecutionLifecycle::ResumePreparation
-        )
+        if self
+            .live
+            .as_ref()
+            .is_some_and(LiveManualBridge::is_busy_for_shutdown)
+        {
+            return false;
+        }
+        true
     }
 
     fn cached_usb_presence(&self) -> (bool, bool) {
@@ -629,9 +630,10 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 create_new,
                 activate,
             } => {
-                if *activate && self.has_active_job() {
+                let touches_active = *activate || profile.id == self.sim.engine.profile().id;
+                if touches_active && self.has_active_job() {
                     return Err(DaemonError::Ipc(
-                        "impossible d'activer un profil modifié pendant qu'un job est actif ou en pause"
+                        "impossible de modifier ou d'activer le profil courant pendant qu'un job est actif ou en pause"
                             .to_owned(),
                     ));
                 }
@@ -2260,6 +2262,135 @@ mod tests {
             err.contains("ligne 2"),
             "compile error message must surface the offending line number, got: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn z_reference_invalidation_cannot_be_resurrected_by_previous_probe_and_preserves_xy() {
+        use crate::live_bridge::resolve_live_z_state;
+        use fabsbp_core::{
+            Axis, MachineState, TrustLevel, ZEstablishmentMethod, ZReferenceSurface,
+        };
+
+        let mut ms = MachineState::default();
+        ms.homed_axes.insert(Axis::X, TrustLevel::Trusted);
+        ms.homed_axes.insert(Axis::Y, TrustLevel::Trusted);
+        ms.xy_work_origin_trust = TrustLevel::Trusted;
+
+        // 1. Matching probe op_id establishes Trusted Z on Spoilboard.
+        let (trust, surface, method, active) =
+            resolve_live_z_state(&ms, Some((7, ZReferenceSurface::Spoilboard)), true, Some(7));
+        assert_eq!(trust, TrustLevel::Trusted);
+        assert_eq!(surface, Some(ZReferenceSurface::Spoilboard));
+        assert_eq!(method, Some(ZEstablishmentMethod::MotorizedZPlate));
+        assert!(active);
+
+        // 2. Subsequent failed manual Z0 invalidates Z and clears pending_z_probe:
+        //    even if an old tel.z_probe_completed=true lingered, Z MUST stay Invalidated while XY stays intact!
+        ms.z_reference_trust = TrustLevel::Invalidated {
+            reason: "échec 0x81".to_owned(),
+        };
+        let (trust_after, _, _, active_after) = resolve_live_z_state(&ms, None, true, Some(7));
+        assert!(matches!(trust_after, TrustLevel::Invalidated { .. }));
+        assert!(!active_after);
+        assert_eq!(ms.xy_work_origin_trust, TrustLevel::Trusted);
+
+        // 3. Starting a new probe (op_id=8) for StockTop before worker completes must NOT
+        //    misattribute old probe op_id=7 as a Trusted StockTop confirmation!
+        let (trust_mismatch, _, _, active_mismatch) =
+            resolve_live_z_state(&ms, Some((8, ZReferenceSurface::StockTop)), true, Some(7));
+        assert!(matches!(trust_mismatch, TrustLevel::Invalidated { .. }));
+        assert!(!active_mismatch);
+    }
+
+    #[test]
+    fn save_profile_and_shutdown_respect_active_and_paused_job_guards() {
+        let dir = std::env::temp_dir().join(format!("fabsbp-aud022-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create profiles dir");
+        let fixture_prof = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../profiles/shopbot-prs-atelier.toml");
+        std::fs::copy(&fixture_prof, dir.join("shopbot-prs-atelier.toml")).expect("copy profile");
+
+        let mut daemon = MachineDaemon::new_offline_with_profiles_dir(dir.clone());
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        daemon
+            .sim
+            .load_sbp_file(&fixture.to_string_lossy())
+            .expect("load sbp");
+        daemon.sim.engine.simulate_machine_homing_xy();
+        daemon.sim.engine.set_work_origin_xy(fabsbp_core::Point3Mm {
+            x: 5.0,
+            y: 5.0,
+            z: 0.0,
+        });
+        daemon.sim.engine.set_z_reference(
+            fabsbp_core::ZReferenceSurface::StockTop,
+            fabsbp_core::ZEstablishmentMethod::MotorizedZPlate,
+        );
+        daemon.sim.engine.confirm_tool_and_fixture();
+        daemon.sim.dust_active = true;
+        daemon
+            .sim
+            .set_job_override(Some(fabsbp_profile::JobSetupOverride {
+                required_z_surface: Some(fabsbp_core::ZReferenceSurface::StockTop),
+                required_z_method: None,
+                require_dust_extraction_ready: None,
+                required_homing_axes: None,
+            }));
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::SimStartJob,
+            })
+            .expect("start");
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::SimRequestPause,
+            })
+            .expect("pause");
+
+        // Shutdown must be refused while Paused (even though nothing is physically moving!).
+        assert!(!daemon.is_idle_for_shutdown());
+
+        // Saving the ACTIVE profile ID with `activate: false` must be rejected while Paused!
+        let active_prof = daemon.sim.engine.profile().clone();
+        let err_active = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 3,
+            payload: DaemonRequest::SaveProfile {
+                profile: Box::new(active_prof.clone()),
+                create_new: false,
+                activate: false,
+            },
+        });
+        assert!(
+            err_active.is_err(),
+            "SaveProfile with active profile ID must be rejected even when activate=false"
+        );
+
+        // Editing/creating an INACTIVE profile with `activate: false` stays allowed.
+        let mut other_prof = active_prof;
+        other_prof.id = "shopbot-other-bench".to_owned();
+        other_prof.name = "Autre banc".to_owned();
+        let ok_inactive = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 4,
+            payload: DaemonRequest::SaveProfile {
+                profile: Box::new(other_prof),
+                create_new: true,
+                activate: false,
+            },
+        });
+        assert!(
+            ok_inactive.is_ok(),
+            "saving an unrelated inactive profile must stay allowed"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

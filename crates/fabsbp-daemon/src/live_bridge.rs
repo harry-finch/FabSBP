@@ -225,12 +225,51 @@ pub(crate) fn spawn_live_journal_writer(
         .map_err(|e| DaemonError::Ipc(format!("lancement thread journal durable impossible : {e}")))
 }
 
+/// Pure, unified Z-reference resolution pairing `machine_state` with a probe `op_id` (`INT-AUDIT-02.2`).
+///
+/// Guarantees that a previously completed Z probe can NEVER resurrect `Trusted` Z state after
+/// a failed manual Z0 write or a rejected/newly-started Z probe.
+#[must_use]
+pub fn resolve_live_z_state(
+    machine_state: &MachineState,
+    pending_z_probe: Option<(u64, ZReferenceSurface)>,
+    tel_z_probe_completed: bool,
+    tel_z_probe_completed_op_id: Option<u64>,
+) -> (
+    TrustLevel,
+    Option<ZReferenceSurface>,
+    Option<ZEstablishmentMethod>,
+    bool,
+) {
+    if tel_z_probe_completed {
+        if let (Some((pending_id, surface)), Some(done_id)) =
+            (pending_z_probe, tel_z_probe_completed_op_id)
+        {
+            if pending_id == done_id {
+                return (
+                    TrustLevel::Trusted,
+                    Some(surface),
+                    Some(ZEstablishmentMethod::MotorizedZPlate),
+                    true,
+                );
+            }
+        }
+    }
+    (
+        machine_state.z_reference_trust.clone(),
+        machine_state.z_reference_surface,
+        machine_state.z_establishment_method,
+        false,
+    )
+}
+
 /// Active live V2xx controller state owned by `MachineDaemon` (`LEVEL 5` / `LEVEL 6` dry-run).
 pub struct LiveManualBridge {
     session: LiveV2xxManualSession,
     work_origin_machine_mm: Point3Mm,
     machine_state: MachineState,
-    pending_z_probe_surface: Option<ZReferenceSurface>,
+    /// `(probe_op_id, declared_surface)` set ONLY after `start_probe_z` admission succeeds.
+    pending_z_probe: Option<(u64, ZReferenceSurface)>,
     dry_run_unlocked: bool,
     journal: Arc<Mutex<LiveJournalState>>,
     journal_event_tx: Option<mpsc::Sender<LiveJobEvent>>,
@@ -261,7 +300,7 @@ impl LiveManualBridge {
             session,
             work_origin_machine_mm: Point3Mm::default(),
             machine_state: MachineState::default(),
-            pending_z_probe_surface: None,
+            pending_z_probe: None,
             dry_run_unlocked: false,
             journal,
             journal_event_tx: Some(tx),
@@ -310,10 +349,16 @@ impl LiveManualBridge {
         self.session.stop_motion();
     }
 
-    /// Returns `true` when the real controller is currently executing a manual move.
+    /// Returns `true` when the real controller has any active/admitted manual or job operation.
     #[must_use]
     pub fn is_moving(&self) -> bool {
-        self.session.telemetry().moving
+        self.session.has_active_operation()
+    }
+
+    /// Returns `true` when the daemon MUST NOT shut down (any job admitted/running/paused or live op).
+    #[must_use]
+    pub fn is_busy_for_shutdown(&self) -> bool {
+        self.has_active_job() || self.session.has_active_operation()
     }
 
     /// Executes a bounded incremental jog on the real ShopBot V2xx (`OUT == 0x00`).
@@ -379,7 +424,13 @@ impl LiveManualBridge {
         &self,
         tel: &fabsbp_protocol::live_manual::LiveV2xxTelemetry,
     ) -> Point3Mm {
-        let origin_z = if tel.z_probe_completed && self.pending_z_probe_surface.is_some() {
+        let (_, _, _, probe_active) = resolve_live_z_state(
+            &self.machine_state,
+            self.pending_z_probe,
+            tel.z_probe_completed,
+            tel.z_probe_completed_op_id,
+        );
+        let origin_z = if probe_active {
             0.0
         } else {
             self.work_origin_machine_mm.z
@@ -615,8 +666,10 @@ impl LiveManualBridge {
     ) -> Result<(), DaemonError> {
         match method {
             ZEstablishmentMethod::ManualShimOrPaper => {
-                // Anchor hardware Z counter directly to 0 steps (`0x81`, preserving X & Y)
-                // and WAIT for synchronous `ST50` readback confirmation before marking Trusted (`AUD-008`).
+                // Invalidate any prior Z probe binding BEFORE attempting `0x81` so an older
+                // successful probe can NEVER resurrect `Trusted` Z if this manual pose fails (`INT-AUDIT-02.2`).
+                self.pending_z_probe = None;
+                self.session.invalidate_z_probe_state();
                 if let Err(err) = self.session.set_hardware_z_steps(0) {
                     self.machine_state.z_reference_trust = TrustLevel::Invalidated {
                         reason: format!("échec confirmation matérielle Z0 : {err}"),
@@ -624,7 +677,6 @@ impl LiveManualBridge {
                     return Err(DaemonError::Ipc(err.to_string()));
                 }
                 self.work_origin_machine_mm.z = 0.0;
-                self.pending_z_probe_surface = None;
                 self.machine_state.z_reference_surface = Some(surface);
                 self.machine_state.z_reference_trust = TrustLevel::Trusted;
                 self.machine_state.z_establishment_method =
@@ -656,12 +708,18 @@ impl LiveManualBridge {
                         .min(130.0),
                     ..ProbeZConfig::default()
                 };
-                // Clear any previous manual Z offset BEFORE probing so GoTo never adds a stale offset!
-                self.work_origin_machine_mm.z = 0.0;
-                self.pending_z_probe_surface = Some(surface);
-                self.session
+                // Admit the worker operation FIRST; only if accepted do we bind `(op_id, surface)`
+                // and invalidate prior Z trust so a rejected start never misattributes an old probe!
+                let op_id = self
+                    .session
                     .start_probe_z(cfg)
-                    .map_err(|e| DaemonError::Ipc(e.to_string()))
+                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                self.work_origin_machine_mm.z = 0.0;
+                self.machine_state.z_reference_trust = TrustLevel::Invalidated {
+                    reason: "palpage Z en cours (attente confirmation fin de cycle)".to_owned(),
+                };
+                self.pending_z_probe = Some((op_id, surface));
+                Ok(())
             }
         }
     }
@@ -687,8 +745,7 @@ impl LiveManualBridge {
         }
         let tel = self.session.telemetry();
         let origin = self.effective_work_origin(&tel);
-        let z_trusted =
-            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
+        let (z_trusted, z_surface) = self.effective_z_trust_and_surface(&tel);
         if self.machine_state.xy_work_origin_trust != TrustLevel::Trusted {
             return Err(DaemonError::Ipc(
                 "origine XY (X0/Y0) non confirmée — posez X0/Y0 avant de lancer l’exécution à vide"
@@ -705,12 +762,6 @@ impl LiveManualBridge {
         let env = &profile.capabilities.envelope_mm;
         let x_max = env.x_max_mm.value();
         let y_max = env.y_max_mm.value();
-        let z_surface = if tel.z_probe_completed {
-            self.pending_z_probe_surface
-                .or(self.machine_state.z_reference_surface)
-        } else {
-            self.machine_state.z_reference_surface
-        };
 
         if let Some(bounds) = plan.bounds_mm {
             if self.is_axis_homed(Axis::X)
@@ -822,10 +873,9 @@ impl LiveManualBridge {
         self.session.stop_motion();
     }
 
-    /// Stops held manual jogging on window blur WITHOUT interrupting an active `LEVEL 6` automatic job.
+    /// Stops held manual jogging on window blur WITHOUT interrupting an admitted or active `LEVEL 6` job.
     pub fn stop_manual_jog_on_blur(&self) {
-        let phase = self.session.telemetry().job_phase;
-        if !matches!(phase, LiveJobPhase::Running | LiveJobPhase::Paused) {
+        if !self.has_active_job() {
             self.session.stop_motion();
         }
     }
@@ -957,13 +1007,15 @@ impl LiveManualBridge {
                 .homed_axes
                 .insert(Axis::Y, TrustLevel::Trusted);
         }
-        if tel.z_probe_completed {
-            if let Some(surface) = self.pending_z_probe_surface {
-                machine_state.z_reference_surface = Some(surface);
-                machine_state.z_reference_trust = TrustLevel::Trusted;
-                machine_state.z_establishment_method = Some(ZEstablishmentMethod::MotorizedZPlate);
-            }
-        }
+        let (z_trust, z_surface, z_method, _) = resolve_live_z_state(
+            &self.machine_state,
+            self.pending_z_probe,
+            tel.z_probe_completed,
+            tel.z_probe_completed_op_id,
+        );
+        machine_state.z_reference_trust = z_trust;
+        machine_state.z_reference_surface = z_surface;
+        machine_state.z_establishment_method = z_method;
         machine_state.estop_active = Some(tel.in4_stop);
         // Never infer physical spindle stillness solely from OUT1==0 without COM7 Modbus evidence (`AUD-007`).
         machine_state.spindle_physically_stopped_known = false;
@@ -1115,24 +1167,19 @@ impl LiveManualBridge {
         &self,
         tel: &LiveV2xxTelemetry,
     ) -> (bool, Option<ZReferenceSurface>) {
-        let z_surface = if tel.z_probe_completed {
-            self.pending_z_probe_surface
-                .or(self.machine_state.z_reference_surface)
-        } else {
-            self.machine_state.z_reference_surface
-        };
-        let z_trusted =
-            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
-        (z_trusted, z_surface)
+        let (trust, surface, _, _) = resolve_live_z_state(
+            &self.machine_state,
+            self.pending_z_probe,
+            tel.z_probe_completed,
+            tel.z_probe_completed_op_id,
+        );
+        (trust == TrustLevel::Trusted, surface)
     }
 
-    /// Returns `true` when a `LEVEL 6` dry-run job is currently running or paused (`AUD-009`).
+    /// Returns `true` when a `LEVEL 6` dry-run job is admitted (even pre-pickup), running, or paused (`INT-AUDIT-02.2`).
     #[must_use]
     pub fn has_active_job(&self) -> bool {
-        matches!(
-            self.session.telemetry().job_phase,
-            LiveJobPhase::Running | LiveJobPhase::Paused
-        )
+        self.session.has_active_job_or_admitted()
     }
 }
 

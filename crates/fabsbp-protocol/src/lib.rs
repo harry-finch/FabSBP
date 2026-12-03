@@ -811,4 +811,110 @@ mod tests {
         arb.finish(manual_op);
         assert!(!arb.is_busy());
     }
+
+    #[test]
+    fn abort_disarm_sequence_handles_nominal_second_stop_retract_error_disarm_error_and_in4() {
+        use crate::live_dry_run::{run_abort_disarm_sequence, LiveJobPhase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let ok_status = || {
+            let mut raw = [0_u8; 50];
+            raw[0] = 222;
+            V2xxStatus50::decode(&raw).expect("valid ST50")
+        };
+
+        let mut ctx = ();
+        // 1. Clean software abort -> retract ok, 0xC0 ok, ST50 clean -> Aborted.
+        let flag = Arc::new(AtomicBool::new(false));
+        let clean = run_abort_disarm_sequence(
+            &mut ctx,
+            false,
+            &flag,
+            |(), _| Ok(()),
+            |()| Ok(()),
+            |()| Ok(ok_status()),
+        );
+        assert_eq!(clean.phase, LiveJobPhase::Aborted);
+        assert!(clean.retract_completed);
+        assert!(clean.disarm_confirmed);
+        assert!(clean.error_detail.is_none());
+
+        // 2. Second Stop during retract -> Faulted (not masked as clean Aborted).
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let second_stop = run_abort_disarm_sequence(
+            &mut ctx,
+            false,
+            &flag2,
+            |(), f| {
+                f.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |()| Ok(()),
+            |()| Ok(ok_status()),
+        );
+        assert_eq!(second_stop.phase, LiveJobPhase::Faulted);
+        assert!(!second_stop.retract_completed);
+        assert!(second_stop.disarm_confirmed);
+        assert!(second_stop
+            .error_detail
+            .as_deref()
+            .is_some_and(|e| e.contains("second Stop")));
+
+        // 3. Retract I/O error -> Faulted with explicit retract error.
+        let flag3 = Arc::new(AtomicBool::new(false));
+        let retract_err = run_abort_disarm_sequence(
+            &mut ctx,
+            false,
+            &flag3,
+            |(), _| Err(ProtocolError::Io("usb write failed".to_owned())),
+            |()| Ok(()),
+            |()| Ok(ok_status()),
+        );
+        assert_eq!(retract_err.phase, LiveJobPhase::Faulted);
+        assert!(!retract_err.retract_completed);
+        assert!(retract_err
+            .error_detail
+            .as_deref()
+            .is_some_and(|e| e.contains("dégagement Z")));
+
+        // 4. Disarm 0xC0 error -> Faulted with explicit disarm error.
+        let flag4 = Arc::new(AtomicBool::new(false));
+        let disarm_err = run_abort_disarm_sequence(
+            &mut ctx,
+            false,
+            &flag4,
+            |(), _| Ok(()),
+            |()| Err(ProtocolError::Io("0xC0 timeout".to_owned())),
+            |()| Ok(ok_status()),
+        );
+        assert_eq!(disarm_err.phase, LiveJobPhase::Faulted);
+        assert!(disarm_err.retract_completed);
+        assert!(!disarm_err.disarm_confirmed);
+        assert!(disarm_err
+            .error_detail
+            .as_deref()
+            .is_some_and(|e| e.contains("0xC0")));
+
+        // 5. Hardware IN4 fault -> skips retract cleanly, runs disarm, reports Faulted.
+        let mut retract_called = false;
+        let mut raw_in4 = [0_u8; 50];
+        raw_in4[0] = 222;
+        raw_in4[1] = input_bits::IN4_STOP;
+        let st_in4 = V2xxStatus50::decode(&raw_in4).expect("valid IN4 ST50");
+        let in4_res = run_abort_disarm_sequence(
+            &mut ctx,
+            true,
+            &flag4,
+            |(), _| {
+                retract_called = true;
+                Ok(())
+            },
+            |()| Ok(()),
+            |()| Ok(st_in4),
+        );
+        assert!(!retract_called, "IN4 fault must never run SafeZ retract");
+        assert_eq!(in4_res.phase, LiveJobPhase::Faulted);
+        assert!(in4_res.disarm_confirmed);
+    }
 }
