@@ -22,7 +22,7 @@ Hardware authority is unlocked strictly milestone by milestone (`LEVEL 0` → `L
 
 ## Run and develop
 
-Requires Rust `1.88+` (`rustc` / `cargo` / `clippy` / `rustfmt`), Node.js `20+` (`npm`) for `ui/`, and FabBoard for roadmap checks.
+Requires Rust `1.88+` (`rustc` / `cargo` / `clippy` / `rustfmt`), Node.js `22+` (`npm`, required by Vite 8 / `@sveltejs/vite-plugin-svelte` 7) for `ui/`, and FabBoard for roadmap checks.
 
 From the project root:
 
@@ -38,14 +38,17 @@ cargo run -p fabsbp-cli -- profile validate profiles/shopbot-prs-atelier.toml
 cargo run -p fabsbp-cli -- sbp inspect tests/fixtures/sbp/synthetic/01-contour-metrique.sbp
 ```
 
-Desktop UI (`ui/`):
+Desktop UI (`ui/`, local IPC v2 with isolated `fabsbp-daemon`):
 
 ```sh
+# 1. Build the isolated headless daemon binary first (from repo root):
+cargo build -p fabsbp-daemon
+
+# 2. Check, build, or launch the native macOS Tauri v2 desktop app:
 cd ui
 npm ci
 npm run check
 npm run build
-# Launch native macOS Tauri v2 desktop app (connects to isolated fabsbp-daemon via Unix socket):
 npm run tauri dev
 ```
 

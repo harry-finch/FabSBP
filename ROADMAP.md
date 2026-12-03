@@ -1,8 +1,8 @@
 <!-- Généré par FabBoard depuis roadmap/ : ne pas modifier à la main. -->
 
-Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 novembre 2026 et affiné dans `roadmap/` en **26 éléments actifs sur 21 jalons** (`M0` à `M17`, avec porte d’arbitrage V2xx en `M4.2`, maquette interactive UX/UI validée en `M7B` avant le moteur `M8`, dé-risquage matériel supervisé `M10`–`M11` depuis macOS avant l’intégration bureau `M9`–`M9A`, séparation de sécurité entre zéros manuels et palpage Z motorisé en `M12`, et retrait de l’interopérabilité FAO externe).
+Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 novembre 2026 et décliné dans `roadmap/` sur **21 jalons** (`M0` à `M17`, avec porte d’arbitrage V2xx en `M4.2`, maquette interactive UX/UI validée en `M7B` avant le moteur `M8`, dé-risquage matériel supervisé `M10`–`M11` depuis macOS avant l’intégration bureau `M9`–`M9A`, séparation de sécurité entre zéros manuels et palpage Z motorisé en `M12`, et retrait de l’interopérabilité FAO externe).
 
-Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
+Chaque élément est spécifié, implémenté puis validé explicitement par l’utilisateur (voir le tableau d’avancement ci-dessous et [STATUS.md](STATUS.md)) sans jamais inventer les faits du protocole V2xx. Chaque élévation d’autorité matérielle (`LEVEL 0` → `LEVEL 8`) exige l’accord explicite prévu par le prompt.
 
 **Avancement : 23 livrés sur 30** (77 %)
 
