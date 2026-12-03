@@ -111,6 +111,7 @@ export interface DaemonSnapshotDto {
   live_mode: boolean;
   live_dry_run_unlocked: boolean;
   live_inhibited_outputs: number;
+  live_jog_lease_id: number | null;
   live_moving: boolean;
   live_last_error: string | null;
   live_active_operation: string | null;
@@ -353,6 +354,13 @@ class DaemonClientStore {
       axis,
       dir,
       speed_mm_s: speedMmS ?? null,
+    });
+  }
+
+  async renewLiveContinuousJog(leaseId: number): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({
+      kind: 'live_renew_continuous_jog',
+      lease_id: leaseId,
     });
   }
 

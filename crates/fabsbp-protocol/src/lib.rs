@@ -735,4 +735,80 @@ mod tests {
             assert!(pair[1] >= pair[0]);
         }
     }
+
+    #[test]
+    fn jog_lease_expires_on_client_loss_and_rejects_stale_or_foreign_renewal() {
+        use crate::live_manual::{JogLeaseState, CONTINUOUS_JOG_LEASE_TTL};
+        use std::time::{Duration, Instant};
+
+        let mut state = JogLeaseState::default();
+        let t0 = Instant::now();
+        let lease1 = state.start(t0, CONTINUOUS_JOG_LEASE_TTL);
+        assert!(state.is_valid(lease1, t0 + Duration::from_millis(100)));
+        assert_eq!(
+            state.active_lease_id(t0 + Duration::from_millis(100)),
+            Some(lease1)
+        );
+
+        // Foreign / wrong lease ID cannot renew lease1.
+        assert!(!state.renew(
+            lease1 + 99,
+            t0 + Duration::from_millis(120),
+            CONTINUOUS_JOG_LEASE_TTL
+        ));
+
+        // Legitimate owner renewal extends deadline monotonically.
+        assert!(state.renew(
+            lease1,
+            t0 + Duration::from_millis(200),
+            CONTINUOUS_JOG_LEASE_TTL
+        ));
+        assert!(state.is_valid(lease1, t0 + Duration::from_millis(500)));
+
+        // Client freeze/loss past TTL invalidates lease and prevents late/reconnected renewal.
+        let t_expired = t0 + Duration::from_millis(200) + CONTINUOUS_JOG_LEASE_TTL;
+        assert!(!state.is_valid(lease1, t_expired));
+        assert_eq!(state.active_lease_id(t_expired), None);
+        assert!(!state.renew(
+            lease1,
+            t_expired + Duration::from_millis(10),
+            CONTINUOUS_JOG_LEASE_TTL
+        ));
+
+        // Explicit stop/revoke invalidates immediately.
+        let lease2 = state.start(t_expired, CONTINUOUS_JOG_LEASE_TTL);
+        assert_ne!(lease2, lease1);
+        state.revoke(None);
+        assert!(!state.is_valid(lease2, t_expired + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn worker_arbitration_blocks_concurrent_ops_and_preserves_early_stop() {
+        use crate::live_manual::WorkerArbitration;
+
+        let mut arb = WorkerArbitration::default();
+        assert!(!arb.is_busy());
+
+        // Admit a job synchronously before worker thread picks it up.
+        let job_op = arb.try_admit(true).expect("job admitted");
+        assert!(arb.is_busy());
+
+        // Second job or manual move during running/paused job is strictly rejected (never queued).
+        assert!(arb.try_admit(false).is_err());
+        assert!(arb.try_admit(true).is_err());
+
+        // Stop arriving BEFORE worker picks up job_op is preserved and never lost!
+        arb.cancel_active();
+        assert!(arb.is_cancelled(job_op));
+
+        // Finishing the cancelled op re-opens admission cleanly for a subsequent move.
+        arb.finish(job_op);
+        assert!(!arb.is_busy());
+        assert!(!arb.is_cancelled(job_op));
+
+        let manual_op = arb.try_admit(false).expect("manual admitted after finish");
+        assert!(!arb.is_cancelled(manual_op));
+        arb.finish(manual_op);
+        assert!(!arb.is_busy());
+    }
 }

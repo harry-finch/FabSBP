@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Gentle start/stop step rate (`mm/s`), gentler than SB3's own `10.3 mm/s` XY start.
 pub const MANUAL_START_SPEED_MM_S: f64 = 8.0;
@@ -189,18 +189,185 @@ impl Default for ProbeZConfig {
     }
 }
 
+/// Default TTL for a hold-to-move continuous jog client lease (`AUD-001` / `ADR-0001`).
+///
+/// The desktop UI renews this lease every ~`120 ms` while the operator actively holds
+/// the jog button/key. If the UI crashes, freezes, or disconnects without sending `blur`,
+/// the V2xx worker automatically emits a clean deceleration stop (`0x78`) within `< 450 ms`.
+pub const CONTINUOUS_JOG_LEASE_TTL: Duration = Duration::from_millis(450);
+
+/// Monotonic client-held lease governing a continuous jog (`AUD-001`).
+///
+/// Purely monotonic (`Instant`) and deterministic so unit tests can exercise hold,
+/// renewal, client freeze/loss, and stale reconnection without real USB hardware.
+#[derive(Debug, Default)]
+pub struct JogLeaseState {
+    next_lease_id: u64,
+    active_lease_id: Option<u64>,
+    expires_at: Option<Instant>,
+}
+
+impl JogLeaseState {
+    /// Mints a new unique monotonic lease valid until `now + ttl`.
+    pub fn start(&mut self, now: Instant, ttl: Duration) -> u64 {
+        self.next_lease_id = self.next_lease_id.saturating_add(1).max(1);
+        let id = self.next_lease_id;
+        self.active_lease_id = Some(id);
+        self.expires_at = Some(now + ttl);
+        id
+    }
+
+    /// Renews an active, non-expired lease held by the matching owner.
+    ///
+    /// Returns `false` if the lease ID does not match or has already expired (preventing
+    /// a reconnected or second client from implicitly extending a previous jog).
+    pub fn renew(&mut self, lease_id: u64, now: Instant, ttl: Duration) -> bool {
+        if self.active_lease_id != Some(lease_id) {
+            return false;
+        }
+        let Some(exp) = self.expires_at else {
+            return false;
+        };
+        if now >= exp {
+            self.active_lease_id = None;
+            self.expires_at = None;
+            return false;
+        }
+        self.expires_at = Some(now + ttl);
+        true
+    }
+
+    /// Returns `true` strictly when `lease_id` is active and `now < expires_at`.
+    #[must_use]
+    pub fn is_valid(&self, lease_id: u64, now: Instant) -> bool {
+        self.active_lease_id == Some(lease_id) && self.expires_at.is_some_and(|exp| now < exp)
+    }
+
+    /// Returns the currently active lease ID if non-expired.
+    #[must_use]
+    pub fn active_lease_id(&self, now: Instant) -> Option<u64> {
+        match (self.active_lease_id, self.expires_at) {
+            (Some(id), Some(exp)) if now < exp => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Revokes the active lease (or a specific `lease_id` if provided).
+    pub fn revoke(&mut self, only_if_id: Option<u64>) {
+        if only_if_id.is_none() || self.active_lease_id == only_if_id {
+            self.active_lease_id = None;
+            self.expires_at = None;
+        }
+    }
+}
+
+/// Synchronous admission and cancellation arbiter for the single V2xx worker (`AUD-005`).
+///
+/// Prevents:
+/// - losing a `stop_motion()` received between command admission and worker pickup;
+/// - queueing manual moves onto the worker channel while a `LEVEL 6` job is running or paused;
+/// - double-starting two concurrent operations.
+#[derive(Debug, Default)]
+pub struct WorkerArbitration {
+    next_op_id: u64,
+    active_op_id: Option<u64>,
+    active_is_job: bool,
+    cancelled_op_id: Option<u64>,
+}
+
+impl WorkerArbitration {
+    /// Atomically reserves the worker for a new operation before enqueuing on the channel.
+    pub fn try_admit(&mut self, is_job: bool) -> Result<u64, ProtocolError> {
+        if self.active_op_id.is_some() {
+            let msg = if self.active_is_job {
+                "un job LEVEL 6 est actif ou en pause — reprenez ou arrêtez-le avant toute autre commande"
+            } else {
+                "un mouvement ou une opération est déjà en cours — attendez la fin ou appuyez sur Stop"
+            };
+            return Err(ProtocolError::PreFlightSafetyBlocked(msg.to_owned()));
+        }
+        self.next_op_id = self.next_op_id.saturating_add(1).max(1);
+        let id = self.next_op_id;
+        self.active_op_id = Some(id);
+        self.active_is_job = is_job;
+        self.cancelled_op_id = None;
+        Ok(id)
+    }
+
+    /// Records an immediate stop targeting the currently admitted operation (even if not yet picked up).
+    pub fn cancel_active(&mut self) {
+        if let Some(id) = self.active_op_id {
+            self.cancelled_op_id = Some(id);
+        }
+    }
+
+    /// Returns `true` if `op_id` was cancelled at any point after admission.
+    #[must_use]
+    pub fn is_cancelled(&self, op_id: u64) -> bool {
+        self.cancelled_op_id == Some(op_id)
+    }
+
+    /// Returns `true` if any operation is currently admitted/active.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.active_op_id.is_some()
+    }
+
+    /// Releases the worker reservation when `op_id` terminates (normal completion, cancel, or error).
+    pub fn finish(&mut self, op_id: u64) {
+        if self.active_op_id == Some(op_id) {
+            self.active_op_id = None;
+            self.active_is_job = false;
+            if self.cancelled_op_id == Some(op_id) {
+                self.cancelled_op_id = None;
+            }
+        }
+    }
+}
+
+struct OpFinishGuard<'a> {
+    arb: &'a Arc<Mutex<WorkerArbitration>>,
+    op_id: u64,
+}
+
+impl Drop for OpFinishGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.arb.lock() {
+            guard.finish(self.op_id);
+        }
+    }
+}
+
 enum WorkerCommand {
-    MoveSegments(Vec<ManualMoveSegment>),
+    MoveSegments {
+        op_id: u64,
+        segments: Vec<ManualMoveSegment>,
+    },
     StartContinuousJog {
+        op_id: u64,
+        lease_id: u64,
         axis: ConstrainedAxis,
         dir: i8,
         speed_mm_s: f64,
         max_steps: Option<u32>,
     },
-    HomeXy(HomeXyConfig),
-    ProbeZ(ProbeZConfig),
-    SetHardwareZSteps(i32),
-    RunDryRunJob(LiveDryRunJob),
+    HomeXy {
+        op_id: u64,
+        config: HomeXyConfig,
+    },
+    ProbeZ {
+        op_id: u64,
+        config: ProbeZConfig,
+    },
+    SetHardwareZSteps {
+        op_id: u64,
+        z_steps: i32,
+        reply: mpsc::SyncSender<Result<i32, ProtocolError>>,
+    },
+    RunDryRunJob {
+        op_id: u64,
+        job: LiveDryRunJob,
+    },
     Disconnect,
 }
 
@@ -211,6 +378,8 @@ pub struct LiveV2xxManualSession {
     pause_flag: Arc<AtomicBool>,
     resume_flag: Arc<AtomicBool>,
     feed_override_pct: Arc<AtomicU16>,
+    arbitration: Arc<Mutex<WorkerArbitration>>,
+    jog_lease: Arc<Mutex<JogLeaseState>>,
     telemetry: Arc<Mutex<LiveV2xxTelemetry>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -288,6 +457,8 @@ impl LiveV2xxManualSession {
         let pause_flag = Arc::new(AtomicBool::new(false));
         let resume_flag = Arc::new(AtomicBool::new(false));
         let feed_override_pct = Arc::new(AtomicU16::new(100));
+        let arbitration = Arc::new(Mutex::new(WorkerArbitration::default()));
+        let jog_lease = Arc::new(Mutex::new(JogLeaseState::default()));
         let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
         let worker_tel = Arc::clone(&telemetry);
@@ -295,6 +466,8 @@ impl LiveV2xxManualSession {
         let worker_pause = Arc::clone(&pause_flag);
         let worker_resume = Arc::clone(&resume_flag);
         let worker_override = Arc::clone(&feed_override_pct);
+        let worker_arb = Arc::clone(&arbitration);
+        let worker_lease = Arc::clone(&jog_lease);
         let worker = thread::Builder::new()
             .name("fabsbp-v2xx-l5".to_owned())
             .spawn(move || {
@@ -306,6 +479,8 @@ impl LiveV2xxManualSession {
                     &worker_pause,
                     &worker_resume,
                     &worker_override,
+                    &worker_arb,
+                    &worker_lease,
                     &worker_tel,
                 );
             })
@@ -317,6 +492,8 @@ impl LiveV2xxManualSession {
             pause_flag,
             resume_flag,
             feed_override_pct,
+            arbitration,
+            jog_lease,
             telemetry,
             worker: Some(worker),
         })
@@ -330,11 +507,55 @@ impl LiveV2xxManualSession {
             .map_or_else(|e| e.into_inner().clone(), |g| g.clone())
     }
 
+    /// Returns the currently active continuous-jog lease ID, if any.
+    #[must_use]
+    pub fn active_jog_lease_id(&self) -> Option<u64> {
+        self.jog_lease
+            .lock()
+            .ok()
+            .and_then(|g| g.active_lease_id(Instant::now()))
+    }
+
+    /// Renews an active continuous-jog lease held by the owning client (`AUD-001`).
+    #[must_use]
+    pub fn renew_continuous_jog_lease(&self, lease_id: u64) -> bool {
+        self.jog_lease
+            .lock()
+            .is_ok_and(|mut g| g.renew(lease_id, Instant::now(), CONTINUOUS_JOG_LEASE_TTL))
+    }
+
     /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`).
     ///
-    /// Lock-free and guaranteed non-blocking (`window.blur`, key/pointer release, `Stop`).
+    /// Also records cancellation on the admitted operation ID (preventing race loss before
+    /// worker pickup) and revokes any active continuous-jog lease.
     pub fn stop_motion(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut arb) = self.arbitration.lock() {
+            arb.cancel_active();
+        }
+        if let Ok(mut lease) = self.jog_lease.lock() {
+            lease.revoke(None);
+        }
+    }
+
+    fn admit_operation(&self, is_job: bool) -> Result<u64, ProtocolError> {
+        let mut arb = self
+            .arbitration
+            .lock()
+            .map_err(|_| ProtocolError::Io("verrou d'arbitrage worker corrompu".to_owned()))?;
+        let op_id = arb.try_admit(is_job)?;
+        self.stop_flag.store(false, Ordering::SeqCst);
+        if is_job {
+            self.pause_flag.store(false, Ordering::SeqCst);
+            self.resume_flag.store(false, Ordering::SeqCst);
+        }
+        Ok(op_id)
+    }
+
+    fn rollback_admitted_operation(&self, op_id: u64) {
+        if let Ok(mut arb) = self.arbitration.lock() {
+            arb.finish(op_id);
+        }
     }
 
     /// Queues one or more finite ramped linear moves (e.g. incremental jog or `GoToCoordinates`).
@@ -357,26 +578,29 @@ impl LiveV2xxManualSession {
                 snap.outputs_low
             )));
         }
-        if snap.moving {
-            return Err(ProtocolError::PreFlightSafetyBlocked(
-                "un mouvement manuel est déjà en cours — attendez la fin ou appuyez sur Stop"
-                    .to_owned(),
-            ));
+        let op_id = self.admit_operation(false)?;
+        if self
+            .tx
+            .send(WorkerCommand::MoveSegments { op_id, segments })
+            .is_err()
+        {
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.tx
-            .send(WorkerCommand::MoveSegments(segments))
-            .map_err(|_| ProtocolError::Disconnected)
+        Ok(())
     }
 
-    /// Starts continuous single-axis hold-to-move jogging until `stop_motion()` or soft limit.
+    /// Starts continuous single-axis hold-to-move jogging bound to a monotonic client lease.
+    ///
+    /// Returns the minted `lease_id` that the caller must renew periodically via
+    /// `renew_continuous_jog_lease` while the jog control remains actively held.
     pub fn start_continuous_jog(
         &self,
         axis: ConstrainedAxis,
         dir: i8,
         speed_mm_s: f64,
         max_steps: Option<u32>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<u64, ProtocolError> {
         if dir != 1 && dir != -1 {
             return Err(ProtocolError::ConstrainedMotionBoundViolation(
                 "direction de jog invalide (attendu +1 ou -1)".to_owned(),
@@ -404,15 +628,31 @@ impl LiveV2xxManualSession {
                 ));
             }
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.tx
+        let op_id = self.admit_operation(false)?;
+        let lease_id = self
+            .jog_lease
+            .lock()
+            .map_err(|_| ProtocolError::Io("verrou bail jog corrompu".to_owned()))?
+            .start(Instant::now(), CONTINUOUS_JOG_LEASE_TTL);
+        if self
+            .tx
             .send(WorkerCommand::StartContinuousJog {
+                op_id,
+                lease_id,
                 axis,
                 dir,
                 speed_mm_s,
                 max_steps,
             })
-            .map_err(|_| ProtocolError::Disconnected)
+            .is_err()
+        {
+            if let Ok(mut lease) = self.jog_lease.lock() {
+                lease.revoke(Some(lease_id));
+            }
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
+        }
+        Ok(lease_id)
     }
 
     /// Starts the `M12.2` two-pass XY homing cycle (`IN2` X prox, `IN3` Y prox).
@@ -423,11 +663,6 @@ impl LiveV2xxManualSession {
         let snap = self.telemetry();
         if !snap.connected {
             return Err(ProtocolError::Disconnected);
-        }
-        if snap.moving {
-            return Err(ProtocolError::PreFlightSafetyBlocked(
-                "un mouvement est déjà en cours".to_owned(),
-            ));
         }
         if snap.in4_stop {
             return Err(ProtocolError::PreFlightSafetyBlocked(
@@ -452,10 +687,16 @@ impl LiveV2xxManualSession {
                     .to_owned(),
             ));
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.tx
-            .send(WorkerCommand::HomeXy(config))
-            .map_err(|_| ProtocolError::Disconnected)
+        let op_id = self.admit_operation(false)?;
+        if self
+            .tx
+            .send(WorkerCommand::HomeXy { op_id, config })
+            .is_err()
+        {
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
+        }
+        Ok(())
     }
 
     /// Starts the `M12.2` double-touch Z-plate probing cycle (`IN1` active low, `128 B` blocks).
@@ -466,11 +707,6 @@ impl LiveV2xxManualSession {
         let snap = self.telemetry();
         if !snap.connected {
             return Err(ProtocolError::Disconnected);
-        }
-        if snap.moving {
-            return Err(ProtocolError::PreFlightSafetyBlocked(
-                "un mouvement est déjà en cours".to_owned(),
-            ));
         }
         if snap.in4_stop {
             return Err(ProtocolError::PreFlightSafetyBlocked(
@@ -489,29 +725,50 @@ impl LiveV2xxManualSession {
                     .to_owned(),
             ));
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.tx
-            .send(WorkerCommand::ProbeZ(config))
-            .map_err(|_| ProtocolError::Disconnected)
+        let op_id = self.admit_operation(false)?;
+        if self
+            .tx
+            .send(WorkerCommand::ProbeZ { op_id, config })
+            .is_err()
+        {
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
+        }
+        Ok(())
     }
 
-    /// Writes the V2xx hardware Z step counter (`0x81`) while preserving X and Y counters.
-    ///
-    /// Used by manual `Z0` touch-off so hardware `Z` is directly anchored to `0.00 mm`
-    /// without leaving a stale software Z offset.
+    /// Writes the V2xx hardware Z step counter (`0x81`) while preserving X and Y counters,
+    /// and blocks until `ST50` readback confirms the exact written Z value (`AUD-008`).
     pub fn set_hardware_z_steps(&self, z_steps: i32) -> Result<(), ProtocolError> {
         let snap = self.telemetry();
         if !snap.connected {
             return Err(ProtocolError::Disconnected);
         }
-        if snap.moving {
-            return Err(ProtocolError::PreFlightSafetyBlocked(
-                "impossible de poser Z0 pendant un mouvement".to_owned(),
-            ));
+        let op_id = self.admit_operation(false)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(WorkerCommand::SetHardwareZSteps {
+                op_id,
+                z_steps,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
         }
-        self.tx
-            .send(WorkerCommand::SetHardwareZSteps(z_steps))
-            .map_err(|_| ProtocolError::Disconnected)
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(confirmed_z)) if confirmed_z == z_steps => Ok(()),
+            Ok(Ok(actual_z)) => Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                "relecture matériel Z0 incohérente : écrit {z_steps} pas, relu {actual_z} pas"
+            ))),
+            Ok(Err(err)) => Err(err),
+            Err(RecvTimeoutError::Timeout) => Err(ProtocolError::Io(
+                "délai dépassé en attente de confirmation matérielle 0x81 pour Z0".to_owned(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(ProtocolError::Disconnected),
+        }
     }
 
     /// Starts a `LEVEL 6 — DRY-RUN` automated `.sbp` execution (`OUT == 0x00` enforced).
@@ -530,11 +787,6 @@ impl LiveV2xxManualSession {
         if !snap.connected {
             return Err(ProtocolError::Disconnected);
         }
-        if snap.moving || snap.job_phase == LiveJobPhase::Running {
-            return Err(ProtocolError::PreFlightSafetyBlocked(
-                "un mouvement ou un job est déjà en cours".to_owned(),
-            ));
-        }
         if snap.in4_stop {
             return Err(ProtocolError::PreFlightSafetyBlocked(
                 "bouton Stop (IN4) actif — démarrage refusé".to_owned(),
@@ -546,12 +798,16 @@ impl LiveV2xxManualSession {
                 snap.outputs_low
             )));
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.pause_flag.store(false, Ordering::SeqCst);
-        self.resume_flag.store(false, Ordering::SeqCst);
-        self.tx
-            .send(WorkerCommand::RunDryRunJob(job))
-            .map_err(|_| ProtocolError::Disconnected)
+        let op_id = self.admit_operation(true)?;
+        if self
+            .tx
+            .send(WorkerCommand::RunDryRunJob { op_id, job })
+            .is_err()
+        {
+            self.rollback_admitted_operation(op_id);
+            return Err(ProtocolError::Disconnected);
+        }
+        Ok(())
     }
 
     /// Requests a clean pause (`0x78` + `SafeZ` retract) during a `LEVEL 6` dry-run job.
@@ -882,7 +1138,7 @@ pub(crate) fn exchange_st50(
     V2xxStatus50::decode(&raw)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_worker_loop(
     mut link: Cp210xReadOnlyLink,
     sleep_guard: SleepInhibitor,
@@ -891,50 +1147,129 @@ fn run_worker_loop(
     pause_flag: &Arc<AtomicBool>,
     resume_flag: &Arc<AtomicBool>,
     feed_override_pct: &Arc<AtomicU16>,
+    arbitration: &Arc<Mutex<WorkerArbitration>>,
+    jog_lease: &Arc<Mutex<JogLeaseState>>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) {
+    let is_cancelled = |op_id: u64| {
+        stop_flag.load(Ordering::SeqCst)
+            || arbitration.lock().is_ok_and(|arb| arb.is_cancelled(op_id))
+    };
+
     loop {
         match rx.recv_timeout(IDLE_POLL_INTERVAL) {
             Ok(WorkerCommand::Disconnect) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(WorkerCommand::MoveSegments(segments)) => {
+            Ok(WorkerCommand::MoveSegments { op_id, segments }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id) {
+                    continue;
+                }
                 if let Err(err) = execute_move_segments(&mut link, &segments, stop_flag, telemetry)
                 {
                     record_error(telemetry, err.to_string());
                 }
             }
             Ok(WorkerCommand::StartContinuousJog {
+                op_id,
+                lease_id,
                 axis,
                 dir,
                 speed_mm_s,
                 max_steps,
             }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id)
+                    || !jog_lease
+                        .lock()
+                        .is_ok_and(|g| g.is_valid(lease_id, Instant::now()))
+                {
+                    if let Ok(mut lease) = jog_lease.lock() {
+                        lease.revoke(Some(lease_id));
+                    }
+                    continue;
+                }
                 if let Err(err) = execute_continuous_jog(
-                    &mut link, axis, dir, speed_mm_s, max_steps, stop_flag, telemetry,
+                    &mut link, axis, dir, speed_mm_s, max_steps, lease_id, jog_lease, stop_flag,
+                    telemetry,
                 ) {
                     record_error(telemetry, err.to_string());
                 }
+                if let Ok(mut lease) = jog_lease.lock() {
+                    lease.revoke(Some(lease_id));
+                }
             }
-            Ok(WorkerCommand::HomeXy(cfg)) => {
-                if let Err(err) = execute_home_xy(&mut link, cfg, stop_flag, telemetry) {
+            Ok(WorkerCommand::HomeXy { op_id, config }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id) {
+                    continue;
+                }
+                if let Err(err) = execute_home_xy(&mut link, config, stop_flag, telemetry) {
                     record_error(telemetry, err.to_string());
                 }
             }
-            Ok(WorkerCommand::ProbeZ(cfg)) => {
-                if let Err(err) = execute_probe_z(&mut link, cfg, stop_flag, telemetry) {
+            Ok(WorkerCommand::ProbeZ { op_id, config }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id) {
+                    continue;
+                }
+                if let Err(err) = execute_probe_z(&mut link, config, stop_flag, telemetry) {
                     record_error(telemetry, err.to_string());
                 }
             }
-            Ok(WorkerCommand::SetHardwareZSteps(z_steps)) => {
+            Ok(WorkerCommand::SetHardwareZSteps {
+                op_id,
+                z_steps,
+                reply,
+            }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id) {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "pose Z0 annulée avant exécution".to_owned(),
+                    )));
+                    continue;
+                }
                 let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
-                if let Err(err) =
-                    write_hardware_axis_steps(&mut link, [cur[0], cur[1], z_steps], telemetry)
-                {
-                    record_error(telemetry, err.to_string());
-                } else if let Ok(mut guard) = telemetry.lock() {
-                    guard.z_probe_plate_reminder = false;
+                match write_hardware_axis_steps(&mut link, [cur[0], cur[1], z_steps], telemetry) {
+                    Ok(st_verify) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.z_probe_plate_reminder = false;
+                        }
+                        let _ = reply.send(Ok(st_verify.axis_steps[2]));
+                    }
+                    Err(err) => {
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                    }
                 }
             }
-            Ok(WorkerCommand::RunDryRunJob(job)) => {
+            Ok(WorkerCommand::RunDryRunJob { op_id, job }) => {
+                let _guard = OpFinishGuard {
+                    arb: arbitration,
+                    op_id,
+                };
+                if is_cancelled(op_id) {
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.job_phase = LiveJobPhase::Aborted;
+                        guard.moving = false;
+                        guard.active_operation = None;
+                    }
+                    continue;
+                }
                 let controls = DryRunControls {
                     stop_flag,
                     pause_flag,
@@ -944,6 +1279,8 @@ fn run_worker_loop(
                 if let Err(err) = execute_dry_run_job(&mut link, &job, &controls, telemetry) {
                     if let Ok(mut guard) = telemetry.lock() {
                         guard.job_phase = LiveJobPhase::Faulted;
+                        guard.moving = false;
+                        guard.active_operation = None;
                     }
                     record_error(telemetry, err.to_string());
                 }
@@ -1119,6 +1456,7 @@ pub(crate) fn execute_move_segments(
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    clippy::too_many_arguments,
     clippy::too_many_lines
 )]
 fn execute_continuous_jog(
@@ -1127,9 +1465,16 @@ fn execute_continuous_jog(
     dir: i8,
     speed_mm_s: f64,
     max_steps: Option<u32>,
+    lease_id: u64,
+    jog_lease: &Arc<Mutex<JogLeaseState>>,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
+    let lease_expired = || {
+        !jog_lease
+            .lock()
+            .is_ok_and(|g| g.is_valid(lease_id, Instant::now()))
+    };
     let max_spd = match axis {
         ConstrainedAxis::X | ConstrainedAxis::Y => MANUAL_MAX_SPEED_XY_MM_S,
         ConstrainedAxis::Z => MANUAL_MAX_SPEED_Z_MM_S,
@@ -1158,13 +1503,18 @@ fn execute_continuous_jog(
     let mut block_index = 0_u32;
     let mut current_speed = MANUAL_START_SPEED_MM_S;
     let mut last_reload = 0_u16;
+    let mut stopped_by_lease_expiry = false;
 
     loop {
-        let stop_now = stop_flag.load(Ordering::SeqCst);
+        let expired_now = lease_expired();
+        let stop_now = stop_flag.load(Ordering::SeqCst) || expired_now;
         let remaining_budget = max_steps.map(|lim| lim.saturating_sub(steps_emitted));
         let hit_limit = remaining_budget.is_some_and(|rem| rem <= decel_reserve);
 
         if (stop_now || hit_limit) && block_index > 0 {
+            if expired_now && !stop_flag.load(Ordering::SeqCst) {
+                stopped_by_lease_expiry = true;
+            }
             let stop_block = if hit_limit && remaining_budget.unwrap_or(0) < 60 {
                 build_immediate_end_block()?
             } else {
@@ -1173,6 +1523,12 @@ fn execute_continuous_jog(
             link.bulk_write(&stop_block)?;
             let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
             let _ = V2xxMotionAck6::decode(&ack_raw)?;
+            break;
+        }
+        if stop_now && block_index == 0 {
+            if expired_now {
+                stopped_by_lease_expiry = true;
+            }
             break;
         }
 
@@ -1248,7 +1604,7 @@ fn execute_continuous_jog(
                 .round() as u64;
             let wait_ms = (block_ms / 2).clamp(10, 60);
             let mut waited = 0_u64;
-            while waited < wait_ms && !stop_flag.load(Ordering::SeqCst) {
+            while waited < wait_ms && !stop_flag.load(Ordering::SeqCst) && !lease_expired() {
                 thread::sleep(Duration::from_millis(5));
                 waited += 5;
             }
@@ -1259,6 +1615,12 @@ fn execute_continuous_jog(
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.continuous_axis = None;
+        if stopped_by_lease_expiry {
+            guard.last_error = Some(
+                "jog continu arrêté automatiquement : bail client expiré (perte/gel interface)"
+                    .to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -1325,6 +1687,12 @@ fn write_hardware_axis_steps(
         guard.apply_st50(&st_verify);
     }
     let _ = st;
+    if st_verify.axis_steps != steps {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "relecture 0x81 incohérente : écrit {steps:?}, relu {:?}",
+            st_verify.axis_steps
+        )));
+    }
     Ok(st_verify)
 }
 

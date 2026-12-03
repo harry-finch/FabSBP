@@ -824,9 +824,16 @@ pub(crate) fn execute_dry_run_job(
     controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
-    controls.stop_flag.store(false, Ordering::SeqCst);
-    controls.pause_flag.store(false, Ordering::SeqCst);
-    controls.resume_flag.store(false, Ordering::SeqCst);
+    // Do NOT clear `stop_flag` here (`AUD-005`): flags are reset atomically at admission
+    // before enqueue, so a Stop issued between admission and worker pickup is never lost.
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        if let Ok(mut guard) = telemetry.lock() {
+            guard.moving = false;
+            guard.active_operation = None;
+            guard.job_phase = LiveJobPhase::Aborted;
+        }
+        return Ok(());
+    }
 
     let st_pre = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
     if st_pre.outputs_low != 0 {

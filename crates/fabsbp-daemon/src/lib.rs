@@ -62,6 +62,7 @@ pub struct DaemonSnapshot {
     pub live_mode: bool,
     pub live_dry_run_unlocked: bool,
     pub live_inhibited_outputs: u64,
+    pub live_jog_lease_id: Option<u64>,
     pub live_moving: bool,
     pub live_last_error: Option<String>,
     pub live_active_operation: Option<String>,
@@ -154,6 +155,9 @@ pub enum DaemonRequest {
         dir: i8,
         #[serde(default)]
         speed_mm_s: Option<f64>,
+    },
+    LiveRenewContinuousJog {
+        lease_id: u64,
     },
     LiveStopMotion,
     SimPrepareReentry,
@@ -349,6 +353,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_mode: false,
             live_dry_run_unlocked: false,
             live_inhibited_outputs: 0,
+            live_jog_lease_id: None,
             live_moving: false,
             live_last_error: None,
             live_active_operation: None,
@@ -386,6 +391,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     }
 
     /// Handles a typed IPC request envelope deterministically.
+    #[allow(clippy::too_many_lines)]
     pub fn handle_request(
         &mut self,
         envelope: &DaemonRequestEnvelope,
@@ -446,6 +452,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
+            DaemonRequest::LiveRenewContinuousJog { lease_id } => {
+                if let Some(ref live) = self.live {
+                    let _ = live.renew_continuous_jog(*lease_id);
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
             DaemonRequest::LiveStopMotion => {
                 if let Some(ref live) = self.live {
                     live.stop_motion();
@@ -467,7 +479,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 };
                 if let Some(ref live) = self.live {
                     let profile = self.sim.engine.profile();
-                    live.start_continuous_jog(parsed_axis, *dir, *speed_mm_s, profile)?;
+                    let _ = live.start_continuous_jog(parsed_axis, *dir, *speed_mm_s, profile)?;
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }

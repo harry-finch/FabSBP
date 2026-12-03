@@ -299,7 +299,7 @@ impl LiveManualBridge {
         dir: i8,
         speed_mm_s: Option<f64>,
         profile: &MachineProfile,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<u64, DaemonError> {
         let tel = self.session.telemetry();
         let env = &profile.capabilities.envelope_mm;
         let x_max = env.x_max_mm.value();
@@ -366,6 +366,12 @@ impl LiveManualBridge {
             .map_err(|e| DaemonError::Ipc(e.to_string()))
     }
 
+    /// Renews the active continuous-jog client lease (`AUD-001`).
+    #[must_use]
+    pub fn renew_continuous_jog(&self, lease_id: u64) -> bool {
+        self.session.renew_continuous_jog_lease(lease_id)
+    }
+
     /// Sets manual work origin XY separately without altering physical position or Z0.
     pub fn set_work_origin_xy(&mut self, x_mm: f64, y_mm: f64) {
         self.work_origin_machine_mm.x = x_mm;
@@ -401,10 +407,13 @@ impl LiveManualBridge {
         match method {
             ZEstablishmentMethod::ManualShimOrPaper => {
                 // Anchor hardware Z counter directly to 0 steps (`0x81`, preserving X & Y)
-                // and reset `work_origin_machine_mm.z = 0.0` so Z has zero stale offset.
-                self.session
-                    .set_hardware_z_steps(0)
-                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+                // and WAIT for synchronous `ST50` readback confirmation before marking Trusted (`AUD-008`).
+                if let Err(err) = self.session.set_hardware_z_steps(0) {
+                    self.machine_state.z_reference_trust = TrustLevel::Invalidated {
+                        reason: format!("échec confirmation matérielle Z0 : {err}"),
+                    };
+                    return Err(DaemonError::Ipc(err.to_string()));
+                }
                 self.work_origin_machine_mm.z = 0.0;
                 self.pending_z_probe_surface = None;
                 self.machine_state.z_reference_surface = Some(surface);
@@ -772,6 +781,7 @@ impl LiveManualBridge {
         snap.live_mode = true;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
+        snap.live_jog_lease_id = self.session.active_jog_lease_id();
         snap.live_moving = tel.moving;
         snap.live_last_error.clone_from(&tel.last_error);
         snap.live_active_operation.clone_from(&tel.active_operation);

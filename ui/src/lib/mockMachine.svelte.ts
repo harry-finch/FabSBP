@@ -266,6 +266,9 @@ class MockMachine {
   jogActiveAxis = $state<string | null>(null);
   private continuousTimer: ReturnType<typeof setInterval> | null = null;
   private continuousInFlight = false;
+  private liveJogLeaseTimer: ReturnType<typeof setInterval> | null = null;
+  private activeJogLeaseId: number | null = null;
+  private jogStartSeq = 0;
 
   canStart = $derived.by(() => {
     if (this.liveMode) {
@@ -584,10 +587,35 @@ class MockMachine {
 
     if (daemon.isTauri && this.liveMode) {
       const spd = axis === 'z' ? Math.min(this.jogSpeedMmS, 35) : this.jogSpeedMmS;
-      void daemon.startLiveContinuousJog(axis, dir, spd).catch((err) => {
-        this.jogActiveAxis = null;
-        ui.toast(String(err));
-      });
+      const seq = ++this.jogStartSeq;
+      void daemon
+        .startLiveContinuousJog(axis, dir, spd)
+        .then((snap) => {
+          // If operator already released or started another jog before start returned, stop immediately.
+          if (this.jogStartSeq !== seq || this.jogActiveAxis !== label) {
+            void daemon.stopLiveMotion().catch(() => {});
+            return;
+          }
+          const leaseId = snap.live_jog_lease_id;
+          if (leaseId !== null) {
+            this.activeJogLeaseId = leaseId;
+            this.liveJogLeaseTimer = setInterval(() => {
+              if (this.jogActiveAxis !== label || this.activeJogLeaseId !== leaseId) {
+                this.clearLiveJogLeaseTimer();
+                return;
+              }
+              void daemon.renewLiveContinuousJog(leaseId).catch(() => {
+                this.stopContinuousJog();
+              });
+            }, 120);
+          }
+        })
+        .catch((err) => {
+          if (this.jogStartSeq === seq) {
+            this.jogActiveAxis = null;
+          }
+          ui.toast(String(err));
+        });
       return;
     }
 
@@ -609,7 +637,17 @@ class MockMachine {
     this.continuousTimer = setInterval(tick, 90);
   }
 
+  private clearLiveJogLeaseTimer() {
+    if (this.liveJogLeaseTimer !== null) {
+      clearInterval(this.liveJogLeaseTimer);
+      this.liveJogLeaseTimer = null;
+    }
+    this.activeJogLeaseId = null;
+  }
+
   stopContinuousJog() {
+    this.jogStartSeq += 1;
+    this.clearLiveJogLeaseTimer();
     if (this.continuousTimer !== null) {
       clearInterval(this.continuousTimer);
       this.continuousTimer = null;
