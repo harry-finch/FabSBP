@@ -4,7 +4,7 @@ Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 nove
 
 Aucun jalon n’est déclaré livré ; chaque élément est spécifié et validé par vagues avant développement, sans jamais inventer les faits du protocole V2xx. La mise d’équerre documentaire ne vaut ni achèvement de `M0` ni autorisation matérielle. Chaque passage de jalon exige l’accord explicite prévu par le prompt.
 
-**Avancement : 23 livrés sur 29** (79 %)
+**Avancement : 23 livrés sur 30** (77 %)
 
 ## Restant à faire
 
@@ -20,6 +20,8 @@ Aucun jalon n’est déclaré livré ; chaque élément est spécifié et valid�
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
 6. **[R-029 Origines de travail mémorisées par fichier / gabarit (restaurables après référencement absolu)](roadmap/items/R-029-origines-de-travail-memorisees-par-fichier.md)** · Idée · jalon M12
    Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
+7. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
+   Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
 
 ## Livré
 
