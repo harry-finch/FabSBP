@@ -282,9 +282,11 @@
                 <dd>
                   {mock.spindleRpmConfirmed !== null
                     ? `${mock.spindleRpmConfirmed} tr/min`
-                    : mock.spindleRunning
-                      ? 'RUN 14000'
-                      : 'IDLE'}
+                    : mock.liveMode
+                      ? 'Inconnu (COM7 non lu)'
+                      : mock.spindleRunning
+                        ? 'RUN 14000'
+                        : 'IDLE'}
                 </dd>
                 <dt>{t('panels.expertInputs')}</dt>
                 <dd>
@@ -297,7 +299,16 @@
                     {mock.situation === 'alarm' ? 'IN4=OPEN' : 'IN1=0 IN2=1 IN3=1 IN4=1'}
                   {/if}
                 </dd>
-                <dt>{t('panels.expertOutputs')}</dt><dd>OUT1={mock.spindleRunning ? '1' : '0'} OUT{mock.dustOutputPin}={mock.dustActive ? '1' : '0'}</dd>
+                <dt>{t('panels.expertOutputs')}</dt>
+                <dd>
+                  {#if daemon.snapshot}
+                    OUT1={daemon.snapshot.controller_state.reported_outputs['1'] ? '1' : '0'}
+                    OUT4={daemon.snapshot.controller_state.reported_outputs['4'] ? '1' : '0'}
+                    OUT{mock.dustOutputPin}={mock.dustActive ? '1' : '0'}
+                  {:else}
+                    OUT1={mock.spindleRunning ? '1' : '0'} OUT{mock.dustOutputPin}={mock.dustActive ? '1' : '0'}
+                  {/if}
+                </dd>
                 <dt>Tampon / Blocs</dt><dd>{daemon.snapshot?.controller_state.buffer_depth ?? 0}/8 · {mock.blocksConfirmed} ST50</dd>
                 <dt>{t('panels.expertJournal')}</dt><dd>Ev {mock.completedEventIndex}/{mock.loadedJob?.events ?? 0}</dd>
                 {#if daemon.snapshot}

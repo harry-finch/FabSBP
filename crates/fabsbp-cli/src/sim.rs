@@ -189,6 +189,18 @@ fn run_simulation_loop(engine: &mut SimulationEngine, opts: &SimRunOptions) -> E
                 if outcome.lifecycle == fabsbp_core::ExecutionLifecycle::Completed {
                     break;
                 }
+                if outcome.lifecycle == fabsbp_core::ExecutionLifecycle::PauseConfirmed {
+                    if !opts.json {
+                        println!(
+                            "  [pause programmée] ligne {} ({}) — reprise automatique en mode CLI",
+                            outcome.source_line, outcome.note
+                        );
+                    }
+                    if let Err(err) = engine.resume_job() {
+                        eprintln!("Reprise après pause programmée échouée : {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             Ok(None) => break,
             Err(err) => {

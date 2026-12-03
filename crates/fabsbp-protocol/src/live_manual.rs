@@ -38,6 +38,10 @@ use std::time::{Duration, Instant};
 
 /// Gentle start/stop step rate (`mm/s`), gentler than SB3's own `10.3 mm/s` XY start.
 pub const MANUAL_START_SPEED_MM_S: f64 = 8.0;
+/// Minimum speed (`mm/s`) encodable within the V2xx 16-bit step timer without overflow (`INT-AUDIT-02.3`).
+pub const V2XX_MIN_ENCODABLE_SPEED_MM_S: f64 = 3.5;
+/// Shorter USB read timeout during continuous jog so a stalled read cannot mask the 450 ms lease expiry.
+const CONTINUOUS_JOG_IO_TIMEOUT: Duration = Duration::from_millis(250);
 /// Hard ceiling for manual XY speed in `M12.1` (`mm/s`, matching SB3's `88.9 mm/s` jog).
 pub const MANUAL_MAX_SPEED_XY_MM_S: f64 = 90.0;
 /// Hard ceiling for manual Z speed in `M12.1` (`mm/s`, ~52% of `max_jog_z = 76.2 mm/s`).
@@ -1638,7 +1642,7 @@ fn execute_continuous_jog(
         ConstrainedAxis::X | ConstrainedAxis::Y => MANUAL_MAX_SPEED_XY_MM_S,
         ConstrainedAxis::Z => MANUAL_MAX_SPEED_Z_MM_S,
     };
-    let target_speed = speed_mm_s.clamp(MANUAL_START_SPEED_MM_S, max_spd);
+    let target_speed = speed_mm_s.clamp(V2XX_MIN_ENCODABLE_SPEED_MM_S, max_spd);
     let spm = axis.steps_per_mm();
     let dir_byte = if dir > 0 {
         axis.dir_bit_positive()
@@ -1660,7 +1664,7 @@ fn execute_continuous_jog(
 
     let mut steps_emitted = 0_u32;
     let mut block_index = 0_u32;
-    let mut current_speed = MANUAL_START_SPEED_MM_S;
+    let mut current_speed = MANUAL_START_SPEED_MM_S.min(target_speed);
     let mut last_reload = 0_u16;
     let mut stopped_by_lease_expiry = false;
 
@@ -1680,7 +1684,7 @@ fn execute_continuous_jog(
                 build_clean_stop_block(dir_byte, step_bit, current_speed, spm)?
             };
             link.bulk_write(&stop_block)?;
-            let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
+            let ack_raw = link.bulk_read_exact(6, CONTINUOUS_JOG_IO_TIMEOUT)?;
             let _ = V2xxMotionAck6::decode(&ack_raw)?;
             break;
         }
@@ -1732,7 +1736,7 @@ fn execute_continuous_jog(
         verify_motion_block(&block)?;
 
         link.bulk_write(&block)?;
-        let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
+        let ack_raw = link.bulk_read_exact(6, CONTINUOUS_JOG_IO_TIMEOUT)?;
         let ack = V2xxMotionAck6::decode(&ack_raw)?;
         steps_emitted = steps_emitted.saturating_add(block_steps as u32);
         block_index = block_index.saturating_add(1);
@@ -1984,7 +1988,7 @@ fn execute_seek_until_input(
         let block = frame_motion_block(&payload, spec.block_len)?;
         verify_motion_block(&block)?;
         link.bulk_write(&block)?;
-        let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
+        let ack_raw = link.bulk_read_exact(6, CONTINUOUS_JOG_IO_TIMEOUT)?;
         let ack = V2xxMotionAck6::decode(&ack_raw)?;
         steps_emitted = steps_emitted.saturating_add(block_steps as u32);
         block_index = block_index.saturating_add(1);

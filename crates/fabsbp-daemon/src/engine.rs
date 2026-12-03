@@ -917,7 +917,10 @@ impl SimulationEngine {
             ExecutionEventKind::ProgrammedPause {
                 duration_seconds, ..
             } => {
-                if duration_seconds.is_none() {
+                // Unify OpenSBP semantics across simulation, CLI, and live LEVEL 6 (`INT-AUDIT-02.3`):
+                // `PAUSE`, `PAUSE "msg"`, and `PAUSE 0` all trigger an operator pause;
+                // only strictly positive `PAUSE <seconds > 0>` is a timed dwell.
+                if duration_seconds.is_none_or(|secs| secs <= 0.0) {
                     entered_pause = true;
                     note = "Pause programmée opérateur".to_owned();
                 } else {

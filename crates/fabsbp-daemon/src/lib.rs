@@ -66,7 +66,6 @@ pub struct DaemonSnapshot {
     pub live_mode: bool,
     pub live_dry_run_unlocked: bool,
     pub live_inhibited_outputs: u64,
-    pub live_jog_lease_id: Option<u64>,
     pub position_provenance: fabsbp_protocol::live_manual::PositionProvenance,
     pub live_moving: bool,
     pub live_last_error: Option<String>,
@@ -217,6 +216,11 @@ pub enum DaemonResponse {
         authority: HardwareAuthorityLevel,
     },
     Snapshot(Box<DaemonSnapshot>),
+    /// Returned exclusively to the client that started a continuous jog (`INT-AUDIT-02.3`).
+    JogLeaseStarted {
+        lease_id: u64,
+        snapshot: Box<DaemonSnapshot>,
+    },
     JobPreview(Box<Option<JobPreviewDto>>),
     JobLoaded {
         snapshot: Box<DaemonSnapshot>,
@@ -417,7 +421,6 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_mode: false,
             live_dry_run_unlocked: false,
             live_inhibited_outputs: 0,
-            live_jog_lease_id: None,
             position_provenance: fabsbp_protocol::live_manual::PositionProvenance::Simulated,
             live_moving: false,
             live_last_error: None,
@@ -535,8 +538,15 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveRenewContinuousJog { lease_id } => {
-                if let Some(ref live) = self.live {
-                    let _ = live.renew_continuous_jog(*lease_id);
+                let Some(ref live) = self.live else {
+                    return Err(DaemonError::Ipc(
+                        "renouvellement bail jog refusé : contrôleur V2xx non connecté".to_owned(),
+                    ));
+                };
+                if !live.renew_continuous_jog(*lease_id) {
+                    return Err(DaemonError::Ipc(format!(
+                        "bail jog continu expiré ou identifiant invalide (lease_id={lease_id})"
+                    )));
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
@@ -559,11 +569,18 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                         return Err(DaemonError::Ipc(format!("axe de jog inconnu : {other}")));
                     }
                 };
-                if let Some(ref live) = self.live {
-                    let profile = self.sim.engine.profile();
-                    let _ = live.start_continuous_jog(parsed_axis, *dir, *speed_mm_s, profile)?;
-                }
-                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+                let Some(ref live) = self.live else {
+                    return Err(DaemonError::Ipc(
+                        "jog continu refusé : contrôleur V2xx non connecté".to_owned(),
+                    ));
+                };
+                let profile = self.sim.engine.profile();
+                let lease_id =
+                    live.start_continuous_jog(parsed_axis, *dir, *speed_mm_s, profile)?;
+                Ok(DaemonResponse::JogLeaseStarted {
+                    lease_id,
+                    snapshot: Box::new(self.snapshot()),
+                })
             }
             DaemonRequest::ShutdownIfIdle => Ok(DaemonResponse::ShutdownAck {
                 accepted: self.is_idle_for_shutdown(),
@@ -1998,14 +2015,41 @@ mod tests {
     }
 
     #[test]
-    fn fallback_profile_blocks_live_connect_and_speed_clamp_never_panics_on_low_ceiling() {
-        use crate::live_bridge::safe_clamp_speed;
+    fn fallback_profile_blocks_live_connect_and_speed_ceiling_is_enforced_down_to_v2xx_blocks() {
+        use crate::live_bridge::checked_profile_speed;
+        use fabsbp_protocol::live_manual::{
+            encode_ramped_linear_steps, V2XX_MIN_ENCODABLE_SPEED_MM_S,
+        };
+        use fabsbp_protocol::stepgen::STEPS_PER_MM_XY;
+        use fabsbp_protocol::v2xx::{decode_step_stream, verify_motion_block};
 
-        // Low profile ceiling (< 8 mm/s start speed) must never panic!
-        assert!((safe_clamp_speed(25.0, 8.0, 2.0) - 2.0).abs() < 1e-6);
-        assert!((safe_clamp_speed(0.1, 8.0, 0.2) - 0.5).abs() < 1e-6);
+        // 1. Profile ceiling below V2xx's minimum encodable timer rate (3.5 mm/s) MUST be refused
+        //    explicitly instead of being silently raised by the encoder!
+        assert!(checked_profile_speed(25.0, 8.0, 2.0, "jog XY").is_err());
+        assert!(checked_profile_speed(0.1, 8.0, 0.2, "jog Z").is_err());
 
-        // Fallback profile strictly blocks live hardware connection before USB!
+        // 2. Slow valid profile ceiling (5.0 mm/s) clamps cleanly and the resulting V2xx timer
+        //    reloads NEVER exceed 5.0 mm/s!
+        let spd = checked_profile_speed(25.0, 8.0, 5.0, "jog XY").expect("5.0 mm/s valid");
+        assert!((spd - 5.0).abs() < 1e-6);
+        assert!(spd >= V2XX_MIN_ENCODABLE_SPEED_MM_S);
+
+        let blocks = encode_ramped_linear_steps([500, 0, 0], spd).expect("encode 5 mm/s");
+        let mut concat = Vec::new();
+        for blk in &blocks {
+            concat.extend_from_slice(verify_motion_block(blk).expect("valid block"));
+        }
+        let decoded = decode_step_stream(&concat).expect("decode stream");
+        assert_eq!(decoded.delta_steps, [500, 0, 0]);
+        let reload = decoded.last_timer_reload.expect("timer reload present");
+        let step_hz = 1_000_000.0 / f64::from(65_536_u32 - u32::from(reload));
+        let encoded_mm_s = step_hz / STEPS_PER_MM_XY;
+        assert!(
+            encoded_mm_s <= 5.05,
+            "encoded block velocity ({encoded_mm_s:.2} mm/s) must never exceed profile ceiling (5.0 mm/s)"
+        );
+
+        // 3. Fallback profile strictly blocks live hardware connection before USB!
         let mut daemon = MachineDaemon::new_offline();
         daemon.sim.profile_is_fallback = true;
         let snap = daemon.snapshot();
@@ -2022,6 +2066,61 @@ mod tests {
         assert!(
             err.is_err(),
             "LiveConnectManual must fail closed when active profile is a simulation fallback"
+        );
+
+        // 4. LiveRenewContinuousJog returns an explicit error when rejected/disconnected.
+        let renew_err = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 100,
+            payload: DaemonRequest::LiveRenewContinuousJog { lease_id: 42 },
+        });
+        assert!(
+            renew_err.is_err(),
+            "LiveRenewContinuousJog must return Err instead of silent Ack on rejection"
+        );
+    }
+
+    #[test]
+    fn pause_zero_triggers_operator_pause_in_simulation_matching_live_semantics() {
+        use crate::engine::SimulationEngine;
+        use fabsbp_core::Point3Mm;
+        use fabsbp_sbp::compile_sbp;
+
+        let daemon = MachineDaemon::new_offline();
+        let profile = daemon.sim.engine.profile().clone();
+        let src =
+            "SA\nVD,,,1\n&PWZorigin = Table Surface\n&PWSafeZ = 20\nJZ,20\nPAUSE 0\nPAUSE 2\nEND\n";
+        let plan = compile_sbp("pause-zero.sbp", src).expect("compiles");
+        let mut engine = SimulationEngine::new(profile);
+        engine.load_job("pause-zero", plan, None).expect("load");
+        engine.simulate_machine_homing_xy();
+        engine.set_work_origin_xy(Point3Mm {
+            x: 10.0,
+            y: 10.0,
+            z: 0.0,
+        });
+        engine.set_z_reference(
+            fabsbp_core::ZReferenceSurface::Spoilboard,
+            fabsbp_core::ZEstablishmentMethod::MotorizedZPlate,
+        );
+        engine.confirm_tool_and_fixture();
+        engine.start_job(None).expect("start");
+
+        let outcomes = engine.run_until_stop(20).expect("run until PAUSE 0");
+        assert!(
+            outcomes
+                .last()
+                .is_some_and(|o| o.lifecycle == ExecutionLifecycle::PauseConfirmed),
+            "PAUSE 0 must pause execution in simulation just like live LEVEL 6"
+        );
+
+        engine.resume_job().expect("resume past PAUSE 0");
+        let after = engine.run_until_stop(20).expect("finish past PAUSE 2");
+        assert!(
+            after
+                .last()
+                .is_some_and(|o| o.lifecycle == ExecutionLifecycle::Completed),
+            "PAUSE 2 (positive dwell) must complete without stopping for operator pause"
         );
     }
 

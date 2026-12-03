@@ -19,7 +19,7 @@ use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobEvent,
 use fabsbp_protocol::live_manual::{
     HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, LiveV2xxTelemetry,
     ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S,
-    MANUAL_START_SPEED_MM_S,
+    MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
@@ -397,17 +397,19 @@ impl LiveManualBridge {
             .min(MANUAL_MAX_SPEED_Z_MM_S);
 
         let cruise = if has_z {
-            safe_clamp_speed(
+            checked_profile_speed(
                 speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
                 MANUAL_START_SPEED_MM_S,
                 profile_max_z,
-            )
+                "jog Z",
+            )?
         } else {
-            safe_clamp_speed(
+            checked_profile_speed(
                 speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
                 MANUAL_START_SPEED_MM_S,
                 profile_max_xy,
-            )
+                "jog XY",
+            )?
         };
 
         self.session
@@ -474,16 +476,18 @@ impl LiveManualBridge {
             .min(MANUAL_MAX_SPEED_XY_MM_S);
         let profile_max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
             .min(MANUAL_MAX_SPEED_Z_MM_S);
-        let xy_speed = safe_clamp_speed(
+        let xy_speed = checked_profile_speed(
             speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
             MANUAL_START_SPEED_MM_S,
             profile_max_xy,
-        );
-        let z_speed = safe_clamp_speed(
+            "GoTo XY",
+        )?;
+        let z_speed = checked_profile_speed(
             speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
             MANUAL_START_SPEED_MM_S,
             profile_max_z,
-        );
+            "GoTo Z",
+        )?;
 
         let target_steps = [
             (target_machine.x * STEPS_PER_MM_XY).round() as i32,
@@ -568,11 +572,12 @@ impl LiveManualBridge {
             ConstrainedAxis::X => {
                 let lim = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_XY_MM_S);
-                let spd = safe_clamp_speed(
+                let spd = checked_profile_speed(
                     speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
                     MANUAL_START_SPEED_MM_S,
                     lim,
-                );
+                    "jog continu X",
+                )?;
                 let budget_mm = if self.is_axis_homed(Axis::X) {
                     if dir > 0 {
                         (x_max - tel.position_mm.x).max(0.0)
@@ -587,11 +592,12 @@ impl LiveManualBridge {
             ConstrainedAxis::Y => {
                 let lim = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_XY_MM_S);
-                let spd = safe_clamp_speed(
+                let spd = checked_profile_speed(
                     speed_mm_s.unwrap_or(self.default_jog_speed_xy_mm_s),
                     MANUAL_START_SPEED_MM_S,
                     lim,
-                );
+                    "jog continu Y",
+                )?;
                 let budget_mm = if self.is_axis_homed(Axis::Y) {
                     if dir > 0 {
                         (y_max - tel.position_mm.y).max(0.0)
@@ -606,11 +612,12 @@ impl LiveManualBridge {
             ConstrainedAxis::Z => {
                 let lim = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
                     .min(MANUAL_MAX_SPEED_Z_MM_S);
-                let spd = safe_clamp_speed(
+                let spd = checked_profile_speed(
                     speed_mm_s.unwrap_or(self.default_jog_speed_z_mm_s),
                     MANUAL_START_SPEED_MM_S,
                     lim,
-                );
+                    "jog continu Z",
+                )?;
                 let effective_origin = self.effective_work_origin(&tel);
                 let cur_work_z = tel.position_mm.z - effective_origin.z;
                 let (z_trusted, z_surface) = self.effective_z_trust_and_surface(&tel);
@@ -794,6 +801,10 @@ impl LiveManualBridge {
             .min(MANUAL_MAX_SPEED_XY_MM_S);
         let max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
             .min(MANUAL_MAX_SPEED_Z_MM_S);
+        // Reject profiles whose ceiling is below V2xx's minimum encodable timer rate (`INT-AUDIT-02.3`)
+        // instead of letting the encoder silently raise velocity above the profile ceiling.
+        let _ = checked_profile_speed(max_xy, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy, "plafond XY")?;
+        let _ = checked_profile_speed(max_z, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z, "plafond Z")?;
 
         let start_work = Point3Mm {
             x: tel.position_mm.x - origin.x,
@@ -945,7 +956,6 @@ impl LiveManualBridge {
         snap.live_mode = true;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
-        snap.live_jog_lease_id = self.session.active_jog_lease_id();
         snap.position_provenance = tel.position_provenance;
         snap.live_moving = tel.moving;
         snap.live_last_error = tel.last_error.clone().or(journal_err);
@@ -1362,12 +1372,26 @@ pub fn compile_plan_to_dry_run_steps(
     steps
 }
 
-/// Panic-free speed clamping when a profile defines a low ceiling (`AUD-012`).
-#[must_use]
-pub fn safe_clamp_speed(speed_mm_s: f64, floor_mm_s: f64, ceiling_mm_s: f64) -> f64 {
-    let hi = ceiling_mm_s.max(0.5);
-    let lo = floor_mm_s.min(hi);
-    speed_mm_s.clamp(lo, hi)
+/// Validates and clamps a requested live motion velocity against the profile ceiling
+/// AND the V2xx 16-bit timer minimum (`3.5 mm/s`, `INT-AUDIT-02.3`).
+///
+/// Fails closed if `ceiling_mm_s < V2XX_MIN_ENCODABLE_SPEED_MM_S` so the encoder can NEVER
+/// silently raise motion above the machine profile's configured speed ceiling.
+pub fn checked_profile_speed(
+    requested_mm_s: f64,
+    floor_mm_s: f64,
+    ceiling_mm_s: f64,
+    context: &str,
+) -> Result<f64, DaemonError> {
+    if !ceiling_mm_s.is_finite() || ceiling_mm_s < V2XX_MIN_ENCODABLE_SPEED_MM_S {
+        return Err(DaemonError::Ipc(format!(
+            "plafond de vitesse profil incompatible ({context} : {ceiling_mm_s:.2} mm/s < minimum encodable V2xx {V2XX_MIN_ENCODABLE_SPEED_MM_S:.1} mm/s)"
+        )));
+    }
+    let lo = floor_mm_s
+        .clamp(V2XX_MIN_ENCODABLE_SPEED_MM_S, ceiling_mm_s)
+        .min(ceiling_mm_s);
+    Ok(requested_mm_s.clamp(lo, ceiling_mm_s))
 }
 
 /// Computes the safe continuous-jog Z travel budget (`mm`) honoring the spoilboard floor (`AUD-004`).

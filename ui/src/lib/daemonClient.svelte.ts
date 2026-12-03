@@ -111,7 +111,6 @@ export interface DaemonSnapshotDto {
   live_mode: boolean;
   live_dry_run_unlocked: boolean;
   live_inhibited_outputs: number;
-  live_jog_lease_id: number | null;
   position_provenance: 'unknown' | 'simulated' | 'queue_projected' | 'controller_st50';
   live_moving: boolean;
   live_last_error: string | null;
@@ -350,13 +349,25 @@ class DaemonClientStore {
     return await this.sendAction({ kind: 'live_set_dry_run_unlocked', unlocked });
   }
 
-  async startLiveContinuousJog(axis: 'x' | 'y' | 'z', dir: 1 | -1, speedMmS?: number): Promise<DaemonSnapshotDto> {
-    return await this.sendAction({
-      kind: 'live_start_continuous_jog',
-      axis,
-      dir,
-      speed_mm_s: speedMmS ?? null,
+  async startLiveContinuousJog(
+    axis: 'x' | 'y' | 'z',
+    dir: 1 | -1,
+    speedMmS?: number
+  ): Promise<{ leaseId: number; snapshot: DaemonSnapshotDto }> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: {
+        kind: 'live_start_continuous_jog',
+        axis,
+        dir,
+        speed_mm_s: speedMmS ?? null,
+      },
     });
+    if (resp.kind === 'jog_lease_started' && resp.data && typeof resp.data === 'object') {
+      const payload = resp.data as { lease_id: number; snapshot: DaemonSnapshotDto };
+      this.snapshot = payload.snapshot;
+      return { leaseId: payload.lease_id, snapshot: payload.snapshot };
+    }
+    throw new Error('Réponse IPC inattendue lors du démarrage du jog continu');
   }
 
   async renewLiveContinuousJog(leaseId: number): Promise<DaemonSnapshotDto> {

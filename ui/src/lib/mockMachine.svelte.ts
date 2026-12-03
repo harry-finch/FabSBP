@@ -601,25 +601,22 @@ class MockMachine {
       const seq = ++this.jogStartSeq;
       void daemon
         .startLiveContinuousJog(axis, dir, spd)
-        .then((snap) => {
+        .then(({ leaseId }) => {
           // If operator already released or started another jog before start returned, stop immediately.
           if (this.jogStartSeq !== seq || this.jogActiveAxis !== label) {
             void daemon.stopLiveMotion().catch(() => {});
             return;
           }
-          const leaseId = snap.live_jog_lease_id;
-          if (leaseId !== null) {
-            this.activeJogLeaseId = leaseId;
-            this.liveJogLeaseTimer = setInterval(() => {
-              if (this.jogActiveAxis !== label || this.activeJogLeaseId !== leaseId) {
-                this.clearLiveJogLeaseTimer();
-                return;
-              }
-              void daemon.renewLiveContinuousJog(leaseId).catch(() => {
-                this.stopContinuousJog();
-              });
-            }, 120);
-          }
+          this.activeJogLeaseId = leaseId;
+          this.liveJogLeaseTimer = setInterval(() => {
+            if (this.jogActiveAxis !== label || this.activeJogLeaseId !== leaseId) {
+              this.clearLiveJogLeaseTimer();
+              return;
+            }
+            void daemon.renewLiveContinuousJog(leaseId).catch(() => {
+              this.stopContinuousJog();
+            });
+          }, 120);
         })
         .catch((err) => {
           if (this.jogStartSeq === seq) {
