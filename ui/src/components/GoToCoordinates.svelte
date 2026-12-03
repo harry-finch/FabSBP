@@ -10,24 +10,34 @@
 
   let frame = $state<'work' | 'machine'>('work');
   let safeZFirst = $state(true);
-  let draftX = $state('0.00');
-  let draftY = $state('0.00');
-  let draftZ = $state('25.00');
+  // `null` = suit en direct la position réelle (`$derived`) ; chaîne = valeur en cours de saisie.
+  let customX = $state<string | null>(null);
+  let customY = $state<string | null>(null);
+  let customZ = $state<string | null>(null);
 
   const disabled = $derived(mock.situation === 'running' || mock.situation === 'alarm');
 
+  const curX = $derived(frame === 'work' ? mock.workX : mock.machineX);
+  const curY = $derived(frame === 'work' ? mock.workY : mock.machineY);
+  const curZ = $derived(frame === 'work' ? mock.workZ : mock.machineZ);
+
+  const displayX = $derived(customX ?? curX.toFixed(2));
+  const displayY = $derived(customY ?? curY.toFixed(2));
+  const displayZ = $derived(customZ ?? curZ.toFixed(2));
+
   function syncFromCurrent() {
-    const x = frame === 'work' ? mock.workX : mock.machineX;
-    const y = frame === 'work' ? mock.workY : mock.machineY;
-    const z = frame === 'work' ? mock.workZ : mock.machineZ;
-    draftX = x.toFixed(2);
-    draftY = y.toFixed(2);
-    draftZ = z.toFixed(2);
+    customX = null;
+    customY = null;
+    customZ = null;
   }
 
-  const parsedX = $derived(Number(draftX.replace(',', '.')));
-  const parsedY = $derived(Number(draftY.replace(',', '.')));
-  const parsedZ = $derived(Number(draftZ.replace(',', '.')));
+  const parsedX = $derived(Number(displayX.replace(',', '.')));
+  const parsedY = $derived(Number(displayY.replace(',', '.')));
+  const parsedZ = $derived(Number(displayZ.replace(',', '.')));
+
+  const deltaX = $derived(Number.isFinite(parsedX) ? parsedX - curX : 0);
+  const deltaY = $derived(Number.isFinite(parsedY) ? parsedY - curY : 0);
+  const deltaZ = $derived(Number.isFinite(parsedZ) ? parsedZ - curZ : 0);
 
   const targetMachineX = $derived(frame === 'work' ? parsedX + mock.originOffsetX : parsedX);
   const targetMachineY = $derived(frame === 'work' ? parsedY + mock.originOffsetY : parsedY);
@@ -36,6 +46,12 @@
   const boundsError = $derived.by(() => {
     if (!Number.isFinite(parsedX) || !Number.isFinite(parsedY) || !Number.isFinite(parsedZ)) {
       return t('goto.errInvalid');
+    }
+    if (mock.liveMode && !mock.xyHomed) {
+      if (Math.abs(targetMachineX - mock.machineX) > TABLE_X_MM) return t('goto.errX', { max: String(TABLE_X_MM) });
+      if (Math.abs(targetMachineY - mock.machineY) > TABLE_Y_MM) return t('goto.errY', { max: String(TABLE_Y_MM) });
+      if (Math.abs(targetMachineZ - mock.machineZ) > TABLE_Z_MM) return t('goto.errZ', { max: String(TABLE_Z_MM) });
+      return null;
     }
     if (targetMachineX < 0 || targetMachineX > TABLE_X_MM) {
       return t('goto.errX', { max: String(TABLE_X_MM) });
@@ -52,7 +68,14 @@
   function commitMove(e: SubmitEvent) {
     e.preventDefault();
     if (disabled || boundsError) return;
-    mock.goToCoordinates(frame, parsedX, parsedY, parsedZ, safeZFirst);
+    const tx = parsedX;
+    const ty = parsedY;
+    const tz = parsedZ;
+    syncFromCurrent();
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    mock.goToCoordinates(frame, tx, ty, tz, safeZFirst);
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -105,7 +128,8 @@
         class:bad={boundsError !== null && (targetMachineX < 0 || targetMachineX > TABLE_X_MM || !Number.isFinite(parsedX))}
         type="text"
         inputmode="decimal"
-        bind:value={draftX}
+        value={displayX}
+        oninput={(e) => (customX = e.currentTarget.value)}
         onkeydown={onKeydown}
         aria-label="X (mm)"
       />
@@ -117,7 +141,8 @@
         class:bad={boundsError !== null && (targetMachineY < 0 || targetMachineY > TABLE_Y_MM || !Number.isFinite(parsedY))}
         type="text"
         inputmode="decimal"
-        bind:value={draftY}
+        value={displayY}
+        oninput={(e) => (customY = e.currentTarget.value)}
         onkeydown={onKeydown}
         aria-label="Y (mm)"
       />
@@ -129,12 +154,17 @@
         class:bad={boundsError !== null && (targetMachineZ < 0 || targetMachineZ > TABLE_Z_MM || !Number.isFinite(parsedZ))}
         type="text"
         inputmode="decimal"
-        bind:value={draftZ}
+        value={displayZ}
+        oninput={(e) => (customZ = e.currentTarget.value)}
         onkeydown={onKeydown}
         aria-label="Z (mm)"
       />
     </label>
   </div>
+
+  <p class="delta-preview tabular">
+    ΔX {deltaX >= 0 ? '+' : ''}{deltaX.toFixed(2)} · ΔY {deltaY >= 0 ? '+' : ''}{deltaY.toFixed(2)} · ΔZ {deltaZ >= 0 ? '+' : ''}{deltaZ.toFixed(2)} mm
+  </p>
 
   <label class="safe-check" use:tip={t('goto.safeZTip')}>
     <input type="checkbox" bind:checked={safeZFirst} />
@@ -156,6 +186,12 @@
   .goto {
     display: grid;
     gap: 6px;
+  }
+
+  .delta-preview {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
   }
 
   .head-row {

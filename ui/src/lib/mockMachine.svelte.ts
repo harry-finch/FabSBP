@@ -231,13 +231,18 @@ class MockMachine {
   spindleRunning = $derived(this.situation === 'running');
   feedOverridePct = $state(100);
   jogStepMm = $state(10);
+  jogSpeedMmS = $state(25);
   jogContinuous = $state(false);
   jogActiveAxis = $state<string | null>(null);
+  liveMode = $state(false);
+  liveMoving = $state(false);
+  liveLastError = $state<string | null>(null);
   private continuousTimer: ReturnType<typeof setInterval> | null = null;
   private continuousInFlight = false;
 
   canStart = $derived(
-    this.loadedJob !== null &&
+    !this.liveMode &&
+      this.loadedJob !== null &&
       (this.situation === 'ready' || this.situation === 'paused') &&
       this.xyHomed &&
       this.xOriginTrusted &&
@@ -251,11 +256,14 @@ class MockMachine {
       (this.scenario !== 'recovery' || this.recoveryReady),
   );
 
-  canPause = $derived(this.situation === 'running');
-  canStop = $derived(this.situation === 'running' || this.situation === 'paused');
+  canPause = $derived(!this.liveMode && this.situation === 'running');
+  canStop = $derived(this.liveMode || this.situation === 'running' || this.situation === 'paused');
 
   // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
   syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
+    this.liveMode = snap.live_mode;
+    this.liveMoving = snap.live_moving;
+    this.liveLastError = snap.live_last_error;
     this.livePreview = preview;
     this.completedEventIndex = snap.completed_event_index;
     this.dustActive = snap.dust_active;
@@ -307,6 +315,7 @@ class MockMachine {
       this.spindleRpmConfirmed = tel.spindle_rpm_confirmed;
       this.originOffsetX = tel.work_origin_machine_mm.x;
       this.originOffsetY = tel.work_origin_machine_mm.y;
+      this.originOffsetZ = tel.work_origin_machine_mm.z;
       this.etaSnapshot = tel.eta;
     }
 
@@ -465,11 +474,45 @@ class MockMachine {
     ui.toast('Position changement d’outil simulée (Z0 invalidé, X0/Y0 conservés).');
   }
 
+  async connectLiveManual() {
+    if (!daemon.isTauri) {
+      ui.toast('Connexion V2xx réelle disponible uniquement dans l’application bureau Tauri.');
+      return;
+    }
+    try {
+      await daemon.connectLiveManual();
+      ui.toast('ShopBot V2xx connectée en mode manuel (LEVEL 5 — OUT = 0x00, anti-veille actif).');
+    } catch (err) {
+      ui.toast(`Connexion V2xx refusée : ${String(err)}`);
+    }
+  }
+
+  async disconnectLive() {
+    if (!daemon.isTauri) return;
+    this.stopContinuousJog();
+    try {
+      await daemon.disconnectLive();
+      ui.toast('ShopBot V2xx déconnectée proprement (IFC_ENABLE = 0) — retour en Simulation.');
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
   startContinuousJog(axis: 'x' | 'y' | 'z', dir: 1 | -1) {
     if (this.situation === 'running' || this.situation === 'alarm') return;
     this.stopContinuousJog();
     const label = `${dir > 0 ? '+' : '-'}${axis.toUpperCase()}`;
     this.jogActiveAxis = label;
+
+    if (daemon.isTauri && this.liveMode) {
+      const spd = axis === 'z' ? Math.min(this.jogSpeedMmS, 35) : this.jogSpeedMmS;
+      void daemon.startLiveContinuousJog(axis, dir, spd).catch((err) => {
+        this.jogActiveAxis = null;
+        ui.toast(String(err));
+      });
+      return;
+    }
+
     const stepMm = axis === 'z' ? 1.5 : 5.0;
 
     const tick = () => {
@@ -493,7 +536,11 @@ class MockMachine {
       clearInterval(this.continuousTimer);
       this.continuousTimer = null;
     }
+    const wasActive = this.jogActiveAxis !== null;
     this.jogActiveAxis = null;
+    if (daemon.isTauri && this.liveMode && (wasActive || this.liveMoving)) {
+      void daemon.stopLiveMotion().catch(() => {});
+    }
   }
 
   async nudgeDelta(axis: 'x' | 'y' | 'z', delta: number) {
@@ -502,10 +549,16 @@ class MockMachine {
       const dx_mm = axis === 'x' ? delta : 0;
       const dy_mm = axis === 'y' ? delta : 0;
       const dz_mm = axis === 'z' ? delta : 0;
+      const speed_mm_s = this.liveMode
+        ? axis === 'z'
+          ? Math.min(this.jogSpeedMmS, 35)
+          : this.jogSpeedMmS
+        : null;
       try {
-        await daemon.sendAction({ kind: 'sim_manual_jog', dx_mm, dy_mm, dz_mm });
-      } catch {
+        await daemon.sendAction({ kind: 'sim_manual_jog', dx_mm, dy_mm, dz_mm, speed_mm_s });
+      } catch (err) {
         this.stopContinuousJog();
+        ui.toast(String(err));
       }
       return;
     }
@@ -643,11 +696,22 @@ class MockMachine {
     if (this.situation === 'running') return;
     if (daemon.isTauri) {
       if (axis === 'x' || axis === 'y') {
-        const nextX = axis === 'x' ? Math.max(0, Math.min(TABLE_X_MM, this.machineX)) : this.originOffsetX;
-        const nextY = axis === 'y' ? Math.max(0, Math.min(TABLE_Y_MM, this.machineY)) : this.originOffsetY;
+        const nextX =
+          axis === 'x'
+            ? this.liveMode
+              ? this.machineX
+              : Math.max(0, Math.min(TABLE_X_MM, this.machineX))
+            : this.originOffsetX;
+        const nextY =
+          axis === 'y'
+            ? this.liveMode
+              ? this.machineY
+              : Math.max(0, Math.min(TABLE_Y_MM, this.machineY))
+            : this.originOffsetY;
         void daemon
           .sendAction({ kind: 'sim_set_work_origin', x_mm: nextX, y_mm: nextY })
-          .then(() => ui.toast(axis === 'x' ? t('zero.x0Toast') : t('zero.y0Toast')));
+          .then(() => ui.toast(axis === 'x' ? t('zero.x0Toast') : t('zero.y0Toast')))
+          .catch((err) => ui.toast(String(err)));
       } else {
         void daemon
           .sendAction({
@@ -659,7 +723,8 @@ class MockMachine {
             const surfaceLabel =
               this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
             ui.toast(t('zero.z0ManualToast', { surface: surfaceLabel }));
-          });
+          })
+          .catch((err) => ui.toast(String(err)));
       }
       return;
     }
@@ -687,11 +752,13 @@ class MockMachine {
   setZSurface(surface: ZSurface) {
     this.establishedZSurface = surface;
     if (daemon.isTauri && this.zRefTrusted) {
-      void daemon.sendAction({
-        kind: 'sim_set_z_reference',
-        surface,
-        method: 'motorized_z_plate',
-      });
+      void daemon
+        .sendAction({
+          kind: 'sim_set_z_reference',
+          surface,
+          method: this.liveMode ? 'manual_shim_or_paper' : 'motorized_z_plate',
+        })
+        .catch((err) => ui.toast(String(err)));
     }
   }
 
@@ -746,7 +813,14 @@ class MockMachine {
       const wy = frame === 'work' ? y : y - this.originOffsetY;
       const wz = frame === 'work' ? z : z - this.originOffsetZ;
       void daemon
-        .sendAction({ kind: 'sim_go_to', x_mm: wx, y_mm: wy, z_mm: wz, safe_z_first: safeZFirst })
+        .sendAction({
+          kind: 'sim_go_to',
+          x_mm: wx,
+          y_mm: wy,
+          z_mm: wz,
+          safe_z_first: safeZFirst,
+          speed_mm_s: this.liveMode ? this.jogSpeedMmS : null,
+        })
         .then(() =>
           ui.toast(
             t('goto.movedToast', {
@@ -899,6 +973,14 @@ class MockMachine {
 
   requestStop() {
     if (!this.canStop) return;
+    if (daemon.isTauri && this.liveMode) {
+      this.stopContinuousJog();
+      void daemon
+        .stopLiveMotion()
+        .then(() => ui.toast('Arrêt contrôlé (0x78) envoyé au contrôleur ShopBot V2xx.'))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
     if (daemon.isTauri) {
       void daemon
         .sendAction({ kind: 'sim_abort_job' })
@@ -934,7 +1016,7 @@ class MockMachine {
   }
 
   stopJogOnBlur() {
-    if (this.jogActiveAxis || this.continuousTimer !== null) {
+    if (this.jogActiveAxis || this.continuousTimer !== null || (this.liveMode && this.liveMoving)) {
       this.stopContinuousJog();
       ui.toast(t('safety.blurToast'));
     }

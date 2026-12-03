@@ -11,6 +11,7 @@
   let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
   const disabled = $derived(mock.situation === 'running');
+  const motorizedBlocked = $derived(disabled || mock.liveMode);
 </script>
 
 <div class="zero-panel">
@@ -21,8 +22,14 @@
       <BookOpen size={11} />{t('zero.diagramBtn')}
     </button>
   </div>
-  <button class="btn" type="button" {disabled} onclick={() => mock.homeXY()} use:tip={t('trust.xyHomeTip')}>
-    <Home size={13} />{t('panels.btnHomeXY')}
+  <button
+    class="btn"
+    type="button"
+    disabled={motorizedBlocked}
+    onclick={() => mock.homeXY()}
+    use:tip={mock.liveMode ? 'Référencement XY motorisé réservé au jalon M12.2 (utilisez les zéros manuels en M12.1).' : t('trust.xyHomeTip')}
+  >
+    <Home size={13} />{t('panels.btnHomeXY')}{mock.liveMode ? ' (M12.2)' : ''}
   </button>
 
   <!-- 2. Définition manuelle séparée X0 / Y0 -->
@@ -87,8 +94,14 @@
     <button class="btn" type="button" {disabled} onclick={() => mock.setManualZero('z')} use:tip={t('zero.z0ManualTip')}>
       <Crosshair size={13} />{t('zero.setZ0Manual')}
     </button>
-    <button class="btn" type="button" {disabled} onclick={() => mock.probeZPlate()} use:tip={t('zero.z0ProbeTip')}>
-      <Target size={13} />{t('zero.probeZ')}
+    <button
+      class="btn"
+      type="button"
+      disabled={motorizedBlocked}
+      onclick={() => mock.probeZPlate()}
+      use:tip={mock.liveMode ? 'Palpage Z motorisé sur platine IN1 réservé au jalon M12.2.' : t('zero.z0ProbeTip')}
+    >
+      <Target size={13} />{t('zero.probeZ')}{mock.liveMode ? ' (M12.2)' : ''}
     </button>
   </div>
 

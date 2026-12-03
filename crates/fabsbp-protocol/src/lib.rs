@@ -4,6 +4,7 @@
 
 pub mod fake;
 pub mod live_constrained_motion;
+pub mod live_manual;
 pub mod live_non_motion;
 pub mod live_readonly;
 pub mod pcap;
@@ -589,5 +590,34 @@ mod tests {
         );
         assert_eq!(prep_stop.sent_delta_steps[1], 0);
         assert_eq!(prep_stop.sent_delta_steps[2], 0);
+    }
+
+    #[test]
+    fn live_manual_denies_level_four_before_usb_and_ramps_exact_steps() {
+        use crate::live_manual::{encode_ramped_linear_steps, LiveV2xxManualSession};
+
+        let denied =
+            LiveV2xxManualSession::connect(HardwareAuthorityLevel::Level4ConstrainedMotion);
+        assert!(matches!(denied, Err(ProtocolError::AuthorityDenied { .. })));
+
+        // 50 mm XY ramped move + 10 mm Z ramped move + diagonal 3D move: all exact ±0 steps.
+        for (delta, speed) in [
+            ([72, 0, 0], 5.0),
+            ([3609, 0, 0], 35.0),
+            ([0, -1444, 0], 25.0),
+            ([0, 0, 902], 15.0),
+            ([722, -722, 0], 30.0),
+        ] {
+            let blocks = encode_ramped_linear_steps(delta, speed).unwrap();
+            assert!(!blocks.is_empty());
+            let mut concat = Vec::new();
+            for blk in &blocks {
+                assert_eq!(blk.len(), 192);
+                concat.extend_from_slice(crate::v2xx::verify_motion_block(blk).unwrap());
+            }
+            let decoded = decode_step_stream(&concat).unwrap();
+            assert!(decoded.ended_cleanly);
+            assert_eq!(decoded.delta_steps, delta);
+        }
     }
 }

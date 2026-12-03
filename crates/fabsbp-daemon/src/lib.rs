@@ -4,6 +4,7 @@
 pub mod engine;
 #[cfg(unix)]
 pub mod ipc_unix;
+pub mod live_bridge;
 pub mod preflight;
 pub mod preview;
 pub mod profile_store;
@@ -11,6 +12,7 @@ pub mod sim_bridge;
 pub mod workflow;
 
 use crate::engine::EngineTelemetry;
+use crate::live_bridge::LiveManualBridge;
 use crate::preflight::PreflightReport;
 use crate::preview::JobPreviewDto;
 use crate::profile_store::{
@@ -57,6 +59,9 @@ pub struct DaemonSnapshot {
     pub uptime_ms: u64,
     pub authority: HardwareAuthorityLevel,
     pub transport_name: String,
+    pub live_mode: bool,
+    pub live_moving: bool,
+    pub live_last_error: Option<String>,
     pub v2xx_usb_present: bool,
     pub spindle_usb_present: bool,
     pub blur_stop_count: u64,
@@ -122,13 +127,26 @@ pub enum DaemonRequest {
         dx_mm: f64,
         dy_mm: f64,
         dz_mm: f64,
+        #[serde(default)]
+        speed_mm_s: Option<f64>,
     },
     SimGoTo {
         x_mm: f64,
         y_mm: f64,
         z_mm: f64,
         safe_z_first: bool,
+        #[serde(default)]
+        speed_mm_s: Option<f64>,
     },
+    LiveConnectManual,
+    LiveDisconnect,
+    LiveStartContinuousJog {
+        axis: String,
+        dir: i8,
+        #[serde(default)]
+        speed_mm_s: Option<f64>,
+    },
+    LiveStopMotion,
     SimPrepareReentry,
     SimResumeJob,
     SimAbortJob,
@@ -222,6 +240,7 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     blur_stop_count: u64,
     heartbeat_count: u64,
     sim: SimSession,
+    live: Option<LiveManualBridge>,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -248,6 +267,7 @@ impl MachineDaemon<OfflineNullTransport> {
             blur_stop_count: 0,
             heartbeat_count: 0,
             sim: SimSession::with_profiles_dir(profiles_dir),
+            live: None,
         }
     }
 }
@@ -263,16 +283,24 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             blur_stop_count: 0,
             heartbeat_count: 0,
             sim: SimSession::new(),
+            live: None,
         }
     }
 
     /// Returns the currently granted hardware authority level.
     pub fn authority(&self) -> HardwareAuthorityLevel {
-        self.authority
+        if self.live.is_some() {
+            HardwareAuthorityLevel::Level5ManualMotion
+        } else {
+            self.authority
+        }
     }
 
-    /// Returns `true` when no job is actively executing and the daemon may shut down cleanly.
+    /// Returns `true` when no job or live manual move is actively executing.
     pub fn is_idle_for_shutdown(&self) -> bool {
+        if self.live.as_ref().is_some_and(LiveManualBridge::is_moving) {
+            return false;
+        }
         let lifecycle = self.sim.telemetry().lifecycle;
         !matches!(
             lifecycle,
@@ -303,12 +331,15 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         let tel = self.sim.telemetry();
         let active_profile = self.sim.engine.profile();
         let active_validation = validate_profile(active_profile);
-        DaemonSnapshot {
+        let mut snap = DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
             uptime_ms,
             authority: self.authority,
             transport_name: self.transport.transport_name().to_string(),
+            live_mode: false,
+            live_moving: false,
+            live_last_error: None,
             v2xx_usb_present,
             spindle_usb_present,
             blur_stop_count: self.blur_stop_count,
@@ -332,7 +363,11 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             engine_telemetry: Some(tel),
             preflight: self.sim.last_preflight.clone(),
             recovery_plan: self.sim.last_recovery_plan.clone(),
+        };
+        if let Some(ref live) = self.live {
+            live.overlay_snapshot(&mut snap);
         }
+        snap
     }
 
     /// Handles a typed IPC request envelope deterministically.
@@ -369,9 +404,51 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             }
             DaemonRequest::WindowBlurStopJog => {
                 self.blur_stop_count = self.blur_stop_count.saturating_add(1);
+                if let Some(ref live) = self.live {
+                    live.stop_motion();
+                }
                 Ok(DaemonResponse::JogStoppedOnBlur {
                     blur_stop_count: self.blur_stop_count,
                 })
+            }
+            DaemonRequest::LiveConnectManual => {
+                if self.live.is_none() {
+                    let bridge = LiveManualBridge::connect()?;
+                    self.live = Some(bridge);
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveDisconnect => {
+                if let Some(live) = self.live.take() {
+                    live.stop_motion();
+                    drop(live);
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveStopMotion => {
+                if let Some(ref live) = self.live {
+                    live.stop_motion();
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveStartContinuousJog {
+                axis,
+                dir,
+                speed_mm_s,
+            } => {
+                let parsed_axis = match axis.to_ascii_lowercase().as_str() {
+                    "x" => fabsbp_protocol::live_constrained_motion::ConstrainedAxis::X,
+                    "y" => fabsbp_protocol::live_constrained_motion::ConstrainedAxis::Y,
+                    "z" => fabsbp_protocol::live_constrained_motion::ConstrainedAxis::Z,
+                    other => {
+                        return Err(DaemonError::Ipc(format!("axe de jog inconnu : {other}")));
+                    }
+                };
+                if let Some(ref live) = self.live {
+                    let profile = self.sim.engine.profile();
+                    live.start_continuous_jog(parsed_axis, *dir, *speed_mm_s, profile)?;
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::ShutdownIfIdle => Ok(DaemonResponse::ShutdownAck {
                 accepted: self.is_idle_for_shutdown(),
@@ -451,6 +528,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     }
 
     fn handle_sim_action(&mut self, req: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+        if self.live.is_some() {
+            return self.handle_live_manual_action(req);
+        }
         match req {
             DaemonRequest::SimHomeXy => self.sim.home_xy(),
             DaemonRequest::SimSetWorkOrigin { x_mm, y_mm } => {
@@ -467,6 +547,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 dx_mm,
                 dy_mm,
                 dz_mm,
+                ..
             } => self.sim.manual_jog(fabsbp_core::Point3Mm {
                 x: *dx_mm,
                 y: *dy_mm,
@@ -477,6 +558,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 y_mm,
                 z_mm,
                 safe_z_first,
+                ..
             } => self.sim.go_to(*x_mm, *y_mm, *z_mm, *safe_z_first)?,
             DaemonRequest::SimPrepareReentry => self.sim.prepare_reentry()?,
             DaemonRequest::SimResumeJob => self.sim.resume_job()?,
@@ -496,6 +578,79 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::TriggerToolChange => self.sim.trigger_tool_change()?,
             DaemonRequest::SimGoToToolChange => self.sim.go_to_tool_change_position()?,
             _ => {}
+        }
+        Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+    }
+
+    fn handle_live_manual_action(
+        &mut self,
+        req: &DaemonRequest,
+    ) -> Result<DaemonResponse, DaemonError> {
+        let profile = self.sim.engine.profile().clone();
+        let Some(ref mut live) = self.live else {
+            return Err(DaemonError::Ipc("session V2xx réelle inactive".to_owned()));
+        };
+        match req {
+            DaemonRequest::SimManualJog {
+                dx_mm,
+                dy_mm,
+                dz_mm,
+                speed_mm_s,
+            } => {
+                live.manual_jog(
+                    fabsbp_core::Point3Mm {
+                        x: *dx_mm,
+                        y: *dy_mm,
+                        z: *dz_mm,
+                    },
+                    *speed_mm_s,
+                    &profile,
+                )?;
+            }
+            DaemonRequest::SimGoTo {
+                x_mm,
+                y_mm,
+                z_mm,
+                safe_z_first,
+                speed_mm_s,
+            } => {
+                live.go_to_work(*x_mm, *y_mm, *z_mm, *safe_z_first, *speed_mm_s, &profile)?;
+            }
+            DaemonRequest::SimSetWorkOrigin { x_mm, y_mm } => {
+                live.set_work_origin_xy(*x_mm, *y_mm);
+            }
+            DaemonRequest::SimSetZReference { surface, method } => {
+                live.set_manual_z_reference(*surface, *method)?;
+            }
+            DaemonRequest::SimConfirmToolFixture => {
+                live.confirm_tool_fixture();
+            }
+            DaemonRequest::SimAbortJob | DaemonRequest::SimRequestPause => {
+                live.stop_motion();
+            }
+            DaemonRequest::SimHomeXy => {
+                return Err(DaemonError::Ipc(
+                    "référencement XY motorisé (IN2/IN3) réservé au jalon M12.2 (R-026)".to_owned(),
+                ));
+            }
+            DaemonRequest::SimStartJob | DaemonRequest::SimResumeJob => {
+                return Err(DaemonError::Ipc(
+                    "exécution automatique de fichier .sbp interdite en LEVEL 5 (réservée à M13)"
+                        .to_owned(),
+                ));
+            }
+            DaemonRequest::SimToggleDust { .. } => {
+                return Err(DaemonError::Ipc(
+                    "commande de sortie numérique (0xF0 / aspiration) interdite en LEVEL 5 (OUT == 0x00 exigé)"
+                        .to_owned(),
+                ));
+            }
+            _ => {
+                return Err(DaemonError::Ipc(
+                    "action non autorisée en mode réel LEVEL 5 (M12.1 — déplacements manuels et zéros manuels uniquement)"
+                        .to_owned(),
+                ));
+            }
         }
         Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
     }
@@ -1036,6 +1191,7 @@ mod tests {
                 dx_mm: 50.0,
                 dy_mm: 35.0,
                 dz_mm: 0.0,
+                speed_mm_s: None,
             },
         ] {
             daemon
@@ -1081,6 +1237,7 @@ mod tests {
                 dx_mm: -60.0,
                 dy_mm: 0.0,
                 dz_mm: 0.0,
+                speed_mm_s: None,
             },
         });
         assert!(

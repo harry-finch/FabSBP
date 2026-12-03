@@ -2,13 +2,26 @@
   // Barre d'application FabSBP : liseré d'identité #38BDF8 (2 px), logo portique,
   // sélecteur rapide de fichier .sbp réel (tr9 / contour-1 / trophee),
   // bascule Guidé / Expert, unités, langue, thème et aide.
-  import { ChevronDown, CircleHelp, FileCode2, FolderOpen, Monitor, Moon, SlidersHorizontal, Sun } from '@lucide/svelte';
+  import {
+    ChevronDown,
+    CircleHelp,
+    FileCode2,
+    FolderOpen,
+    Monitor,
+    Moon,
+    Plug,
+    PlugZap,
+    SlidersHorizontal,
+    Sun,
+    Unplug,
+  } from '@lucide/svelte';
   import Popover from './Popover.svelte';
   import { theme, THEMES } from '../lib/theme.svelte';
   import { ui } from '../lib/ui.svelte';
   import { tip } from '../lib/tip';
   import { i18n, LOCALES, t } from '../lib/i18n.svelte';
   import { APP_NAME } from '../lib/app';
+  import { daemon } from '../lib/daemonClient.svelte';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
 </script>
 
@@ -89,6 +102,77 @@
   {/if}
 
   <div class="right">
+    {#if daemon.isTauri}
+      <Popover label="Connexion ShopBot V2xx (LEVEL 5)" width={300}>
+        {#snippet trigger({ open, toggle })}
+          <button
+            class="live-chip"
+            class:connected={mock.liveMode}
+            class:detected={!mock.liveMode && daemon.v2xxOnline}
+            class:open
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            onclick={toggle}
+            use:tip={mock.liveMode
+              ? 'ShopBot V2xx connectée en direct (LEVEL 5 — mouvements manuels uniquement, OUT = 0x00)'
+              : daemon.v2xxOnline
+                ? 'ShopBot V2xx détectée sur USB — cliquer pour connecter en mode manuel (LEVEL 5)'
+                : 'Mode Simulation (aucun contrôleur V2xx détecté sur USB)'}
+          >
+            {#if mock.liveMode}
+              <PlugZap size={13} />
+              <span>V2xx LIVE · L5</span>
+            {:else}
+              <Plug size={13} />
+              <span>{daemon.v2xxOnline ? 'V2xx USB prêt' : 'Simulation'}</span>
+            {/if}
+            <ChevronDown size={12} />
+          </button>
+        {/snippet}
+        {#snippet content({ close })}
+          <div class="live-pop">
+            {#if mock.liveMode}
+              <p class="live-title">ShopBot V2xx active (LEVEL 5)</p>
+              <p class="live-desc">
+                Mouvements manuels bornés, GoTo et zéros manuels X0/Y0/Z0 actifs. Sorties <code>OUT = 0x00</code>,
+                broche et lancement `.sbp` bloqués.
+              </p>
+              <button
+                class="btn danger"
+                type="button"
+                onclick={() => {
+                  void mock.disconnectLive();
+                  close();
+                }}
+              >
+                <Unplug size={13} />
+                Déconnecter V2xx (retour Simulation)
+              </button>
+            {:else}
+              <p class="live-title">Passer sur la ShopBot V2xx (LEVEL 5)</p>
+              <p class="live-desc">
+                Vérifier avant connexion : <strong>clé broche OFF</strong>, <strong>aucune fraise</strong>,
+                zone dégagée et <strong>Stop rouge à portée</strong>. Sorties verrouillées à <code>0x00</code>.
+              </p>
+              <button
+                class="btn primary"
+                type="button"
+                disabled={!daemon.v2xxOnline}
+                onclick={() => {
+                  void mock.connectLiveManual();
+                  close();
+                }}
+              >
+                <PlugZap size={13} />
+                {daemon.v2xxOnline ? 'Connecter la ShopBot (LEVEL 5)' : 'ShopBot V2xx non détectée'}
+              </button>
+            {/if}
+          </div>
+        {/snippet}
+      </Popover>
+    {/if}
+
     <div class="units" role="radiogroup" aria-label={t('app.modeLabel')}>
       <button
         type="button"
@@ -336,5 +420,56 @@
     color: var(--warning);
     font-size: 10px;
     font-weight: 600;
+  }
+
+  .live-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .live-chip.detected {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .live-chip.connected {
+    border-color: var(--warning);
+    background: var(--warning-tint);
+    color: var(--warning);
+  }
+
+  .live-pop {
+    display: grid;
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .live-title {
+    margin: 0;
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .live-desc {
+    margin: 0;
+    font-size: var(--fs-xs);
+    line-height: 1.4;
+    color: var(--text-secondary);
+  }
+
+  .live-desc code {
+    font-family: var(--font-mono);
+    font-size: 11px;
   }
 </style>

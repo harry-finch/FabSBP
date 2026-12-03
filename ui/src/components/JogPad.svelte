@@ -9,7 +9,8 @@
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
-  const steps = [0.5, 1, 10, 50];
+  const steps = [0.1, 1, 10, 50];
+  const speeds = [10, 25, 50, 85];
   const disabled = $derived(mock.situation === 'running' || mock.situation === 'alarm');
   let activeKeyCode = $state<string | null>(null);
 
@@ -26,8 +27,15 @@
     mock.jogContinuous = true;
   }
 
+  function blurActiveInput() {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLInputElement) {
+      document.activeElement.blur();
+    }
+  }
+
   function onPadDown(axis: 'x' | 'y' | 'z', dir: 1 | -1, e: PointerEvent) {
     if (disabled || !mock.jogContinuous || e.button !== 0) return;
+    blurActiveInput();
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
     mock.startContinuousJog(axis, dir);
   }
@@ -40,6 +48,7 @@
 
   function onPadClick(axis: 'x' | 'y' | 'z', dir: 1 | -1) {
     if (disabled || mock.jogContinuous) return;
+    blurActiveInput();
     mock.nudge(axis, dir);
   }
 
@@ -121,6 +130,25 @@
       </button>
     </div>
   </div>
+
+  {#if mock.liveMode}
+    <div class="step-row">
+      <span class="slbl">Vitesse (mm/s)</span>
+      <div class="steps" role="radiogroup" aria-label="Vitesse de jog (mm/s)">
+        {#each speeds as spd (spd)}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mock.jogSpeedMmS === spd}
+            class:on={mock.jogSpeedMmS === spd}
+            onclick={() => (mock.jogSpeedMmS = spd)}
+          >
+            {spd}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   <div class="pads">
     <div class="xy-pad">

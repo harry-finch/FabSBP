@@ -108,6 +108,9 @@ export interface DaemonSnapshotDto {
   uptime_ms: number;
   authority: string;
   transport_name: string;
+  live_mode: boolean;
+  live_moving: boolean;
+  live_last_error: string | null;
   v2xx_usb_present: boolean;
   spindle_usb_present: boolean;
   blur_stop_count: number;
@@ -205,12 +208,21 @@ class DaemonClientStore {
       void this.refresh(false);
     }, 1500);
 
-    // Smoothly advance simulated M8 execution when daemon lifecycle is `Running`.
+    // Smoothly advance simulated M8 execution when Running, OR poll live V2xx ST50 at ~5 Hz when connected.
     this.stepTimer = setInterval(() => {
+      if (this.snapshot?.live_mode) {
+        if (!this.stepInFlight) {
+          this.stepInFlight = true;
+          void this.refresh(false).finally(() => {
+            this.stepInFlight = false;
+          });
+        }
+        return;
+      }
       if (this.snapshot?.execution_state.lifecycle === 'Running' && !this.stepInFlight) {
         void this.tickSimulationStep();
       }
-    }, 180);
+    }, 200);
 
     return () => {
       if (this.pollTimer !== null) {
@@ -315,6 +327,27 @@ class DaemonClientStore {
     } catch {
       // Non-fatal if daemon is restarting; UI local jog already stopped.
     }
+  }
+
+  async connectLiveManual(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'live_connect_manual' });
+  }
+
+  async disconnectLive(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'live_disconnect' });
+  }
+
+  async startLiveContinuousJog(axis: 'x' | 'y' | 'z', dir: 1 | -1, speedMmS?: number): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({
+      kind: 'live_start_continuous_jog',
+      axis,
+      dir,
+      speed_mm_s: speedMmS ?? null,
+    });
+  }
+
+  async stopLiveMotion(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'live_stop_motion' });
   }
 
   async listProfiles(): Promise<ProfileSummaryDto[]> {

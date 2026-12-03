@@ -1,8 +1,8 @@
 # Sécurité et autorité matérielle
 
-> **Niveau d’autorité matérielle actif : `LEVEL 4 — CONSTRAINED MOTION` (`M4.1` `LEVEL 2`, `M4.2` `ADR-0002` Issue A, `M10` `LEVEL 3` et `M11` `LEVEL 4` tous validés sur matériel réel le `2026-12-03`)**
+> **Niveau d’autorité matérielle actif : `LEVEL 5 — MANUAL MOTION` (`M4.1`, `M4.2` `ADR-0002` Issue A, `M10`, `M11` et `M12.1` tous validés sur matériel réel le `2026-12-03` ; `M12.2` en cours)**
 >
-> Les écritures sans mouvement (`0xF9`, `0x81`) et les déplacements mono-axes strictement bornés (`≤ 5 mm`, `3,5..10 mm/s`, `OUT == 0x00`) sont qualifiés via le harnais CLI supervisé. Aucun jog libre dans l’application bureau (`LEVEL 5` / `M12.1`), aucun palpage/homing motorisé (`M12.2`), aucune exécution de fichier `.sbp` (`LEVEL 6` / `M13`) et aucune commande de sortie/broche (`0xF0`, `LEVEL 7` / `M15`) ne sont autorisés sans passage explicite au jalon correspondant.
+> Les déplacements manuels bornés depuis l’application bureau macOS (jog incrémental/continu, `GoToCoordinates` avec `SafeZ`, pose manuelle séparée `X0`/`Y0`/`Z0`) sont qualifiés avec `OUT == 0x00`. Le référencement XY motorisé (`IN2`/`IN3`) et le palpage Z motorisé (`IN1`) exigent la qualification capteur dédiée `M12.2`. Aucune exécution de fichier `.sbp` (`LEVEL 6` / `M13`) et aucune commande de sortie/broche (`0xF0`, `LEVEL 7` / `M15`) ne sont autorisées à ce stade.
 
 ## 1. Principes non négociables
 

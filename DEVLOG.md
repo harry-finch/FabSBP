@@ -531,3 +531,26 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Branchement du pilote V2xx réel dans `fabsbp-daemon` et l’application bureau macOS (`M12.1` / `R-016`, `LEVEL 5 — MANUAL MOTION`).
 - Contrôle final de retour nominal sous Windows SB3 à faire à la fin de la séance atelier.
+
+
+## 2026-12-03 — `M12.1` (`R-016`) validé sur ShopBot PRS réelle depuis l’application bureau macOS (`LEVEL 5`)
+
+### Entrées
+
+- Validation utilisateur de `M11` (`4e53eb8` poussé sur `origin/research/v2xx-protocol`) et autorisation explicite de `LEVEL 5 — MANUAL MOTION` pour `M12.1` (`R-016`).
+
+### Choix & corrections terrain en direct
+
+- **Pilote persistant V2xx `LEVEL 5`** ([crates/fabsbp-protocol/src/live_manual.rs](crates/fabsbp-protocol/src/live_manual.rs)) : thread dédié (`nusb` CP210x + `caffeinate`), sondage `ST50` ~`10 Hz`, générateur de rampes trapézoïdales douces (`350 mm/s²`, jusqu’à `90 mm/s` XY / `40 mm/s` Z, vérifiées `±0 pas` avant USB), arrêt contrôlé `0x78` non bloquant sur relâchement / `window.blur` / `Stop` / `IN4`, et impossibilité structurelle d’émettre `0xF0` ou Modbus (`OUT == 0x00`).
+- **Correction empirique clé sur le jog `Continu`** : premier essai avec blocs partiels (`80` pas + `0x00` de bourrage avant `0x78`) provoquant des à-coups (le V2xx exécute chaque `0x00` avant `0x78` comme un tic d’attente) ; corrigé par remplissage intégral `191/191` octets de chaque bloc non-final avec `2–3` blocs en file (`free_slots` ~`5..6`) → jog continu **100 % fluide** confirmé par l’opérateur jusqu’à `85 mm/s`.
+- **Intégration démon & UI bureau** ([crates/fabsbp-daemon/src/live_bridge.rs](crates/fabsbp-daemon/src/live_bridge.rs), [AppBar.svelte](ui/src/components/AppBar.svelte), [JogPad.svelte](ui/src/components/JogPad.svelte), [GoToCoordinates.svelte](ui/src/components/GoToCoordinates.svelte), [ManualZeroPanel.svelte](ui/src/components/ManualZeroPanel.svelte)) : démarrage toujours en Simulation, bascule explicite `V2xx LIVE · L5`, pas `0,1/1/10/50 mm` + `Continu`, vitesses `10/25/50/85 mm/s`, synchronisation temps réel pure `$derived` des champs `GoToCoordinates` avec aperçu `ΔX · ΔY · ΔZ` et blocage hors bornes, et pose manuelle séparée de `X0`, `Y0` et `Z0`.
+
+### Vérification
+
+- Essais réels validés par l’opérateur dans l’app bureau macOS (`M12.1` → `livree`) : jog pas-à-pas, jog continu fluide, vitesses `10–85 mm/s`, `GoToCoordinates` synchronisé + `SafeZ` + refus hors limites, `X0`/`Y0`/`Z0` manuels séparés, `OUT = 0x00`.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `cargo test --workspace` (**43/43 verts**), `cd ui && npm run check && npm run build` (0 erreur/avertissement), `fabboard roadmap lint` conforme.
+
+### Non fait
+
+- Référencement machine XY motorisé (`IN2`/`IN3`) et double palpage Z sur platine `3,2 mm` (`IN1`) (`M12.2` / `R-026`, prochain jalon).
+- Retour nominal Windows SB3 à confirmer à la fin de la séance atelier.

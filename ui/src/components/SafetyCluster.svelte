@@ -11,6 +11,7 @@
   const startLabel = $derived(mock.situation === 'paused' ? t('safety.resume') : t('safety.start'));
 
   const startBlockedReason = $derived.by(() => {
+    if (mock.liveMode) return 'Mode manuel LEVEL 5 (M12.1) : exécution automatique .sbp réservée à M13 (OUT = 0x00).';
     if (!mock.loadedJob) return t('safety.startBlockedNoFile');
     if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
     if (mock.zSurfaceMismatch) return t('safety.startBlockedZMismatch');

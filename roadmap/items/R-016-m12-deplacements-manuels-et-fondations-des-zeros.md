@@ -2,11 +2,11 @@
 id: R-016
 titre: "M12.1 — Déplacements manuels et pose manuelle des zéros XY/Z"
 resume: "Activer dans l’application bureau macOS le jogging manuel borné, GoToCoordinates, l’arrêt contrôlé immédiat et la pose manuelle séparée de X0, Y0 et Z0."
-statut: specifiee
+statut: livree
 jalon: M12
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-03
+livree: 2026-12-03
 ---
 ## But
 
