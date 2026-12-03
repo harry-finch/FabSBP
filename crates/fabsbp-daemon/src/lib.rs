@@ -128,6 +128,12 @@ pub enum DaemonRequest {
         x_mm: f64,
         y_mm: f64,
     },
+    /// Sets strictly ONE horizontal work-origin axis (`"x"` or `"y"`), keeping the other axis's
+    /// independent trust state unchanged (`AUD-103`).
+    SimSetWorkOriginAxis {
+        axis: String,
+        position_mm: f64,
+    },
     SimSetZReference {
         surface: ZReferenceSurface,
         method: ZEstablishmentMethod,
@@ -469,7 +475,11 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             recovery_plan: self.sim.last_recovery_plan.clone(),
         };
         if let Some(ref live) = self.live {
-            live.overlay_snapshot(&mut snap, self.sim.engine.timeline());
+            live.overlay_snapshot(
+                &mut snap,
+                self.sim.engine.timeline(),
+                self.sim.engine.plan().map(|p| p.plan_sha256.as_str()),
+            );
         }
         snap
     }
@@ -732,6 +742,18 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::SimSetWorkOrigin { x_mm, y_mm } => {
                 self.sim.set_work_origin(*x_mm, *y_mm);
             }
+            DaemonRequest::SimSetWorkOriginAxis { axis, position_mm } => {
+                let parsed = match axis.to_ascii_lowercase().as_str() {
+                    "x" => fabsbp_core::Axis::X,
+                    "y" => fabsbp_core::Axis::Y,
+                    other => {
+                        return Err(DaemonError::Ipc(format!(
+                            "axe d'origine travail invalide (attendu x ou y) : {other}"
+                        )));
+                    }
+                };
+                self.sim.set_work_origin_axis(parsed, *position_mm);
+            }
             DaemonRequest::SimSetZReference { surface, method } => {
                 self.sim.set_z_reference(*surface, *method);
             }
@@ -815,6 +837,18 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             }
             DaemonRequest::SimSetWorkOrigin { x_mm, y_mm } => {
                 live.set_work_origin_xy(*x_mm, *y_mm);
+            }
+            DaemonRequest::SimSetWorkOriginAxis { axis, position_mm } => {
+                let parsed = match axis.to_ascii_lowercase().as_str() {
+                    "x" => fabsbp_core::Axis::X,
+                    "y" => fabsbp_core::Axis::Y,
+                    other => {
+                        return Err(DaemonError::Ipc(format!(
+                            "axe d'origine travail invalide (attendu x ou y) : {other}"
+                        )));
+                    }
+                };
+                live.set_work_origin_axis(parsed, *position_mm);
             }
             DaemonRequest::SimSetZReference { surface, method } => {
                 live.set_z_reference(*surface, *method, &profile)?;
@@ -2350,14 +2384,15 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let _ = serve_unix_socket(&server_sock, &server_daemon, &server_stop);
         });
+        let mut stream = None;
         for _ in 0..40 {
-            if sock.exists() {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                stream = Some(s);
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-
-        let mut stream = UnixStream::connect(&sock).expect("connect to test socket");
+        let mut stream = stream.expect("connect to test socket");
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let huge = vec![b'a'; MAX_IPC_REQUEST_BYTES + 128];
@@ -2548,15 +2583,17 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let _ = serve_unix_socket(&server_sock, &server_daemon, &server_stop);
         });
+        let mut idle_client = None;
         for _ in 0..40 {
-            if sock.exists() {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                idle_client = Some(s);
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
 
         // 1. Open a slow/idle client connection and keep it open without sending a newline.
-        let _idle_client = UnixStream::connect(&sock).expect("connect idle client");
+        let _idle_client = idle_client.expect("connect idle client");
 
         // 2. While client 1 holds its connection open, client 2 gets an immediate Pong (concurrent!).
         let pong = send_unix_request(
@@ -2700,5 +2737,186 @@ mod tests {
         server_stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn setting_single_x0_or_y0_tracks_axes_independently_and_preserves_recalibration() {
+        let mut daemon = MachineDaemon::new_offline();
+
+        // Cold state: neither X0 nor Y0 is trusted.
+        let s0 = daemon.snapshot();
+        assert_eq!(
+            s0.machine_state.x_work_origin_trust,
+            fabsbp_core::TrustLevel::Unknown
+        );
+        assert_eq!(
+            s0.machine_state.y_work_origin_trust,
+            fabsbp_core::TrustLevel::Unknown
+        );
+        assert_eq!(
+            s0.machine_state.xy_work_origin_trust,
+            fabsbp_core::TrustLevel::Unknown
+        );
+
+        // Setting X0 alone must trust ONLY X and leave Y & combined XY Unknown (`AUD-103`).
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::SimSetWorkOriginAxis {
+                    axis: "x".to_owned(),
+                    position_mm: 25.0,
+                },
+            })
+            .expect("set X0");
+        let s1 = daemon.snapshot();
+        assert_eq!(
+            s1.machine_state.x_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+        assert_eq!(
+            s1.machine_state.y_work_origin_trust,
+            fabsbp_core::TrustLevel::Unknown
+        );
+        assert_eq!(
+            s1.machine_state.xy_work_origin_trust,
+            fabsbp_core::TrustLevel::Unknown
+        );
+
+        // Now setting Y0 establishes full XY trust!
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::SimSetWorkOriginAxis {
+                    axis: "y".to_owned(),
+                    position_mm: 40.0,
+                },
+            })
+            .expect("set Y0");
+        let s2 = daemon.snapshot();
+        assert_eq!(
+            s2.machine_state.x_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+        assert_eq!(
+            s2.machine_state.y_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+        assert_eq!(
+            s2.machine_state.xy_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+
+        // Recalibrating X0 alone on an already-established XY origin preserves Y0 trust!
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 3,
+                payload: DaemonRequest::SimSetWorkOriginAxis {
+                    axis: "x".to_owned(),
+                    position_mm: 30.0,
+                },
+            })
+            .expect("recalibrate X0");
+        let s3 = daemon.snapshot();
+        assert_eq!(
+            s3.machine_state.xy_work_origin_trust,
+            fabsbp_core::TrustLevel::Trusted
+        );
+        let tel = s3.engine_telemetry.expect("telemetry");
+        assert!((tel.work_origin_machine_mm.x - 30.0).abs() < 1e-6);
+        assert!((tel.work_origin_machine_mm.y - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rapid_consecutive_live_runs_flush_first_journal_completion_even_after_second_starts() {
+        use crate::live_bridge::LiveJournalState;
+        use fabsbp_journal::load_journal;
+        use fabsbp_protocol::live_dry_run::LiveJobEvent;
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!("fabsbp-aud104-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut daemon = MachineDaemon::new_offline();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        daemon
+            .sim
+            .load_sbp_file(&fixture.to_string_lossy())
+            .expect("load fixture");
+        let plan = daemon.sim.engine.plan().expect("plan").clone();
+        let profile = daemon.sim.engine.profile().clone();
+
+        let mut state = LiveJournalState::new(dir.clone());
+        let path_a = state
+            .start_job(
+                100,
+                &plan,
+                &profile,
+                HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            )
+            .expect("start A");
+        // Simulate slow writer: job B opens BEFORE job A's Completed event is consumed (`AUD-104`)!
+        let path_b = state
+            .start_job(
+                101,
+                &plan,
+                &profile,
+                HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            )
+            .expect("start B");
+
+        state.apply_worker_event(&LiveJobEvent::Completed {
+            run_id: 100,
+            total_events: plan.events.len(),
+        });
+        state.apply_worker_event(&LiveJobEvent::Completed {
+            run_id: 101,
+            total_events: plan.events.len(),
+        });
+
+        let replay_a = load_journal(&path_a).expect("A readable");
+        let replay_b = load_journal(&path_b).expect("B readable");
+        assert!(
+            replay_a.completed,
+            "run A journal MUST record JobCompleted even when run B opened beforehand (`AUD-104`)"
+        );
+        assert!(replay_b.completed, "run B journal must record JobCompleted");
+        assert_eq!(state.active_run_id(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_second_file_resets_live_overlay_while_active_reconnect_keeps_progress() {
+        use crate::live_bridge::live_job_matches_loaded_plan;
+        use fabsbp_protocol::live_dry_run::LiveJobPhase;
+
+        // Completed job A must NOT contaminate newly loaded file B (`AUD-107`).
+        assert!(!live_job_matches_loaded_plan(
+            LiveJobPhase::Completed,
+            Some("sha-job-a"),
+            Some("sha-job-b"),
+        ));
+        // Completed job A stays shown when A is still the loaded file.
+        assert!(live_job_matches_loaded_plan(
+            LiveJobPhase::Completed,
+            Some("sha-job-a"),
+            Some("sha-job-a"),
+        ));
+        // Reconnecting to an active Running or Paused job A always preserves its progress.
+        assert!(live_job_matches_loaded_plan(
+            LiveJobPhase::Running,
+            Some("sha-job-a"),
+            None,
+        ));
+        assert!(live_job_matches_loaded_plan(
+            LiveJobPhase::Paused,
+            Some("sha-job-a"),
+            Some("sha-job-a"),
+        ));
     }
 }

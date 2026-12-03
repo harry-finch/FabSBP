@@ -481,6 +481,11 @@ impl SimSession {
         self.refresh_preflight();
     }
 
+    pub fn set_work_origin_axis(&mut self, axis: fabsbp_core::Axis, position_mm: f64) {
+        self.engine.set_work_origin_axis(axis, position_mm);
+        self.refresh_preflight();
+    }
+
     pub fn set_z_reference(&mut self, surface: ZReferenceSurface, method: ZEstablishmentMethod) {
         self.engine.set_z_reference(surface, method);
         self.refresh_preflight();

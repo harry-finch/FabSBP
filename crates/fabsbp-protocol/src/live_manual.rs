@@ -108,6 +108,8 @@ pub struct LiveV2xxTelemetry {
     pub z_probe_repeatability_mm: Option<f64>,
     pub z_probe_plate_reminder: bool,
     pub job_run_id: Option<u64>,
+    /// Compiled plan SHA-256 of the live job this telemetry belongs to (`AUD-107`).
+    pub job_plan_sha256: Option<String>,
     pub job_phase: LiveJobPhase,
     /// Preview-only event progress estimated from `ACK6` queue slots (NEVER written as durable confirmation).
     pub job_projected_events: usize,
@@ -548,6 +550,7 @@ impl LiveV2xxManualSession {
             z_probe_repeatability_mm: None,
             z_probe_plate_reminder: false,
             job_run_id: None,
+            job_plan_sha256: None,
             job_phase: LiveJobPhase::Idle,
             job_projected_events: 0,
             job_confirmed_events: 0,

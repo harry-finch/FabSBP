@@ -291,7 +291,29 @@ impl SimulationEngine {
             y: origin_machine_mm.y,
             z: 0.0,
         };
-        self.machine_state.xy_work_origin_trust = TrustLevel::Trusted;
+        self.machine_state.trust_xy_work_origin();
+
+        let next_work = Point3Mm {
+            x: phys_machine_x - self.work_origin_machine_mm.x,
+            y: phys_machine_y - self.work_origin_machine_mm.y,
+            z: cur_work.z,
+        };
+        self.write_controller_work_steps(mm_to_steps(next_work));
+    }
+
+    /// Sets strictly ONE horizontal work-origin axis (`Axis::X` or `Axis::Y`), preserving
+    /// physical position and the independent trust state of the other axis (`AUD-103`).
+    pub fn set_work_origin_axis(&mut self, axis: Axis, position_machine_mm: f64) {
+        let cur_work = steps_to_mm(self.current_work_steps);
+        let phys_machine_x = self.work_origin_machine_mm.x + cur_work.x;
+        let phys_machine_y = self.work_origin_machine_mm.y + cur_work.y;
+
+        match axis {
+            Axis::X => self.work_origin_machine_mm.x = position_machine_mm,
+            Axis::Y => self.work_origin_machine_mm.y = position_machine_mm,
+            Axis::Z => return,
+        }
+        self.machine_state.trust_work_origin_axis(axis);
 
         let next_work = Point3Mm {
             x: phys_machine_x - self.work_origin_machine_mm.x,
@@ -1198,7 +1220,7 @@ impl SimulationEngine {
         self.append_journal(JournalRecordKind::PauseConfirmed, true)?;
         let cp = self.build_checkpoint("pause-confirmed");
         self.pause_checkpoint = Some(cp.clone());
-        self.append_journal(JournalRecordKind::Checkpoint(cp), true)?;
+        self.append_journal(JournalRecordKind::Checkpoint(Box::new(cp)), true)?;
         self.sync_controller_status_from_fake();
         Ok(())
     }
@@ -1283,7 +1305,7 @@ impl SimulationEngine {
 
     fn emit_checkpoint(&mut self, id: &str) -> Result<(), EngineError> {
         let cp = self.build_checkpoint(id);
-        self.append_journal(JournalRecordKind::Checkpoint(cp), true)
+        self.append_journal(JournalRecordKind::Checkpoint(Box::new(cp)), true)
     }
 
     fn append_journal(&mut self, kind: JournalRecordKind, sync: bool) -> Result<(), EngineError> {

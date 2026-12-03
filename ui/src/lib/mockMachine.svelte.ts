@@ -373,8 +373,10 @@ class MockMachine {
     const ms = snap.machine_state;
     this.xyHomed = isTrustTrusted(ms.homed_axes['X']) && isTrustTrusted(ms.homed_axes['Y']);
     const xyOk = isTrustTrusted(ms.xy_work_origin_trust);
-    this.xOriginTrusted = xyOk;
-    this.yOriginTrusted = xyOk;
+    this.xOriginTrusted =
+      ms.x_work_origin_trust !== undefined ? isTrustTrusted(ms.x_work_origin_trust) : xyOk;
+    this.yOriginTrusted =
+      ms.y_work_origin_trust !== undefined ? isTrustTrusted(ms.y_work_origin_trust) : xyOk;
     this.zRefTrusted = isTrustTrusted(ms.z_reference_trust);
     if (ms.z_reference_surface) {
       this.establishedZSurface = ms.z_reference_surface;
@@ -834,20 +836,16 @@ class MockMachine {
     if (this.situation === 'running') return;
     if (daemon.isTauri) {
       if (axis === 'x' || axis === 'y') {
-        const nextX =
+        const pos =
           axis === 'x'
             ? this.liveMode
               ? this.machineX
               : Math.max(0, Math.min(TABLE_X_MM, this.machineX))
-            : this.originOffsetX;
-        const nextY =
-          axis === 'y'
-            ? this.liveMode
+            : this.liveMode
               ? this.machineY
-              : Math.max(0, Math.min(TABLE_Y_MM, this.machineY))
-            : this.originOffsetY;
+              : Math.max(0, Math.min(TABLE_Y_MM, this.machineY));
         void daemon
-          .sendAction({ kind: 'sim_set_work_origin', x_mm: nextX, y_mm: nextY })
+          .sendAction({ kind: 'sim_set_work_origin_axis', axis, position_mm: pos })
           .then(() => ui.toast(axis === 'x' ? t('zero.x0Toast') : t('zero.y0Toast')))
           .catch((err) => ui.toast(String(err)));
       } else {

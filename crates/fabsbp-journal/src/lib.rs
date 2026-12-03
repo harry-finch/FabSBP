@@ -90,7 +90,7 @@ pub enum JournalRecordKind {
     JobLoaded(JobIdentity),
     EventBuffered(EventId),
     EventConfirmed(EventId),
-    Checkpoint(ExecutionCheckpoint),
+    Checkpoint(Box<ExecutionCheckpoint>),
     PauseRequested,
     PauseConfirmed,
     ManualInterventionDuringPause,

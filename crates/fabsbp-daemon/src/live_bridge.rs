@@ -24,8 +24,9 @@ use fabsbp_protocol::live_manual::{
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
 use fabsbp_sbp::{
-    ExecutionEventKind, ExecutionPlan, JobTimeline, RuntimeEtaSnapshot, SpindleIntent,
+    compute_runtime_eta, ExecutionEventKind, ExecutionPlan, JobTimeline, SpindleIntent,
 };
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -37,16 +38,21 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Durable per-run `fabsbp-journal` state fed directly by V2xx worker events (`INT-AUDIT-02.1`).
-///
-/// Strictly decoupled from UI polling (`overlay_snapshot`), bound to one explicit `run_id`,
-/// and never advancing its durable cursor past a failed disk write.
-pub(crate) struct LiveJournalState {
-    journals_dir: PathBuf,
-    active: Option<AppendJournal>,
-    active_run_id: Option<u64>,
+struct ActiveRunJournal {
+    journal: AppendJournal,
     plan_event_ids: Vec<EventId>,
     last_recorded_completed_count: usize,
+}
+
+/// Durable per-run `fabsbp-journal` registry fed directly by V2xx worker events (`INT-AUDIT-02.1`, `AUD-104`).
+///
+/// Keeps an independent open writer per `run_id` until its own terminal event (`Completed` /
+/// `Aborted` / `Faulted`) is durably flushed — so opening job B before job A's background
+/// writer finishes draining NEVER discards A's closing record!
+pub(crate) struct LiveJournalState {
+    journals_dir: PathBuf,
+    runs: BTreeMap<u64, ActiveRunJournal>,
+    latest_run_id: Option<u64>,
     last_journal_path: Option<PathBuf>,
     last_journal_error: Option<String>,
     #[cfg(test)]
@@ -57,10 +63,8 @@ impl LiveJournalState {
     pub(crate) fn new(journals_dir: PathBuf) -> Self {
         Self {
             journals_dir,
-            active: None,
-            active_run_id: None,
-            plan_event_ids: Vec::new(),
-            last_recorded_completed_count: 0,
+            runs: BTreeMap::new(),
+            latest_run_id: None,
             last_journal_path: None,
             last_journal_error: None,
             #[cfg(test)]
@@ -87,17 +91,21 @@ impl LiveJournalState {
         };
         let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
             .map_err(|e| DaemonError::Ipc(format!("création du journal durable refusée : {e}")))?;
-        self.active = Some(journal);
-        self.active_run_id = Some(run_id);
-        self.plan_event_ids = plan.events.iter().map(|ev| ev.id).collect();
-        self.last_recorded_completed_count = 0;
+        self.runs.insert(
+            run_id,
+            ActiveRunJournal {
+                journal,
+                plan_event_ids: plan.events.iter().map(|ev| ev.id).collect(),
+                last_recorded_completed_count: 0,
+            },
+        );
+        self.latest_run_id = Some(run_id);
         self.last_journal_path = Some(path.clone());
         self.last_journal_error = None;
         Ok(path)
     }
 
-    /// Appends one record to the active journal; returns `true` strictly on confirmed write success.
-    pub(crate) fn record(&mut self, kind: JournalRecordKind, sync_data: bool) -> bool {
+    fn append_to_run(&mut self, run_id: u64, kind: JournalRecordKind, sync_data: bool) -> bool {
         #[cfg(test)]
         if self.fail_next_append {
             self.fail_next_append = false;
@@ -105,10 +113,10 @@ impl LiveJournalState {
                 Some("erreur écriture journal durable : panne I/O injectée".to_owned());
             return false;
         }
-        let Some(ref mut journal) = self.active else {
+        let Some(run) = self.runs.get_mut(&run_id) else {
             return false;
         };
-        match journal.append(now_epoch_ms(), kind, sync_data) {
+        match run.journal.append(now_epoch_ms(), kind, sync_data) {
             Ok(_) => true,
             Err(err) => {
                 self.last_journal_error = Some(format!("erreur écriture journal durable : {err}"));
@@ -117,10 +125,28 @@ impl LiveJournalState {
         }
     }
 
+    /// Appends one operator-originated record to the latest active run; returns `true` strictly on write success.
+    pub(crate) fn record(&mut self, kind: JournalRecordKind, sync_data: bool) -> bool {
+        let Some(run_id) = self.latest_run_id else {
+            return false;
+        };
+        self.append_to_run(run_id, kind, sync_data)
+    }
+
+    /// Closes and removes a specific `run_id` journal (e.g. if launching on the worker failed).
+    pub(crate) fn abort_and_close_run(&mut self, run_id: u64) {
+        let _ = self.append_to_run(run_id, JournalRecordKind::Aborted, true);
+        self.runs.remove(&run_id);
+        if self.latest_run_id == Some(run_id) {
+            self.latest_run_id = self.runs.keys().next_back().copied();
+        }
+    }
+
     /// Applies one worker-emitted lifecycle/physical confirmation event strictly scoped to `run_id`.
     ///
-    /// Events belonging to a different (stale/previous) `run_id` are ignored so a previous job's
-    /// terminal event can never close or corrupt a newly admitted job's journal.
+    /// Because every run keeps its own open writer in `self.runs` until its terminal event is
+    /// processed (`AUD-104`), a newly started job B never drops A's pending `Completed` flush,
+    /// AND A's terminal event can never close or corrupt B!
     pub(crate) fn apply_worker_event(&mut self, event: &LiveJobEvent) {
         let ev_run_id = match event {
             LiveJobEvent::Started { run_id }
@@ -131,7 +157,7 @@ impl LiveJournalState {
             | LiveJobEvent::Aborted { run_id, .. }
             | LiveJobEvent::Faulted { run_id, .. } => *run_id,
         };
-        if self.active.is_none() || self.active_run_id != Some(ev_run_id) {
+        if !self.runs.contains_key(&ev_run_id) {
             return;
         }
         match event {
@@ -139,49 +165,85 @@ impl LiveJournalState {
             LiveJobEvent::EventConfirmed {
                 completed_count, ..
             } => {
-                let target = (*completed_count).min(self.plan_event_ids.len());
-                while self.last_recorded_completed_count < target {
-                    let ev_id = self.plan_event_ids[self.last_recorded_completed_count];
-                    // Sync only on the final event of the batch; NEVER advance cursor if write fails!
-                    let is_batch_end = self.last_recorded_completed_count + 1 == target;
-                    if !self.record(JournalRecordKind::EventConfirmed(ev_id), is_batch_end) {
+                let Some((start_idx, target, ids)) = self.runs.get(&ev_run_id).map(|r| {
+                    let target = (*completed_count).min(r.plan_event_ids.len());
+                    let ids = if r.last_recorded_completed_count < target {
+                        r.plan_event_ids[r.last_recorded_completed_count..target].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (r.last_recorded_completed_count, target, ids)
+                }) else {
+                    return;
+                };
+                for (offset, ev_id) in ids.into_iter().enumerate() {
+                    let is_batch_end = start_idx + offset + 1 == target;
+                    if !self.append_to_run(
+                        ev_run_id,
+                        JournalRecordKind::EventConfirmed(ev_id),
+                        is_batch_end,
+                    ) {
                         break;
                     }
-                    self.last_recorded_completed_count += 1;
+                    if let Some(run) = self.runs.get_mut(&ev_run_id) {
+                        run.last_recorded_completed_count += 1;
+                    }
                 }
             }
             LiveJobEvent::PauseConfirmed { .. } => {
-                let _ = self.record(JournalRecordKind::PauseConfirmed, true);
+                let _ = self.append_to_run(ev_run_id, JournalRecordKind::PauseConfirmed, true);
             }
             LiveJobEvent::Resumed { .. } => {
-                let _ = self.record(JournalRecordKind::Resumed, true);
+                let _ = self.append_to_run(ev_run_id, JournalRecordKind::Resumed, true);
             }
             LiveJobEvent::Completed { total_events, .. } => {
-                let target = (*total_events).min(self.plan_event_ids.len());
+                let ids = self
+                    .runs
+                    .get(&ev_run_id)
+                    .map(|r| {
+                        let target = (*total_events).min(r.plan_event_ids.len());
+                        if r.last_recorded_completed_count < target {
+                            r.plan_event_ids[r.last_recorded_completed_count..target].to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
                 let mut all_ok = true;
-                while self.last_recorded_completed_count < target {
-                    let ev_id = self.plan_event_ids[self.last_recorded_completed_count];
-                    if !self.record(JournalRecordKind::EventConfirmed(ev_id), false) {
+                for ev_id in ids {
+                    if !self.append_to_run(
+                        ev_run_id,
+                        JournalRecordKind::EventConfirmed(ev_id),
+                        false,
+                    ) {
                         all_ok = false;
                         break;
                     }
-                    self.last_recorded_completed_count += 1;
+                    if let Some(run) = self.runs.get_mut(&ev_run_id) {
+                        run.last_recorded_completed_count += 1;
+                    }
                 }
                 if all_ok {
-                    let _ = self.record(JournalRecordKind::JobCompleted, true);
+                    let _ = self.append_to_run(ev_run_id, JournalRecordKind::JobCompleted, true);
                 }
-                self.active = None;
-                self.active_run_id = None;
+                self.runs.remove(&ev_run_id);
+                if self.latest_run_id == Some(ev_run_id) {
+                    self.latest_run_id = self.runs.keys().next_back().copied();
+                }
             }
             LiveJobEvent::Aborted { .. } => {
-                let _ = self.record(JournalRecordKind::Aborted, true);
-                self.active = None;
-                self.active_run_id = None;
+                let _ = self.append_to_run(ev_run_id, JournalRecordKind::Aborted, true);
+                self.runs.remove(&ev_run_id);
+                if self.latest_run_id == Some(ev_run_id) {
+                    self.latest_run_id = self.runs.keys().next_back().copied();
+                }
             }
             LiveJobEvent::Faulted { .. } => {
-                let _ = self.record(JournalRecordKind::ControllerLost, true);
-                self.active = None;
-                self.active_run_id = None;
+                let _ = self.append_to_run(ev_run_id, JournalRecordKind::ControllerLost, true);
+                self.runs.remove(&ev_run_id);
+                if self.latest_run_id == Some(ev_run_id) {
+                    self.latest_run_id = self.runs.keys().next_back().copied();
+                }
             }
         }
     }
@@ -198,12 +260,14 @@ impl LiveJournalState {
 
     #[cfg(test)]
     pub(crate) fn recorded_completed_count(&self) -> usize {
-        self.last_recorded_completed_count
+        self.latest_run_id
+            .and_then(|id| self.runs.get(&id))
+            .map_or(0, |r| r.last_recorded_completed_count)
     }
 
     #[cfg(test)]
     pub(crate) fn active_run_id(&self) -> Option<u64> {
-        self.active_run_id
+        self.latest_run_id
     }
 }
 
@@ -645,11 +709,22 @@ impl LiveManualBridge {
         self.session.renew_continuous_jog_lease(lease_id)
     }
 
-    /// Sets manual work origin XY separately without altering physical position or Z0.
+    /// Sets both manual work origin X and Y together without altering physical position or Z0.
     pub fn set_work_origin_xy(&mut self, x_mm: f64, y_mm: f64) {
         self.work_origin_machine_mm.x = x_mm;
         self.work_origin_machine_mm.y = y_mm;
-        self.machine_state.xy_work_origin_trust = TrustLevel::Trusted;
+        self.machine_state.trust_xy_work_origin();
+    }
+
+    /// Sets strictly ONE horizontal work-origin axis (`Axis::X` or `Axis::Y`), keeping the
+    /// independent trust state of the other axis untouched (`AUD-103`).
+    pub fn set_work_origin_axis(&mut self, axis: Axis, position_mm: f64) {
+        match axis {
+            Axis::X => self.work_origin_machine_mm.x = position_mm,
+            Axis::Y => self.work_origin_machine_mm.y = position_mm,
+            Axis::Z => return,
+        }
+        self.machine_state.trust_work_origin_axis(axis);
     }
 
     /// Starts the `M12.2` two-pass XY machine homing cycle (`IN2` X prox, `IN3` Y prox).
@@ -841,6 +916,7 @@ impl LiveManualBridge {
         let job = LiveDryRunJob {
             run_id,
             source_file: plan.source_file.clone(),
+            plan_sha256: plan.plan_sha256.clone(),
             total_plan_events: plan.events.len(),
             planned_duration_s,
             safe_z_machine_steps,
@@ -864,11 +940,7 @@ impl LiveManualBridge {
             .launch_reserved_dry_run_job(token, job, event_tx)
         {
             if let Ok(mut guard) = self.journal.lock() {
-                if guard.active_run_id == Some(run_id) {
-                    let _ = guard.record(JournalRecordKind::Aborted, true);
-                    guard.active = None;
-                    guard.active_run_id = None;
-                }
+                guard.abort_and_close_run(run_id);
             }
             return Err(DaemonError::Ipc(err.to_string()));
         }
@@ -958,8 +1030,17 @@ impl LiveManualBridge {
     }
 
     /// Overlays live V2xx hardware telemetry (`ST50`) onto a `DaemonSnapshot`.
+    ///
+    /// Strictly matches `tel.job_plan_sha256` against `loaded_plan_sha256` so loading a second
+    /// file B after job A finished starts B cleanly at `0 %` with B's own duration (`AUD-107`),
+    /// while reconnecting to a still-active (`Running`/`Paused`) job A preserves A's progress!
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    pub fn overlay_snapshot(&self, snap: &mut DaemonSnapshot, timeline: Option<&JobTimeline>) {
+    pub fn overlay_snapshot(
+        &self,
+        snap: &mut DaemonSnapshot,
+        timeline: Option<&JobTimeline>,
+        loaded_plan_sha256: Option<&str>,
+    ) {
         let tel = self.session.telemetry();
         let journal_err = self
             .journal
@@ -1044,8 +1125,20 @@ impl LiveManualBridge {
         machine_state.spindle_physically_stopped_known = false;
         snap.machine_state = machine_state;
 
+        let job_applies_to_loaded = live_job_matches_loaded_plan(
+            tel.job_phase,
+            tel.job_plan_sha256.as_deref(),
+            loaded_plan_sha256,
+        );
+
         snap.execution_state.lifecycle = if tel.in4_stop || !tel.connected {
             ExecutionLifecycle::Faulted
+        } else if !job_applies_to_loaded {
+            if loaded_plan_sha256.is_some() {
+                ExecutionLifecycle::Loaded
+            } else {
+                ExecutionLifecycle::Idle
+            }
         } else {
             match tel.job_phase {
                 LiveJobPhase::Running => ExecutionLifecycle::Running,
@@ -1053,12 +1146,22 @@ impl LiveManualBridge {
                 LiveJobPhase::Completed => ExecutionLifecycle::Completed,
                 LiveJobPhase::Aborted => ExecutionLifecycle::Aborted,
                 LiveJobPhase::Faulted => ExecutionLifecycle::Faulted,
-                LiveJobPhase::Idle => ExecutionLifecycle::Idle,
+                LiveJobPhase::Idle => {
+                    if loaded_plan_sha256.is_some() {
+                        ExecutionLifecycle::Loaded
+                    } else {
+                        ExecutionLifecycle::Idle
+                    }
+                }
             }
         };
 
-        let display_events = tel.job_projected_events.max(tel.job_confirmed_events);
-        if tel.job_total_events > 0 {
+        let display_events = if job_applies_to_loaded {
+            tel.job_projected_events.max(tel.job_confirmed_events)
+        } else {
+            0
+        };
+        if job_applies_to_loaded && tel.job_total_events > 0 {
             snap.completed_event_index = display_events;
             snap.execution_state.total_events = tel.job_total_events as u64;
             // `last_confirmed_event` uses STRICTLY physically confirmed ST50 events (NEVER ACK6 projection!).
@@ -1067,37 +1170,45 @@ impl LiveManualBridge {
             } else {
                 None
             };
+        } else {
+            snap.completed_event_index = 0;
+            snap.execution_state.last_confirmed_event = None;
         }
 
-        // Plan-based progress & ETA (NEVER raw line count!).
-        let live_eta = if let Some(tl) = timeline {
-            let pct = if tel.job_phase == LiveJobPhase::Completed {
-                100.0
+        // Plan-based progress & shared `O(1)` ETA (scales cutting segments ONLY, NEVER pauses/rapids!).
+        let live_eta = timeline.map(|tl| {
+            let completed_idx = if !job_applies_to_loaded {
+                None
+            } else if tel.job_phase == LiveJobPhase::Completed {
+                tl.entries.len().checked_sub(1)
             } else if display_events > 0 && !tl.entries.is_empty() {
-                let idx = (display_events - 1).min(tl.entries.len() - 1);
-                tl.entries[idx].cumulative_progress_pct
+                Some((display_events - 1).min(tl.entries.len() - 1))
+            } else {
+                None
+            };
+            let elapsed_s = if job_applies_to_loaded {
+                tel.job_elapsed_active_s
             } else {
                 0.0
             };
-            let done_planned_s = tl.total_planned_s * (pct / 100.0);
-            let rem_planned_s = (tl.total_planned_s - done_planned_s).max(0.0);
-            let ov = f64::from(tel.feed_override_pct.clamp(25, 150)) / 100.0;
-            let rem_adjusted_s = rem_planned_s / ov;
-            Some(RuntimeEtaSnapshot {
-                progress_pct: pct,
-                planned_total_s: tl.total_planned_s,
-                elapsed_active_s: tel.job_elapsed_active_s,
-                paused_s: tel.job_paused_s,
-                remaining_planned_s: rem_planned_s,
-                remaining_adjusted_s: rem_adjusted_s,
-                feed_override_pct: tel.feed_override_pct,
-                calibration_factor: 1.0,
-                current_operation: tel.active_operation.clone(),
-                next_operation: None,
-            })
-        } else {
-            None
-        };
+            let paused_s = if job_applies_to_loaded {
+                tel.job_paused_s
+            } else {
+                0.0
+            };
+            let mut eta = compute_runtime_eta(
+                tl,
+                completed_idx,
+                elapsed_s,
+                paused_s,
+                tel.feed_override_pct,
+                None,
+            );
+            if job_applies_to_loaded && tel.active_operation.is_some() {
+                eta.current_operation.clone_from(&tel.active_operation);
+            }
+            eta
+        });
 
         if let Some(ref mut engine_tel) = snap.engine_telemetry {
             engine_tel.lifecycle = snap.execution_state.lifecycle;
@@ -1383,6 +1494,25 @@ pub fn compile_plan_to_dry_run_steps(
         }
     }
     steps
+}
+
+/// Returns `true` when the live worker's job telemetry belongs to the currently loaded plan
+/// (or when a job is actively `Running`/`Paused`, e.g. UI reconnecting mid-job) (`AUD-107`).
+///
+/// Prevents a newly loaded second file B from inheriting `Completed` / `100 %` from finished job A.
+#[must_use]
+pub fn live_job_matches_loaded_plan(
+    phase: LiveJobPhase,
+    job_plan_sha256: Option<&str>,
+    loaded_plan_sha256: Option<&str>,
+) -> bool {
+    if matches!(phase, LiveJobPhase::Running | LiveJobPhase::Paused) {
+        return true;
+    }
+    matches!(
+        (job_plan_sha256, loaded_plan_sha256),
+        (Some(job_hash), Some(loaded_hash)) if job_hash == loaded_hash
+    )
 }
 
 /// Validates and clamps a requested live motion velocity against the profile ceiling

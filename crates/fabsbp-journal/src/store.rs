@@ -252,7 +252,7 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
                 if let Some(ev) = cp.last_confirmed_event {
                     last_confirmed_event = Some(ev);
                 }
-                last_checkpoint = Some(cp.clone());
+                last_checkpoint = Some((**cp).clone());
             }
             JournalRecordKind::PauseConfirmed => {
                 paused_cleanly = true;

@@ -106,6 +106,7 @@ pub enum LiveDryRunStep {
 pub struct LiveDryRunJob {
     pub run_id: u64,
     pub source_file: String,
+    pub plan_sha256: String,
     pub total_plan_events: usize,
     pub planned_duration_s: f64,
     pub safe_z_machine_steps: i32,
@@ -1054,6 +1055,7 @@ pub(crate) fn execute_dry_run_job(
         guard.moving = true;
         guard.continuous_axis = None;
         guard.job_run_id = Some(job.run_id);
+        guard.job_plan_sha256 = Some(job.plan_sha256.clone());
         guard.job_phase = LiveJobPhase::Running;
         guard.job_projected_events = 0;
         guard.job_confirmed_events = 0;

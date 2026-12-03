@@ -145,6 +145,8 @@ export interface DaemonSnapshotDto {
   machine_state: {
     homed_axes: Record<string, unknown>;
     xy_work_origin_trust: unknown;
+    x_work_origin_trust?: unknown;
+    y_work_origin_trust?: unknown;
     z_reference_trust: unknown;
     z_reference_surface: 'stock_top' | 'spoilboard' | null;
     tool_confirmed: boolean;

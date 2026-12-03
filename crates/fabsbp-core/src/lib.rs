@@ -184,11 +184,14 @@ impl Default for ControllerState {
 }
 
 /// Physical trust status of a machine coordinate or reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustLevel {
+    #[default]
     Unknown,
     Trusted,
-    Invalidated { reason: String },
+    Invalidated {
+        reason: String,
+    },
 }
 
 /// Method used to establish the vertical Z reference.
@@ -214,7 +217,14 @@ pub enum ZEstablishmentMethod {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineState {
     pub homed_axes: BTreeMap<Axis, TrustLevel>,
+    /// Combined XY work-origin trust (`Trusted` strictly when BOTH `x_work_origin_trust` and `y_work_origin_trust` are `Trusted`).
     pub xy_work_origin_trust: TrustLevel,
+    /// Per-axis X work-origin trust (`AUD-103`).
+    #[serde(default)]
+    pub x_work_origin_trust: TrustLevel,
+    /// Per-axis Y work-origin trust (`AUD-103`).
+    #[serde(default)]
+    pub y_work_origin_trust: TrustLevel,
     pub z_reference_trust: TrustLevel,
     pub z_reference_surface: Option<ZReferenceSurface>,
     pub z_establishment_method: Option<ZEstablishmentMethod>,
@@ -222,6 +232,38 @@ pub struct MachineState {
     pub fixture_confirmed: bool,
     pub spindle_physically_stopped_known: bool,
     pub estop_active: Option<bool>,
+}
+
+impl MachineState {
+    /// Synchronizes combined `xy_work_origin_trust` from independent X and Y origin trusts (`AUD-103`).
+    pub fn sync_xy_work_origin_trust(&mut self) {
+        self.xy_work_origin_trust = match (&self.x_work_origin_trust, &self.y_work_origin_trust) {
+            (TrustLevel::Trusted, TrustLevel::Trusted) => TrustLevel::Trusted,
+            (TrustLevel::Invalidated { reason }, _) | (_, TrustLevel::Invalidated { reason }) => {
+                TrustLevel::Invalidated {
+                    reason: reason.clone(),
+                }
+            }
+            _ => TrustLevel::Unknown,
+        };
+    }
+
+    /// Marks both X and Y work origins as `Trusted` together.
+    pub fn trust_xy_work_origin(&mut self) {
+        self.x_work_origin_trust = TrustLevel::Trusted;
+        self.y_work_origin_trust = TrustLevel::Trusted;
+        self.xy_work_origin_trust = TrustLevel::Trusted;
+    }
+
+    /// Marks strictly one horizontal work-origin axis (`X` or `Y`) as `Trusted`, preserving the other (`AUD-103`).
+    pub fn trust_work_origin_axis(&mut self, axis: Axis) {
+        match axis {
+            Axis::X => self.x_work_origin_trust = TrustLevel::Trusted,
+            Axis::Y => self.y_work_origin_trust = TrustLevel::Trusted,
+            Axis::Z => {}
+        }
+        self.sync_xy_work_origin_trust();
+    }
 }
 
 impl Default for MachineState {
@@ -233,6 +275,8 @@ impl Default for MachineState {
         Self {
             homed_axes,
             xy_work_origin_trust: TrustLevel::Unknown,
+            x_work_origin_trust: TrustLevel::Unknown,
+            y_work_origin_trust: TrustLevel::Unknown,
             z_reference_trust: TrustLevel::Unknown,
             z_reference_surface: None,
             z_establishment_method: None,

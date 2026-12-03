@@ -246,28 +246,28 @@ pub fn apply_invalidation(machine: &mut MachineState, event: TrustInvalidationEv
             machine.tool_confirmed = false;
         }
         TrustInvalidationEvent::ProfileRevisionChanged => {
-            machine.xy_work_origin_trust = TrustLevel::Invalidated {
+            let inv = TrustLevel::Invalidated {
                 reason: reason.to_string(),
             };
-            machine.z_reference_trust = TrustLevel::Invalidated {
-                reason: reason.to_string(),
-            };
+            machine.x_work_origin_trust = inv.clone();
+            machine.y_work_origin_trust = inv.clone();
+            machine.xy_work_origin_trust = inv.clone();
+            machine.z_reference_trust = inv;
         }
         TrustInvalidationEvent::UsbDisconnect
         | TrustInvalidationEvent::EmergencyStop
         | TrustInvalidationEvent::PowerLoss
         | TrustInvalidationEvent::UncontrolledMotion => {
+            let inv = TrustLevel::Invalidated {
+                reason: reason.to_string(),
+            };
             for trust in machine.homed_axes.values_mut() {
-                *trust = TrustLevel::Invalidated {
-                    reason: reason.to_string(),
-                };
+                *trust = inv.clone();
             }
-            machine.xy_work_origin_trust = TrustLevel::Invalidated {
-                reason: reason.to_string(),
-            };
-            machine.z_reference_trust = TrustLevel::Invalidated {
-                reason: reason.to_string(),
-            };
+            machine.x_work_origin_trust = inv.clone();
+            machine.y_work_origin_trust = inv.clone();
+            machine.xy_work_origin_trust = inv.clone();
+            machine.z_reference_trust = inv;
             machine.spindle_physically_stopped_known = false;
             if event == TrustInvalidationEvent::EmergencyStop {
                 machine.estop_active = Some(true);
