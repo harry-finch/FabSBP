@@ -1174,4 +1174,47 @@ mod tests {
         assert!((full_b.min.y - 10.0).abs() < 1e-6);
         assert!((full_b.max.y - 30.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn runtime_eta_prefix_sums_match_direct_suffix_summation_at_every_step() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        let raw = std::fs::read_to_string(&path).expect("fixture readable");
+        let plan = compile_sbp("01-contour-metrique.sbp", &raw).expect("compiles");
+        let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+
+        let override_pct = 70_u16;
+        let cal = 1.15_f64;
+
+        for completed in [None]
+            .into_iter()
+            .chain((0..timeline.entries.len()).map(Some))
+        {
+            let eta = compute_runtime_eta(&timeline, completed, 1.0, 0.0, override_pct, Some(cal));
+            let next_idx = completed.map_or(0, |idx| idx + 1);
+            let mut expected_planned = 0.0_f64;
+            let mut expected_adj = 0.0_f64;
+            for entry in timeline.entries.iter().skip(next_idx) {
+                expected_planned += entry.planned_duration_s;
+                expected_adj += match entry.class {
+                    TimelineSegmentClass::CuttingMove => {
+                        entry.planned_duration_s * (100.0 / f64::from(override_pct)) * cal
+                    }
+                    TimelineSegmentClass::RapidMove => entry.planned_duration_s * cal,
+                    TimelineSegmentClass::DwellOrSpindle
+                    | TimelineSegmentClass::ModalOrMetadata => entry.planned_duration_s,
+                };
+            }
+            assert!(
+                (eta.remaining_planned_s - expected_planned).abs() < 1e-9,
+                "remaining_planned_s mismatch at {completed:?}: {} vs {expected_planned}",
+                eta.remaining_planned_s
+            );
+            assert!(
+                (eta.remaining_adjusted_s - expected_adj).abs() < 1e-9,
+                "remaining_adjusted_s mismatch at {completed:?}: {} vs {expected_adj}",
+                eta.remaining_adjusted_s
+            );
+        }
+    }
 }

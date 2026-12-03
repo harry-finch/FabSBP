@@ -14,9 +14,12 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Maximum concurrent local IPC client connections served simultaneously (`INT-AUDIT-02.4`).
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 8;
 
 /// Maximum NDJSON request line accepted by the daemon (`1 MiB`, `AUD-013`).
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
@@ -199,12 +202,51 @@ pub fn serve_unix_socket<T: ControllerTransport + Send + 'static>(
         .set_nonblocking(true)
         .map_err(|e| DaemonError::Ipc(format!("socket non-bloquant : {e}")))?;
 
-    tracing::info!(path = %socket_path.display(), "fabsbp-daemon IPC Unix prêt (mode 0600)");
+    tracing::info!(path = %socket_path.display(), "fabsbp-daemon IPC Unix prêt (mode 0600, v{IPC_PROTOCOL_VERSION})");
+
+    let stop_registry = daemon
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .live_stop_registry();
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     while !stop_flag.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                handle_client_stream(stream, daemon, stop_flag);
+                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    let mut stream = stream;
+                    let err_resp = DaemonResponse::Error {
+                        code: "SERVER_BUSY".to_owned(),
+                        message: "trop de connexions IPC simultanées".to_owned(),
+                    };
+                    if let Ok(mut encoded) = serde_json::to_string(&err_resp) {
+                        encoded.push('\n');
+                        let _ = stream.write_all(encoded.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    continue;
+                }
+                let daemon_ref = Arc::clone(daemon);
+                let stop_ref = Arc::clone(stop_flag);
+                let reg_ref = Arc::clone(&stop_registry);
+                let clients_ref = Arc::clone(&active_clients);
+                let spawned = std::thread::Builder::new()
+                    .name("fabsbp-ipc-client".to_owned())
+                    .spawn(move || {
+                        struct ClientSlotGuard(Arc<AtomicUsize>);
+                        impl Drop for ClientSlotGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = ClientSlotGuard(clients_ref);
+                        handle_client_stream(stream, &daemon_ref, &stop_ref, &reg_ref);
+                    });
+                if spawned.is_err() {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -224,6 +266,7 @@ fn handle_client_stream<T: ControllerTransport>(
     stream: UnixStream,
     daemon: &Arc<Mutex<MachineDaemon<T>>>,
     stop_flag: &Arc<AtomicBool>,
+    stop_registry: &Arc<Mutex<Option<fabsbp_protocol::live_manual::LiveStopHandle>>>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -258,6 +301,20 @@ fn handle_client_stream<T: ControllerTransport>(
 
         let response = match serde_json::from_str::<DaemonRequestEnvelope>(trimmed) {
             Ok(envelope) => {
+                // Fast-path lock-free Stop BEFORE waiting for the daemon mutex (`INT-AUDIT-02.4`):
+                // guarantees a slow `.sbp` import or busy client NEVER delays Stop/Abort!
+                if envelope.protocol_version == IPC_PROTOCOL_VERSION
+                    && matches!(
+                        envelope.payload,
+                        DaemonRequest::LiveStopMotion | DaemonRequest::SimAbortJob
+                    )
+                {
+                    if let Ok(reg) = stop_registry.lock() {
+                        if let Some(ref handle) = *reg {
+                            handle.trigger_stop();
+                        }
+                    }
+                }
                 let mut guard = daemon
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -265,6 +322,12 @@ fn handle_client_stream<T: ControllerTransport>(
                     && guard.is_idle_for_shutdown();
                 let resp = match guard.handle_request(&envelope) {
                     Ok(ok) => ok,
+                    Err(err @ DaemonError::UnsupportedProtocolVersion { .. }) => {
+                        DaemonResponse::Error {
+                            code: "UNSUPPORTED_PROTOCOL_VERSION".to_owned(),
+                            message: err.to_string(),
+                        }
+                    }
                     Err(err) => DaemonResponse::Error {
                         code: "DAEMON_ERROR".to_owned(),
                         message: err.to_string(),

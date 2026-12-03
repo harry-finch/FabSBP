@@ -35,7 +35,7 @@
   const daemonStatusLabel = $derived.by(() => {
     if (!daemon.isTauri) return 'Navigateur (maquette)';
     if (daemon.linkState === 'connected' && daemon.daemonPid !== null) {
-      return `Démon #${daemon.daemonPid} · IPC v${daemon.snapshot?.protocol_version ?? 1}`;
+      return `Démon #${daemon.daemonPid} · IPC v${daemon.snapshot?.protocol_version ?? 2}`;
     }
     if (daemon.linkState === 'connecting') return 'Connexion démon…';
     return 'Démon hors ligne';

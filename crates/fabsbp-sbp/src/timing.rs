@@ -59,6 +59,12 @@ pub struct TimelineEntry {
     pub distance_mm: f64,
     pub planned_duration_s: f64,
     pub cumulative_s: f64,
+    #[serde(default)]
+    pub cumulative_cutting_s: f64,
+    #[serde(default)]
+    pub cumulative_rapid_s: f64,
+    #[serde(default)]
+    pub cumulative_dwell_s: f64,
     pub cumulative_progress_pct: f64,
 }
 
@@ -106,6 +112,9 @@ pub fn estimate_plan_timeline(plan: &ExecutionPlan, assumptions: TimingAssumptio
             distance_mm,
             planned_duration_s: duration_s,
             cumulative_s: cursor.total_planned_s,
+            cumulative_cutting_s: cursor.total_cutting_s,
+            cumulative_rapid_s: cursor.total_rapid_s,
+            cumulative_dwell_s: cursor.total_dwell_s,
             cumulative_progress_pct: 0.0,
         });
     }
@@ -365,9 +374,8 @@ pub fn compute_runtime_eta(
     let calibration_factor = empirical_calibration.unwrap_or(1.0).clamp(0.5, 2.0);
 
     let next_idx = completed_event_index.map_or(0, |idx| idx + 1);
-    let completed_planned_s = completed_event_index
-        .and_then(|idx| timeline.entries.get(idx))
-        .map_or(0.0, |entry| entry.cumulative_s);
+    let completed_entry = completed_event_index.and_then(|idx| timeline.entries.get(idx));
+    let completed_planned_s = completed_entry.map_or(0.0, |entry| entry.cumulative_s);
 
     let progress_pct = if timeline.total_planned_s > 0.0 {
         ((completed_planned_s / timeline.total_planned_s) * 100.0).clamp(0.0, 100.0)
@@ -375,21 +383,23 @@ pub fn compute_runtime_eta(
         0.0
     };
 
-    let mut remaining_planned_s = 0.0_f64;
-    let mut remaining_adjusted_s = 0.0_f64;
-    for entry in timeline.entries.iter().skip(next_idx) {
-        remaining_planned_s += entry.planned_duration_s;
-        let scaled = match entry.class {
-            TimelineSegmentClass::CuttingMove => {
-                entry.planned_duration_s * (100.0 / clamped_override) * calibration_factor
-            }
-            TimelineSegmentClass::RapidMove => entry.planned_duration_s * calibration_factor,
-            TimelineSegmentClass::DwellOrSpindle | TimelineSegmentClass::ModalOrMetadata => {
-                entry.planned_duration_s
-            }
-        };
-        remaining_adjusted_s += scaled;
-    }
+    // True `O(1)` remaining-time calculation via per-category prefix sums (`INT-AUDIT-02.4`):
+    // zero suffix traversal per event, making full simulation strictly `O(N)`.
+    let (done_cut_s, done_rapid_s, done_dwell_s) = match completed_entry {
+        Some(e) => (
+            e.cumulative_cutting_s,
+            e.cumulative_rapid_s,
+            e.cumulative_dwell_s,
+        ),
+        None => (0.0, 0.0, 0.0),
+    };
+    let rem_cut_s = (timeline.total_cutting_s - done_cut_s).max(0.0);
+    let rem_rapid_s = (timeline.total_rapid_s - done_rapid_s).max(0.0);
+    let rem_dwell_s = (timeline.total_dwell_s - done_dwell_s).max(0.0);
+    let remaining_planned_s = (timeline.total_planned_s - completed_planned_s).max(0.0);
+    let remaining_adjusted_s = rem_cut_s * (100.0 / clamped_override) * calibration_factor
+        + rem_rapid_s * calibration_factor
+        + rem_dwell_s;
 
     let current_operation = timeline.entries.get(next_idx).map(|e| e.label.clone());
     let next_operation = timeline.entries.get(next_idx + 1).map(|e| e.label.clone());

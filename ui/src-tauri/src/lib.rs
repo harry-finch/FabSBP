@@ -84,24 +84,47 @@ fn find_daemon_binary() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
-    use fabsbp_daemon::ipc_unix::{ping_unix_daemon, probe_unix_socket, UnixSocketProbe};
+fn check_existing_daemon_ping(socket_path: &Path) -> Result<bool, String> {
+    match fabsbp_daemon::ipc_unix::ping_unix_daemon(socket_path) {
+        Ok(DaemonResponse::Pong {
+            protocol_version, ..
+        }) if protocol_version == IPC_PROTOCOL_VERSION => Ok(true),
+        Ok(DaemonResponse::Pong {
+            protocol_version, ..
+        }) => Err(format!(
+            "démon fabsbp-daemon déjà actif avec protocole IPC v{protocol_version} (interface bureau en v{IPC_PROTOCOL_VERSION}) — terminez la tâche en cours puis redémarrez le démon"
+        )),
+        Ok(DaemonResponse::Error { code, message })
+            if code == "UNSUPPORTED_PROTOCOL_VERSION" =>
+        {
+            Err(format!(
+                "incompatibilité de version IPC avec le démon actif ({message}) — terminez la tâche en cours puis redémarrez le démon"
+            ))
+        }
+        Ok(_) | Err(_) => Ok(false),
+    }
+}
 
-    if ping_unix_daemon(socket_path).is_ok() {
+#[cfg(unix)]
+fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
+    use fabsbp_daemon::ipc_unix::{probe_unix_socket, UnixSocketProbe};
+
+    if check_existing_daemon_ping(socket_path)? {
         return Ok(());
     }
 
     match probe_unix_socket(socket_path) {
         UnixSocketProbe::Active => {
-            // Daemon is already listening and momentarily busy; never spawn a duplicate daemon.
+            // Daemon is already listening and momentarily busy; never spawn a duplicate daemon
+            // and never kill an active daemon automatically (`INT-AUDIT-02.4`).
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(100));
-                if ping_unix_daemon(socket_path).is_ok() {
+                if check_existing_daemon_ping(socket_path)? {
                     return Ok(());
                 }
             }
             return Err(format!(
-                "fabsbp-daemon écoute déjà sur {} mais ne répond pas au ping après 2 s",
+                "fabsbp-daemon écoute déjà sur {} mais ne répond pas au ping v{IPC_PROTOCOL_VERSION} après 2 s",
                 socket_path.display()
             ));
         }
@@ -123,7 +146,7 @@ fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("impossible de lancer {} : {e}", bin.display()))?;
 
     for _ in 0..40 {
-        if ping_unix_daemon(socket_path).is_ok() {
+        if check_existing_daemon_ping(socket_path)? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));

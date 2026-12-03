@@ -17,9 +17,9 @@ use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
 use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobEvent, LiveJobPhase};
 use fabsbp_protocol::live_manual::{
-    HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, LiveV2xxTelemetry,
-    ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S,
-    MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
+    HomeXyConfig, LiveManualV2xxTransport, LiveStopHandle, LiveV2xxManualSession,
+    LiveV2xxTelemetry, ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S,
+    MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
@@ -342,6 +342,12 @@ impl LiveManualBridge {
         if let Ok(mut guard) = self.journal.lock() {
             let _ = guard.record(kind, sync_data);
         }
+    }
+
+    /// Returns a lock-free stop handle that can fire `Stop` immediately without acquiring the daemon mutex.
+    #[must_use]
+    pub fn stop_handle(&self) -> LiveStopHandle {
+        self.session.stop_handle()
     }
 
     /// Immediately triggers a lock-free controlled deceleration stop (`0x78`).

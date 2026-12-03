@@ -431,6 +431,34 @@ impl Drop for ReservedJobToken<'_> {
     }
 }
 
+/// Lock-free, cloneable stop trigger extracted from [`LiveV2xxManualSession`] (`INT-AUDIT-02.4`).
+///
+/// Allows the IPC server to fire `0x78` / second-Stop / arbitration cancellation / lease revocation
+/// IMMEDIATELY without waiting for the `MachineDaemon` mutex during a slow `.sbp` import.
+#[derive(Clone)]
+pub struct LiveStopHandle {
+    stop_flag: Arc<AtomicBool>,
+    abort_retract_stop_flag: Arc<AtomicBool>,
+    arbitration: Arc<Mutex<WorkerArbitration>>,
+    jog_lease: Arc<Mutex<JogLeaseState>>,
+}
+
+impl LiveStopHandle {
+    /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping).
+    pub fn trigger_stop(&self) {
+        let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
+        if already_stopping {
+            self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut arb) = self.arbitration.lock() {
+            arb.cancel_active();
+        }
+        if let Ok(mut lease) = self.jog_lease.lock() {
+            lease.revoke(None);
+        }
+    }
+}
+
 /// Persistent handle to a live V2xx controller running at `LEVEL 5` (or `LEVEL 6` dry-run).
 pub struct LiveV2xxManualSession {
     tx: Sender<WorkerCommand>,
@@ -594,6 +622,17 @@ impl LiveV2xxManualSession {
         self.jog_lease
             .lock()
             .is_ok_and(|mut g| g.renew(lease_id, Instant::now(), CONTINUOUS_JOG_LEASE_TTL))
+    }
+
+    /// Returns a cloneable lock-free handle capable of firing immediate stop from outside the daemon mutex.
+    #[must_use]
+    pub fn stop_handle(&self) -> LiveStopHandle {
+        LiveStopHandle {
+            stop_flag: Arc::clone(&self.stop_flag),
+            abort_retract_stop_flag: Arc::clone(&self.abort_retract_stop_flag),
+            arbitration: Arc::clone(&self.arbitration),
+            jog_lease: Arc::clone(&self.jog_lease),
+        }
     }
 
     /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`).

@@ -31,7 +31,7 @@ use fabsbp_protocol::live_readonly::{list_shopbot_usb_devices, ShopBotUsbRole};
 use fabsbp_protocol::{ControllerTransport, OfflineNullTransport};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -39,7 +39,10 @@ use thiserror::Error;
 const USB_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Current version of the local NDJSON IPC contract (`ADR-0001`).
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+///
+/// Bumped to `v2` in `INT-AUDIT-02.4` following the `DaemonSnapshot` schema evolution
+/// (`position_provenance`, `active_profile_is_fallback`, private `JogLeaseStarted`).
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Errors returned by daemon request handling.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -264,6 +267,8 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     heartbeat_count: u64,
     sim: SimSession,
     live: Option<LiveManualBridge>,
+    /// Lock-free stop registry shared with the IPC server so `Stop` never waits behind a slow import (`INT-AUDIT-02.4`).
+    live_stop_registry: Arc<Mutex<Option<fabsbp_protocol::live_manual::LiveStopHandle>>>,
     usb_presence_cache: Mutex<Option<(Instant, bool, bool)>>,
     profile_placeholder_cache: Mutex<Option<(String, u32, usize)>>,
 }
@@ -293,6 +298,7 @@ impl MachineDaemon<OfflineNullTransport> {
             heartbeat_count: 0,
             sim: SimSession::with_profiles_dir(profiles_dir),
             live: None,
+            live_stop_registry: Arc::new(Mutex::new(None)),
             usb_presence_cache: Mutex::new(None),
             profile_placeholder_cache: Mutex::new(None),
         }
@@ -311,9 +317,18 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             heartbeat_count: 0,
             sim: SimSession::new(),
             live: None,
+            live_stop_registry: Arc::new(Mutex::new(None)),
             usb_presence_cache: Mutex::new(None),
             profile_placeholder_cache: Mutex::new(None),
         }
+    }
+
+    /// Returns the shared immediate-stop registry for the IPC server fast-path.
+    #[must_use]
+    pub fn live_stop_registry(
+        &self,
+    ) -> Arc<Mutex<Option<fabsbp_protocol::live_manual::LiveStopHandle>>> {
+        Arc::clone(&self.live_stop_registry)
     }
 
     /// Returns the currently granted hardware authority level.
@@ -520,11 +535,17 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 }
                 if self.live.is_none() {
                     let bridge = LiveManualBridge::connect()?;
+                    if let Ok(mut reg) = self.live_stop_registry.lock() {
+                        *reg = Some(bridge.stop_handle());
+                    }
                     self.live = Some(bridge);
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveDisconnect => {
+                if let Ok(mut reg) = self.live_stop_registry.lock() {
+                    *reg = None;
+                }
                 if let Some(live) = self.live.take() {
                     live.stop_motion();
                     drop(live);
@@ -2491,5 +2512,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_v2_returns_explicit_protocol_mismatch_and_handles_concurrent_clients() {
+        use crate::ipc_unix::{send_unix_request, serve_unix_socket};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sock = std::env::temp_dir().join(format!("fabsbp-aud024-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let daemon = Arc::new(Mutex::new(MachineDaemon::new_offline()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_sock = sock.clone();
+        let server_daemon = Arc::clone(&daemon);
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_unix_socket(&server_sock, &server_daemon, &server_stop);
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // 1. Open a slow/idle client connection and keep it open without sending a newline.
+        let _idle_client = UnixStream::connect(&sock).expect("connect idle client");
+
+        // 2. While client 1 holds its connection open, client 2 gets an immediate Pong (concurrent!).
+        let pong = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::Ping,
+            },
+        )
+        .expect("concurrent ping must succeed");
+        assert!(matches!(
+            pong,
+            DaemonResponse::Pong {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                ..
+            }
+        ));
+
+        // 3. A legacy v1 client receives an explicit UNSUPPORTED_PROTOCOL_VERSION error code.
+        let old_resp = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: 1,
+                request_id: 2,
+                payload: DaemonRequest::Ping,
+            },
+        )
+        .expect("v1 request returns structured error");
+        assert!(matches!(
+            old_resp,
+            DaemonResponse::Error { ref code, .. } if code == "UNSUPPORTED_PROTOCOL_VERSION"
+        ));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock);
     }
 }

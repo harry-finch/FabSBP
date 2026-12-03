@@ -144,26 +144,31 @@ impl SimSession {
 
     /// Compiles and loads an `.sbp` file from disk into `SimulationEngine` + preview cache.
     pub fn load_sbp_file(&mut self, path_str: &str) -> Result<JobPreviewDto, DaemonError> {
+        use std::io::Read;
+
         /// Maximum `.sbp` source file size accepted by the daemon (`16 MiB`, `AUD-013`).
         const MAX_SBP_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
         let path = Path::new(path_str);
-        let meta = std::fs::metadata(path).map_err(|e| {
-            DaemonError::Ipc(format!(
-                "lecture métadonnées fichier .sbp impossible ({path_str}) : {e}"
-            ))
-        })?;
-        if meta.len() > MAX_SBP_FILE_BYTES {
-            return Err(DaemonError::Ipc(format!(
-                "fichier .sbp trop volumineux ({} octets, limite {MAX_SBP_FILE_BYTES} octets)",
-                meta.len()
-            )));
-        }
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        // Bound the read strictly on the ALREADY-OPEN file handle (no TOCTOU metadata/read gap).
+        let file = std::fs::File::open(path).map_err(|e| {
             DaemonError::Ipc(format!(
                 "lecture fichier .sbp impossible ({path_str}) : {e}"
             ))
         })?;
+        let mut raw = String::new();
+        file.take(MAX_SBP_FILE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| {
+                DaemonError::Ipc(format!(
+                    "lecture fichier .sbp impossible ({path_str}) : {e}"
+                ))
+            })?;
+        if (raw.len() as u64) > MAX_SBP_FILE_BYTES {
+            return Err(DaemonError::Ipc(format!(
+                "fichier .sbp trop volumineux (> {MAX_SBP_FILE_BYTES} octets)"
+            )));
+        }
         let display_name = path
             .file_name()
             .and_then(|n| n.to_str())
