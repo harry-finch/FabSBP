@@ -1,0 +1,22 @@
+' FabSBP M2 — Fichier OpenSBP temoin pour capture passive EN L'AIR (broche OFF)
+' ATTENTION : Faire Zero X, Zero Y, Zero Z EN L'AIR (zone degagee >= 80 mm partout),
+' broche coupee (OFF) et sans fraise avant de lancer ce fichier sous SB3.
+' Empreinte de mouvement : X=[0, 40] mm, Y=[0, 40] mm, Z=[10, 20] mm (aucun mouvement Z <= 0).
+' Aucune commande de sortie (SO) ni de broche (TR).
+
+SA
+VD, , , 1
+MS, 15, 5
+JS, 25, 10
+JZ, 20
+J2, 0, 0
+MZ, 10
+M2, 40, 0
+M2, 40, 40
+M2, 0, 40
+M2, 0, 0
+CG, , 40, 0, 20, 0, T, 1
+PAUSE 2
+M2, 0, 0
+JZ, 20
+END

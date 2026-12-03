@@ -46,6 +46,12 @@
   let linePlanned: THREE.LineSegments | null = null;
   let lineRapid: THREE.LineSegments | null = null;
   let lineOob: THREE.LineSegments | null = null;
+  let lastGeometryKey = '';
+  let lastFramedFile = '';
+  let dispToolX = Number.NaN;
+  let dispToolY = Number.NaN;
+  let dispToolZ = Number.NaN;
+  let lastAnimMs = 0;
 
   function themeColors(dark: boolean) {
     return dark
@@ -218,6 +224,11 @@
       new THREE.BufferGeometry(),
       new THREE.LineBasicMaterial({ color: c.oob }),
     );
+    lineDone.frustumCulled = false;
+    linePlanned.frustumCulled = false;
+    lineRapid.frustumCulled = false;
+    lineOob.frustumCulled = false;
+    toolGroup.frustumCulled = false;
     targetScene.add(lineRapid);
     targetScene.add(linePlanned);
     targetScene.add(lineDone);
@@ -230,22 +241,64 @@
     const geo = new THREE.BufferGeometry();
     if (coords.length > 0) {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
+      geo.computeBoundingSphere();
+      obj.visible = true;
+    } else {
+      obj.visible = false;
     }
     obj.geometry = geo;
   }
 
-  function syncSceneData() {
+  function syncToolPose(nowMs = performance.now()) {
+    const zOff = currentZWorkOffset();
+    if (workOriginGroup) {
+      workOriginGroup.position.set(mock.originOffsetX, mock.originOffsetY, zOff);
+    }
+    if (toolGroup && toolSolidMesh && toolWireMesh) {
+      const targetX = mock.machineX;
+      const targetY = mock.machineY;
+      const targetZ = Math.max(-40, zOff + mock.workZ);
+      const dt = lastAnimMs > 0 ? Math.min(0.1, Math.max(0.001, (nowMs - lastAnimMs) / 1000)) : 0.016;
+      lastAnimMs = nowMs;
+
+      if (!Number.isFinite(dispToolX) || Math.hypot(targetX - dispToolX, targetY - dispToolY, targetZ - dispToolZ) > 80) {
+        dispToolX = targetX;
+        dispToolY = targetY;
+        dispToolZ = targetZ;
+      } else {
+        const alpha = 1 - Math.exp(-16 * dt);
+        dispToolX += (targetX - dispToolX) * alpha;
+        dispToolY += (targetY - dispToolY) * alpha;
+        dispToolZ += (targetZ - dispToolZ) * alpha;
+      }
+
+      toolGroup.position.set(dispToolX, dispToolY, dispToolZ);
+      const measured = mock.telemetryMode === 'measured';
+      toolSolidMesh.visible = measured;
+      toolWireMesh.visible = !measured;
+    }
+  }
+
+  function syncSceneData(force = false) {
     if (!scene) return;
+    syncToolPose();
+
     const ox = mock.originOffsetX;
     const oy = mock.originOffsetY;
     const zOff = currentZWorkOffset();
     const preview = mock.livePreview;
     const job = mock.loadedJob;
     const doneIdx = mock.completedEventIndex;
+    const fileKey = preview?.source_file ?? job?.name ?? 'none';
+    const geomKey = `${fileKey}|${preview?.segments.length ?? 0}|${ox.toFixed(2)}|${oy.toFixed(2)}|${zOff.toFixed(2)}|${doneIdx}|${showStock ? 1 : 0}|${showRapids ? 1 : 0}`;
+    if (!force && geomKey === lastGeometryKey) {
+      return;
+    }
+    lastGeometryKey = geomKey;
 
-    // Position marqueur W0
-    if (workOriginGroup) {
-      workOriginGroup.position.set(ox, oy, zOff);
+    if (fileKey !== lastFramedFile && camera && controls) {
+      lastFramedFile = fileKey;
+      setCameraPreset(activePreset);
     }
 
     // Volume du brut + plan SafeZ
@@ -273,14 +326,6 @@
         safeZLoop.scale.set(sx, sy, 1);
         safeZLoop.position.set(minX, minY, safeZHeight);
       }
-    }
-
-    // Cône outil 3D temps réel (mesuré = plein, estimé = filaire)
-    if (toolGroup && toolSolidMesh && toolWireMesh) {
-      toolGroup.position.set(mock.machineX, mock.machineY, Math.max(-40, zOff + mock.workZ));
-      const measured = mock.telemetryMode === 'measured';
-      toolSolidMesh.visible = measured;
-      toolWireMesh.visible = !measured;
     }
 
     // Reconstruction des 4 buffers GPU de trajectoire
@@ -421,6 +466,7 @@
       renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(width, height);
+      renderer.domElement.style.display = 'block';
       container.appendChild(renderer.domElement);
 
       controls = new OrbitControls(camera, renderer.domElement);
@@ -430,7 +476,8 @@
       controls.minDistance = 60;
 
       buildBedAndAxes(scene, dark);
-      syncSceneData();
+      lastFramedFile = mock.livePreview?.source_file ?? mock.loadedJob?.name ?? 'none';
+      syncSceneData(true);
       setCameraPreset('iso');
 
       const ro = new ResizeObserver(() => {
@@ -443,14 +490,16 @@
       });
       ro.observe(container);
 
-      const animate = () => {
+      const animate = (nowMs: number) => {
         rafId = requestAnimationFrame(animate);
+        syncToolPose(nowMs);
+        syncSceneData(false);
         controls?.update();
         if (renderer && scene && camera) {
           renderer.render(scene, camera);
         }
       };
-      animate();
+      rafId = requestAnimationFrame(animate);
 
       return () => {
         cancelAnimationFrame(rafId);

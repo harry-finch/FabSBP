@@ -109,6 +109,8 @@ export interface DaemonSnapshotDto {
   authority: string;
   transport_name: string;
   live_mode: boolean;
+  live_dry_run_unlocked: boolean;
+  live_inhibited_outputs: number;
   live_moving: boolean;
   live_last_error: string | null;
   live_active_operation: string | null;
@@ -212,7 +214,7 @@ class DaemonClientStore {
       void this.refresh(false);
     }, 1500);
 
-    // Smoothly advance simulated M8 execution when Running, OR poll live V2xx ST50 at ~5 Hz when connected.
+    // Smoothly advance simulated M8 execution when Running, OR poll live V2xx ST50 at ~12 Hz when connected.
     this.stepTimer = setInterval(() => {
       if (this.snapshot?.live_mode) {
         if (!this.stepInFlight) {
@@ -226,7 +228,7 @@ class DaemonClientStore {
       if (this.snapshot?.execution_state.lifecycle === 'Running' && !this.stepInFlight) {
         void this.tickSimulationStep();
       }
-    }, 200);
+    }, 80);
 
     return () => {
       if (this.pollTimer !== null) {
@@ -339,6 +341,10 @@ class DaemonClientStore {
 
   async disconnectLive(): Promise<DaemonSnapshotDto> {
     return await this.sendAction({ kind: 'live_disconnect' });
+  }
+
+  async setLiveDryRunUnlocked(unlocked: boolean): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'live_set_dry_run_unlocked', unlocked });
   }
 
   async startLiveContinuousJog(axis: 'x' | 'y' | 'z', dir: 1 | -1, speedMmS?: number): Promise<DaemonSnapshotDto> {

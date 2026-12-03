@@ -666,6 +666,11 @@ impl SimulationEngine {
         self.timeline.as_ref()
     }
 
+    /// Returns the active compiled `ExecutionPlan` if a job is loaded.
+    pub fn plan(&self) -> Option<&ExecutionPlan> {
+        self.plan.as_ref()
+    }
+
     /// Returns the deterministic engine simulation clock in milliseconds.
     #[must_use]
     pub const fn clock_ms(&self) -> u64 {

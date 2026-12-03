@@ -12,6 +12,7 @@
 //!   all finite moves cross-check exact `±0` step fidelity via `decode_step_stream`.
 
 use crate::live_constrained_motion::ConstrainedAxis;
+use crate::live_dry_run::{execute_dry_run_job, DryRunControls, LiveDryRunJob, LiveJobPhase};
 use crate::live_readonly::{
     find_unique_device, sanitize_ascii, Cp210xReadOnlyLink, DiscoveredShopBotUsb, ShopBotUsbRole,
     SleepInhibitor, IO_TIMEOUT,
@@ -27,7 +28,7 @@ use crate::v2xx::{
 use crate::{ensure_authority, ControllerTransport, ProtocolError};
 use fabsbp_core::{HardwareAuthorityLevel, Point3Mm};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -85,6 +86,16 @@ pub struct LiveV2xxTelemetry {
     pub z_probe_completed: bool,
     pub z_probe_repeatability_mm: Option<f64>,
     pub z_probe_plate_reminder: bool,
+    pub job_phase: LiveJobPhase,
+    pub job_completed_events: usize,
+    pub job_total_events: usize,
+    pub job_planned_duration_s: f64,
+    pub job_elapsed_active_s: f64,
+    pub job_paused_s: f64,
+    pub feed_override_pct: u16,
+    pub blocks_buffered_total: u64,
+    pub blocks_confirmed_total: u64,
+    pub inhibited_outputs_count: u64,
     pub sleep_inhibitor_active: bool,
     pub poll_count: u64,
     pub last_error: Option<String>,
@@ -189,13 +200,17 @@ enum WorkerCommand {
     HomeXy(HomeXyConfig),
     ProbeZ(ProbeZConfig),
     SetHardwareZSteps(i32),
+    RunDryRunJob(LiveDryRunJob),
     Disconnect,
 }
 
-/// Persistent handle to a live V2xx controller running at `LEVEL 5 — MANUAL MOTION`.
+/// Persistent handle to a live V2xx controller running at `LEVEL 5` (or `LEVEL 6` dry-run).
 pub struct LiveV2xxManualSession {
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    resume_flag: Arc<AtomicBool>,
+    feed_override_pct: Arc<AtomicU16>,
     telemetry: Arc<Mutex<LiveV2xxTelemetry>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -253,6 +268,16 @@ impl LiveV2xxManualSession {
             z_probe_completed: false,
             z_probe_repeatability_mm: None,
             z_probe_plate_reminder: false,
+            job_phase: LiveJobPhase::Idle,
+            job_completed_events: 0,
+            job_total_events: 0,
+            job_planned_duration_s: 0.0,
+            job_elapsed_active_s: 0.0,
+            job_paused_s: 0.0,
+            feed_override_pct: 100,
+            blocks_buffered_total: 0,
+            blocks_confirmed_total: 0,
+            inhibited_outputs_count: 0,
             sleep_inhibitor_active: sleep_guard.is_active(),
             poll_count: 1,
             last_error: None,
@@ -260,20 +285,38 @@ impl LiveV2xxManualSession {
 
         let telemetry = Arc::new(Mutex::new(initial_telemetry));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let resume_flag = Arc::new(AtomicBool::new(false));
+        let feed_override_pct = Arc::new(AtomicU16::new(100));
         let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
         let worker_tel = Arc::clone(&telemetry);
         let worker_stop = Arc::clone(&stop_flag);
+        let worker_pause = Arc::clone(&pause_flag);
+        let worker_resume = Arc::clone(&resume_flag);
+        let worker_override = Arc::clone(&feed_override_pct);
         let worker = thread::Builder::new()
             .name("fabsbp-v2xx-l5".to_owned())
             .spawn(move || {
-                run_worker_loop(link, sleep_guard, &rx, &worker_stop, &worker_tel);
+                run_worker_loop(
+                    link,
+                    sleep_guard,
+                    &rx,
+                    &worker_stop,
+                    &worker_pause,
+                    &worker_resume,
+                    &worker_override,
+                    &worker_tel,
+                );
             })
             .map_err(|e| ProtocolError::Io(format!("impossible de lancer le thread V2xx : {e}")))?;
 
         Ok(Self {
             tx,
             stop_flag,
+            pause_flag,
+            resume_flag,
+            feed_override_pct,
             telemetry,
             worker: Some(worker),
         })
@@ -471,6 +514,65 @@ impl LiveV2xxManualSession {
             .map_err(|_| ProtocolError::Disconnected)
     }
 
+    /// Starts a `LEVEL 6 — DRY-RUN` automated `.sbp` execution (`OUT == 0x00` enforced).
+    ///
+    /// Fails closed if `authority < Level6AutomatedNonCuttingJob`.
+    pub fn start_dry_run_job(
+        &self,
+        authority: HardwareAuthorityLevel,
+        job: LiveDryRunJob,
+    ) -> Result<(), ProtocolError> {
+        ensure_authority(
+            authority,
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        )?;
+        let snap = self.telemetry();
+        if !snap.connected {
+            return Err(ProtocolError::Disconnected);
+        }
+        if snap.moving || snap.job_phase == LiveJobPhase::Running {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "un mouvement ou un job est déjà en cours".to_owned(),
+            ));
+        }
+        if snap.in4_stop {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "bouton Stop (IN4) actif — démarrage refusé".to_owned(),
+            ));
+        }
+        if snap.outputs_low != 0 {
+            return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                "sorties non nulles (OUT=0x{:02X}) — exécution à vide LEVEL 6 refusée",
+                snap.outputs_low
+            )));
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.pause_flag.store(false, Ordering::SeqCst);
+        self.resume_flag.store(false, Ordering::SeqCst);
+        self.tx
+            .send(WorkerCommand::RunDryRunJob(job))
+            .map_err(|_| ProtocolError::Disconnected)
+    }
+
+    /// Requests a clean pause (`0x78` + `SafeZ` retract) during a `LEVEL 6` dry-run job.
+    pub fn pause_job(&self) {
+        self.pause_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Resumes a paused `LEVEL 6` dry-run job from its exact interrupted coordinates (`±0 pas`).
+    pub fn resume_job(&self) {
+        self.resume_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Updates live feed override percentage (`25..=150 %`, cutting segments only, lock-free).
+    pub fn set_feed_override_pct(&self, pct: u16) {
+        let clamped = pct.clamp(25, 150);
+        self.feed_override_pct.store(clamped, Ordering::Relaxed);
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.feed_override_pct = clamped;
+        }
+    }
+
     /// Cleanly stops any active move, shuts down the USB worker (`IFC_ENABLE = 0`), and joins.
     pub fn disconnect(mut self) {
         self.shutdown_internal();
@@ -491,63 +593,136 @@ impl Drop for LiveV2xxManualSession {
     }
 }
 
-/// Encodes an exact integer 3D linear move with smooth trapezoidal acceleration/deceleration
-/// into verified `192 B` V2xx motion blocks (`±0` step fidelity proven before USB).
+/// Emits exact step bytes + smooth per-step ramp timer updates for a single 3D segment.
+///
+/// For pure 2D XY planar moves (`abs_z == 0 && abs_x > 0 && abs_y > 0`), uses the confirmed
+/// V2xx firmware `222` 2-byte sub-tick phase interpolation opcodes (`0x03 <sub_byte>` when
+/// `abs_x >= abs_y`, `0x05 <sub_byte>` when `abs_y > abs_x`, `sub_byte ∈ 0x04..=0xFE`,
+/// `0x06` when simultaneous) matching real ShopBot3 captures (`04-sbp-air-nominal.pcapng`)
+/// so minor-axis pulses have `< 1/256` tick jitter and stepper motors run whisper-smooth.
 #[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub fn encode_ramped_linear_steps(
-    delta_steps: [i32; 3],
-    cruise_speed_mm_s: f64,
-) -> Result<Vec<Vec<u8>>, ProtocolError> {
-    let abs_x = delta_steps[0].unsigned_abs();
-    let abs_y = delta_steps[1].unsigned_abs();
-    let abs_z = delta_steps[2].unsigned_abs();
+pub(crate) fn push_interpolated_segment_steps(
+    raw_stream: &mut Vec<u8>,
+    delta: [i32; 3],
+    v_entry: f64,
+    v_cruise: f64,
+    v_exit: f64,
+    accel_mm_s2: f64,
+    has_header: &mut bool,
+    last_dir: &mut u8,
+    last_reload: &mut u16,
+) {
+    let abs_x = delta[0].unsigned_abs();
+    let abs_y = delta[1].unsigned_abs();
+    let abs_z = delta[2].unsigned_abs();
     let major = abs_x.max(abs_y).max(abs_z);
     if major == 0 {
-        return Ok(Vec::new());
+        return;
     }
 
-    let max_allowed = if abs_z > 0 {
-        MANUAL_MAX_SPEED_Z_MM_S
-    } else {
-        MANUAL_MAX_SPEED_XY_MM_S
+    let dx_mm = f64::from(abs_x) / STEPS_PER_MM_XY;
+    let dy_mm = f64::from(abs_y) / STEPS_PER_MM_XY;
+    let dz_mm = f64::from(abs_z) / STEPS_PER_MM_Z;
+    let len_mm = dx_mm.hypot(dy_mm).hypot(dz_mm).max(1e-6);
+    let steps_per_mm_eff = f64::from(major) / len_mm;
+
+    let dir_byte =
+        u8::from(delta[0] >= 0) | (u8::from(delta[1] >= 0) << 1) | (u8::from(delta[2] >= 0) << 2);
+
+    let v0 = v_entry.max(3.5);
+    let v1 = v_exit.max(3.5);
+    let vc = v_cruise.max(v0).max(v1);
+    let r0 = compute_timer_reload(v0 * steps_per_mm_eff);
+
+    if !*has_header || dir_byte != *last_dir {
+        push_header_40(raw_stream, dir_byte, r0);
+        *has_header = true;
+        *last_dir = dir_byte;
+        *last_reload = r0;
+    } else if r0 != *last_reload {
+        push_timer_update(raw_stream, dir_byte, r0);
+        *last_reload = r0;
+    }
+
+    let emit_ramp_timer = |raw: &mut Vec<u8>, step: u32, last_r: &mut u16| {
+        if step == 0 {
+            return;
+        }
+        let s_done = (f64::from(step) / f64::from(major)) * len_mm;
+        let s_rem = (len_mm - s_done).max(0.0);
+        let v_up = v0.mul_add(v0, 2.0 * accel_mm_s2 * s_done).sqrt();
+        let v_dn = v1.mul_add(v1, 2.0 * accel_mm_s2 * s_rem).sqrt();
+        let v_now = vc.min(v_up).min(v_dn).max(3.5);
+        let reload = compute_timer_reload(v_now * steps_per_mm_eff);
+        if reload != *last_r {
+            push_timer_update(raw, dir_byte, reload);
+            *last_r = reload;
+        }
     };
-    let v_start = MANUAL_START_SPEED_MM_S;
-    let v_cruise = cruise_speed_mm_s.clamp(v_start, max_allowed);
 
-    let dist_x = f64::from(abs_x) / STEPS_PER_MM_XY;
-    let dist_y = f64::from(abs_y) / STEPS_PER_MM_XY;
-    let dist_z = f64::from(abs_z) / STEPS_PER_MM_Z;
-    let total_dist_mm = dist_x.hypot(dist_y).hypot(dist_z).max(1e-6);
-    let steps_per_mm_major = f64::from(major) / total_dist_mm;
+    // Pure 2D XY diagonal: use V2xx sub-tick phase interpolation (`0x03`/`0x05`).
+    if abs_z == 0 && abs_x > 0 && abs_y > 0 {
+        if abs_x == abs_y {
+            for step in 0..major {
+                emit_ramp_timer(raw_stream, step, last_reload);
+                raw_stream.push(0x06);
+            }
+            return;
+        }
+        let (major_byte, sub_opcode, m_big, m_small) = if abs_x > abs_y {
+            (0x02_u8, 0x03_u8, u64::from(abs_x), u64::from(abs_y))
+        } else {
+            (0x04_u8, 0x05_u8, u64::from(abs_y), u64::from(abs_x))
+        };
 
-    let dir_byte = u8::from(delta_steps[0] >= 0)
-        | (u8::from(delta_steps[1] >= 0) << 1)
-        | (u8::from(delta_steps[2] >= 0) << 2);
+        let mut acc = 0_u64;
+        let mut pending_simul = false;
+        for step in 0..major {
+            emit_ramp_timer(raw_stream, step, last_reload);
+            if pending_simul {
+                raw_stream.push(0x06);
+                pending_simul = false;
+                acc += m_small;
+                continue;
+            }
+            let acc_next = acc + m_small;
+            if acc_next < m_big {
+                raw_stream.push(major_byte);
+                acc = acc_next;
+            } else {
+                // Exact fractional crossing time inside this major tick: t_cross in (0, 1].
+                let t_cross = ((m_big - acc) as f64) / (m_small as f64);
+                acc = acc_next - m_big;
+                let delay_256 = (t_cross * 256.0).round() as i32;
+                let sub = 256 - delay_256;
+                if sub >= 255 {
+                    raw_stream.push(0x06);
+                } else if sub <= 3 {
+                    // Too close to end of tick: defer minor step to `0x06` on next tick if safe.
+                    if step + 1 < major && (acc + m_small) < m_big {
+                        raw_stream.push(major_byte);
+                        pending_simul = true;
+                    } else {
+                        raw_stream.push(sub_opcode);
+                        raw_stream.push(0x04);
+                    }
+                } else {
+                    raw_stream.push(sub_opcode);
+                    raw_stream.push(sub as u8);
+                }
+            }
+        }
+        return;
+    }
 
-    // Compute trapezoidal ramp distance s = (v_c² - v_0²) / (2a), capped at 40 % of total travel.
-    let ideal_ramp_mm = if v_cruise > v_start {
-        (v_cruise * v_cruise - v_start * v_start) / (2.0 * MANUAL_ACCEL_MM_S2)
-    } else {
-        0.0
-    };
-    let ramp_mm = ideal_ramp_mm.min(total_dist_mm * 0.40);
-    let ramp_steps = (ramp_mm * steps_per_mm_major).round() as u32;
-    let peak_speed = (v_start * v_start + 2.0 * MANUAL_ACCEL_MM_S2 * ramp_mm)
-        .sqrt()
-        .min(v_cruise);
-
-    let mut raw_stream = Vec::with_capacity((major as usize) + 128);
-    raw_stream.extend_from_slice(&[0x74, 0x00]);
-
-    // Emit initial 8-byte `0x40` direction + timer header at `v_start`.
-    let mut last_reload = compute_timer_reload(v_start * steps_per_mm_major);
-    push_header_40(&mut raw_stream, dir_byte, last_reload);
-
-    // Deterministic 3D Bresenham DDA updating timer speed cleanly every ~20 steps on ramps.
+    // Single-axis or 3D XY+Z move: deterministic integer 3D Bresenham with smooth per-step ramp.
     let mut err_x = 0_u64;
     let mut err_y = 0_u64;
     let mut err_z = 0_u64;
@@ -556,27 +731,8 @@ pub fn encode_ramped_linear_steps(
     let ay = u64::from(abs_y);
     let az = u64::from(abs_z);
 
-    for step_idx in 0..major {
-        // Update speed tier periodically along accel/decel ramps (every 16 steps).
-        if ramp_steps >= 16 && (step_idx % 16 == 0 || step_idx == major.saturating_sub(ramp_steps))
-        {
-            let speed_now = if step_idx < ramp_steps {
-                let frac = f64::from(step_idx) / f64::from(ramp_steps);
-                v_start + (peak_speed - v_start) * frac
-            } else if step_idx >= major.saturating_sub(ramp_steps) {
-                let rem = major - step_idx;
-                let frac = f64::from(rem) / f64::from(ramp_steps);
-                v_start + (peak_speed - v_start) * frac
-            } else {
-                peak_speed
-            };
-            let reload = compute_timer_reload(speed_now * steps_per_mm_major);
-            if reload != last_reload {
-                push_timer_update(&mut raw_stream, dir_byte, reload);
-                last_reload = reload;
-            }
-        }
-
+    for step in 0..major {
+        emit_ramp_timer(raw_stream, step, last_reload);
         let mut mask = 0_u8;
         err_x += ax;
         if err_x >= major64 {
@@ -597,7 +753,48 @@ pub fn encode_ramped_linear_steps(
             raw_stream.push(mask);
         }
     }
+}
 
+/// Encodes a single bounded linear move with smooth trapezoidal acceleration & deceleration
+/// ramps into `192 B` V2xx motion blocks (`±0` steps verified before returning).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn encode_ramped_linear_steps(
+    delta_steps: [i32; 3],
+    cruise_speed_mm_s: f64,
+) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    let abs_x = delta_steps[0].unsigned_abs();
+    let abs_y = delta_steps[1].unsigned_abs();
+    let abs_z = delta_steps[2].unsigned_abs();
+    let major = abs_x.max(abs_y).max(abs_z);
+    if major == 0 {
+        return Ok(Vec::new());
+    }
+
+    let z_only = abs_x == 0 && abs_y == 0;
+    let max_speed = if z_only {
+        MANUAL_MAX_SPEED_Z_MM_S
+    } else {
+        MANUAL_MAX_SPEED_XY_MM_S
+    };
+    let v_cruise = cruise_speed_mm_s.clamp(3.5, max_speed);
+    let v_start = MANUAL_START_SPEED_MM_S.min(v_cruise);
+
+    let mut raw_stream = Vec::with_capacity((major as usize) * 2 + 128);
+    raw_stream.extend_from_slice(&[0x74, 0x00]);
+    let mut has_header = false;
+    let mut last_dir = 0_u8;
+    let mut last_reload = 0_u16;
+    push_interpolated_segment_steps(
+        &mut raw_stream,
+        delta_steps,
+        v_start,
+        v_cruise,
+        v_start,
+        MANUAL_ACCEL_MM_S2,
+        &mut has_header,
+        &mut last_dir,
+        &mut last_reload,
+    );
     raw_stream.push(0x78);
     let blocks = pack_stream_192(&raw_stream)?;
 
@@ -616,7 +813,7 @@ pub fn encode_ramped_linear_steps(
     Ok(blocks)
 }
 
-fn push_header_40(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
+pub(crate) fn push_header_40(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
     let header_reload = reload.min(0xEFFF);
     let [h_hi, h_lo] = header_reload.to_be_bytes();
     out.extend_from_slice(&[0x40, dir_byte, 0, 0, 0, 0, h_hi, h_lo]);
@@ -627,7 +824,7 @@ fn push_header_40(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
     }
 }
 
-fn push_timer_update(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
+pub(crate) fn push_timer_update(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
     if reload >= 0xF000 {
         let [r_hi, r_lo] = reload.to_be_bytes();
         out.push(0x60 | (r_hi & 0x0F));
@@ -638,7 +835,7 @@ fn push_timer_update(out: &mut Vec<u8>, dir_byte: u8, reload: u16) {
     }
 }
 
-fn pack_stream_192(stream: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+pub(crate) fn pack_stream_192(stream: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
     // V2xx executes concatenated 191-byte payloads as ONE continuous byte stream.
     // Never insert `0x00` padding inside non-final blocks (any `0x00` before `0x78`
     // acts as an idle timer tick and causes audible stutter).
@@ -671,11 +868,11 @@ fn build_clean_stop_block(
     frame_motion_block(&payload, V2XX_CUT_BLOCK_LEN)
 }
 
-fn build_immediate_end_block() -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn build_immediate_end_block() -> Result<Vec<u8>, ProtocolError> {
     frame_motion_block(&[0x78], V2XX_CUT_BLOCK_LEN)
 }
 
-fn exchange_st50(
+pub(crate) fn exchange_st50(
     link: &mut Cp210xReadOnlyLink,
     cmd: &V2xxControlCommand,
 ) -> Result<V2xxStatus50, ProtocolError> {
@@ -685,11 +882,15 @@ fn exchange_st50(
     V2xxStatus50::decode(&raw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     mut link: Cp210xReadOnlyLink,
     sleep_guard: SleepInhibitor,
     rx: &mpsc::Receiver<WorkerCommand>,
     stop_flag: &Arc<AtomicBool>,
+    pause_flag: &Arc<AtomicBool>,
+    resume_flag: &Arc<AtomicBool>,
+    feed_override_pct: &Arc<AtomicU16>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) {
     loop {
@@ -731,6 +932,20 @@ fn run_worker_loop(
                     record_error(telemetry, err.to_string());
                 } else if let Ok(mut guard) = telemetry.lock() {
                     guard.z_probe_plate_reminder = false;
+                }
+            }
+            Ok(WorkerCommand::RunDryRunJob(job)) => {
+                let controls = DryRunControls {
+                    stop_flag,
+                    pause_flag,
+                    resume_flag,
+                    feed_override_pct,
+                };
+                if let Err(err) = execute_dry_run_job(&mut link, &job, &controls, telemetry) {
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.job_phase = LiveJobPhase::Faulted;
+                    }
+                    record_error(telemetry, err.to_string());
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -779,7 +994,9 @@ fn record_error(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, msg: String) {
     }
 }
 
-fn prepare_stream_192(link: &mut Cp210xReadOnlyLink) -> Result<V2xxStatus50, ProtocolError> {
+pub(crate) fn prepare_stream_192(
+    link: &mut Cp210xReadOnlyLink,
+) -> Result<V2xxStatus50, ProtocolError> {
     let st_f9 = exchange_st50(
         link,
         &V2xxControlCommand::SetStreamBlockSize { payload_len: 191 },
@@ -800,7 +1017,7 @@ fn prepare_stream_192(link: &mut Cp210xReadOnlyLink) -> Result<V2xxStatus50, Pro
     Ok(st_f9)
 }
 
-fn await_completion_and_idle(
+pub(crate) fn await_completion_and_idle(
     link: &mut Cp210xReadOnlyLink,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<V2xxStatus50, ProtocolError> {
@@ -815,7 +1032,7 @@ fn await_completion_and_idle(
     Ok(st_complete)
 }
 
-fn execute_move_segments(
+pub(crate) fn execute_move_segments(
     link: &mut Cp210xReadOnlyLink,
     segments: &[ManualMoveSegment],
     stop_flag: &Arc<AtomicBool>,
@@ -1046,7 +1263,7 @@ fn execute_continuous_jog(
     Ok(())
 }
 
-fn set_active_op(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, label: Option<&str>) {
+pub(crate) fn set_active_op(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, label: Option<&str>) {
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = label.is_some();
         guard.active_operation = label.map(ToOwned::to_owned);

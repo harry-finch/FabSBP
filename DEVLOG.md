@@ -583,3 +583,33 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 
 - Exécution automatique `.sbp` à vide sans broche (`M13` / `R-017`, `LEVEL 6`).
 - Contrôle final de retour nominal sous Windows SB3 en fin de séance atelier.
+
+
+## 2026-12-03 — `M13` (`R-017`) validé sur ShopBot PRS réelle : exécution automatique `.sbp` à vide (`LEVEL 6`)
+
+### Entrées
+
+- Validation utilisateur de `M12.2` (`18cc358` poussé sur `origin/research/v2xx-protocol`) et autorisation explicite de `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`OUT == 0x00`, broche OFF, sans fraise, `Z0` haut en l’air).
+
+### Choix & découvertes terrain majeures
+
+- **Exécuteur `LEVEL 6` à vide** ([crates/fabsbp-protocol/src/live_dry_run.rs](crates/fabsbp-protocol/src/live_dry_run.rs), [crates/fabsbp-daemon/src/live_bridge.rs](crates/fabsbp-daemon/src/live_bridge.rs), [AppBar.svelte](ui/src/components/AppBar.svelte)) :
+  - Déverrouillage explicite `V2xx LIVE · L6` depuis le menu `V2xx` (connexion toujours en `LEVEL 5` par défaut) ; impossibilité structurelle d’émettre `0xF0` ou Modbus broche, toutes les intentions `C6`/`TR`/`SO` étant comptabilisées comme inhibées et journalisées en NDJSON.
+  - Prise en charge complète : linéaires rapides/usinage, arcs `CG`, `PAUSE`, `Feed override` live, `Pause` (`0x78` + `SafeZ`) / `Reprendre` (`±0 pas`), `Stop / Abandon` (`0x78` + `SafeZ` + `0xC0`), et protection `WindowBlurStopJog` ne coupant plus un job automatique `LEVEL 6` lors d’un changement de focus fenêtre.
+- **Chaînage continu look-ahead (`encode_continuous_polyline`)** : découverte sur `trophee.sbp` (cercle tessellé par PartWorks en ~60 cordes `M3` de 5 mm) ; les segments consécutifs à angle doux (`< 81°`) sont désormais enchaînés dans un unique flux continu `192 B` sans arrêt `0x78` intermédiaire, avec profil de vitesse par anticipation (`320 mm/s²`) et vérification `±0 pas` avant USB.
+- **Découverte protocole confirmée — interpolation sous-pas matérielle V2xx (`0x03 <phase>` / `0x05 <phase>`)** ([docs/protocol/V2XX_WIRE_FORMAT.md](docs/protocol/V2XX_WIRE_FORMAT.md), [crates/fabsbp-protocol/src/live_manual.rs](crates/fabsbp-protocol/src/live_manual.rs)) :
+  - Analyse des `6 456 B` de l’arc `CG` dans `04-sbp-air-nominal.pcapng` : confirmation à `±0 pas` (`833 × 0x03`, `798 × 0x05`, `sub_byte ∈ 0x04..=0xFE`, `0x06` simultané aux bornes) et rampes lissées à chaque pas.
+  - Implémenté dans `push_interpolated_segment_steps` (partagé entre linéaires, polylignes et arcs `CG`), réduisant de 99,6 % la gigue de l’axe secondaire. Comparaison spectrale de `video-sb3.mp4` vs `video-fabsbp.mp4` confirmant une acoustique identique à SB3 (résonance mi-bande `200–270 Hz` / `600–720 Hz` propre aux pas-à-pas à vide).
+- **Suivi temps réel 2D & 3D fluide** ([ToolpathViewport3D.svelte](ui/src/components/ToolpathViewport3D.svelte), [daemonClient.svelte.ts](ui/src/lib/daemonClient.svelte.ts)) :
+  - Correction du décodeur cumulatif multi-blocs (`compute_cumulative_block_steps`) qui réinitialisait la direction à `+X` sur les blocs `1..N` lors d’un retour en `-X` ; ajout d’un rafraîchissement live à `12,5 Hz`, d’un lissage 60 FPS du cône outil dans `animate()` et de `frustumCulled = false` sur les couches `LineSegments`.
+
+### Vérification
+
+- Essais réels validés par l’opérateur sur la ShopBot PRS ([TEST_PROTOCOL_M13.md](docs/protocol/TEST_PROTOCOL_M13.md), `M13` → `livree`) : `test-air-m2.sbp` (carré + arc `CG` + `Feed override` + `Pause/Reprendre`) et `trophee.sbp` (rainure + cercle 60 cordes fluide + inhibition `OUT == 0x00` + vue 3D fluide).
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 avertissement), `cargo test --workspace` (**45/45 verts**), `cd ui && npm run check && npm run build` (0 erreur/avertissement), `fabboard roadmap lint` & `fabboard doctor .` conformes.
+
+### Non fait
+
+- Campagne de reprise réelle après incident sans coupe (`M14` / `R-018`, prochain jalon).
+- Qualification broche HSD & sorties (`M15` / `R-019`, `LEVEL 7`).
+- Contrôle final de retour nominal sous Windows SB3 en fin de séance atelier.

@@ -2,11 +2,11 @@
 id: R-017
 titre: "M13 — Exécution automatique sans usinage"
 resume: "Exécuter en l’air (broche coupée, sans fraise) un fichier .sbp réel validé depuis l’app bureau macOS avec préparation guidée, ETA live, pause, variation d’avance et arrêt propre."
-statut: specifiee
+statut: livree
 jalon: M13
 cree: 2026-11-29
-maj: 2026-12-01
-livree:
+maj: 2026-12-03
+livree: 2026-12-03
 ---
 ## But
 

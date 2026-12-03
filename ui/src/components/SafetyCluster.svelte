@@ -11,7 +11,18 @@
   const startLabel = $derived(mock.situation === 'paused' ? t('safety.resume') : t('safety.start'));
 
   const startBlockedReason = $derived.by(() => {
-    if (mock.liveMode) return 'Mode manuel LEVEL 5 (M12.1) : exécution automatique .sbp réservée à M13 (OUT = 0x00).';
+    if (mock.liveMode) {
+      if (!mock.liveDryRunUnlocked) {
+        return 'Mode manuel LEVEL 5 : activez « Exécution à vide (LEVEL 6) » dans le bouton V2xx en haut à droite.';
+      }
+      if (!mock.loadedJob) return t('safety.startBlockedNoFile');
+      if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
+      if (mock.envelopeOutOfBounds) return 'Le dessin sort du plateau 600 × 1200 mm depuis cette origine XY.';
+      if (!mock.xOriginTrusted || !mock.yOriginTrusted || !mock.zRefTrusted) {
+        return 'Définissez X0, Y0 et Z0 (haut en l’air, broche OFF, sans fraise) avant de lancer.';
+      }
+      return null;
+    }
     if (!mock.loadedJob) return t('safety.startBlockedNoFile');
     if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
     if (mock.zSurfaceMismatch) return t('safety.startBlockedZMismatch');

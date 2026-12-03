@@ -4,6 +4,7 @@
 
 pub mod fake;
 pub mod live_constrained_motion;
+pub mod live_dry_run;
 pub mod live_manual;
 pub mod live_non_motion;
 pub mod live_readonly;
@@ -618,6 +619,120 @@ mod tests {
             let decoded = decode_step_stream(&concat).unwrap();
             assert!(decoded.ended_cleanly);
             assert_eq!(decoded.delta_steps, delta);
+        }
+    }
+
+    #[test]
+    fn live_dry_run_arc_encodes_exact_steps_and_enforces_level_six_authority() {
+        use crate::live_dry_run::encode_ramped_arc_steps;
+        use crate::stepgen::mm_to_steps;
+        use fabsbp_core::Point3Mm;
+
+        let denied = ensure_authority(
+            HardwareAuthorityLevel::Level5ManualMotion,
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        );
+        assert!(matches!(denied, Err(ProtocolError::AuthorityDenied { .. })));
+
+        // Exact test-air-m2.sbp semicircle arc: (0,0,10) -> (40,0,10), center offset (20,0), CW.
+        let start = mm_to_steps(Point3Mm {
+            x: 0.0,
+            y: 0.0,
+            z: 10.0,
+        });
+        let target = Point3Mm {
+            x: 40.0,
+            y: 0.0,
+            z: 10.0,
+        };
+        let end = mm_to_steps(target);
+        let blocks = encode_ramped_arc_steps(start, target, (20.0, 0.0), true, 15.0).unwrap();
+        assert!(!blocks.is_empty());
+        let mut concat = Vec::new();
+        for blk in &blocks {
+            assert_eq!(blk.len(), 192);
+            concat.extend_from_slice(crate::v2xx::verify_motion_block(blk).unwrap());
+        }
+        let decoded = decode_step_stream(&concat).unwrap();
+        assert!(decoded.ended_cleanly);
+        assert_eq!(
+            decoded.delta_steps,
+            [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
+        );
+    }
+
+    #[test]
+    fn continuous_polyline_chains_circle_chords_and_preserves_negative_return_direction() {
+        use crate::live_dry_run::{
+            compute_cumulative_block_steps, encode_continuous_polyline, PolylineSegment,
+        };
+        use crate::live_manual::encode_ramped_linear_steps;
+        use crate::stepgen::mm_to_steps;
+        use fabsbp_core::Point3Mm;
+
+        // 1. Negative -X groove return (like trophee.sbp X=87.7 -> X=35.7): EVERY block must decrease X!
+        let start_ret = mm_to_steps(Point3Mm {
+            x: 87.72,
+            y: 58.19,
+            z: -2.33,
+        });
+        let end_ret = mm_to_steps(Point3Mm {
+            x: 35.71,
+            y: 58.19,
+            z: -2.33,
+        });
+        let delta_ret = [
+            end_ret[0] - start_ret[0],
+            end_ret[1] - start_ret[1],
+            end_ret[2] - start_ret[2],
+        ];
+        let ret_blocks = encode_ramped_linear_steps(delta_ret, 37.4).unwrap();
+        assert!(ret_blocks.len() > 5);
+        let cum_ret = compute_cumulative_block_steps(start_ret, &ret_blocks);
+        assert_eq!(cum_ret.len(), ret_blocks.len());
+        let mut prev_x = start_ret[0];
+        for pos in &cum_ret {
+            assert!(
+                pos[0] <= prev_x,
+                "negative -X return must never jump forward: prev={prev_x}, cur={}",
+                pos[0]
+            );
+            prev_x = pos[0];
+        }
+        assert_eq!(*cum_ret.last().unwrap(), end_ret);
+
+        // 2. 60-chord tessellated circle (like trophee.sbp Contour 1) -> 1 single continuous stream, ±0 steps.
+        let radius = 55.0_f64;
+        let cx = 60.0_f64;
+        let cy = 60.0_f64;
+        let z = -2.4_f64;
+        let start_circle = mm_to_steps(Point3Mm {
+            x: cx + radius,
+            y: cy,
+            z,
+        });
+        let mut segs = Vec::new();
+        for i in 1..=60_u16 {
+            let a = (f64::from(i) / 60.0) * std::f64::consts::TAU;
+            segs.push(PolylineSegment {
+                event_index: 100 + usize::from(i),
+                target_steps: mm_to_steps(Point3Mm {
+                    x: cx + radius * a.cos(),
+                    y: cy + radius * a.sin(),
+                    z,
+                }),
+                feed_mm_s: 37.4,
+            });
+        }
+        let encoded = encode_continuous_polyline(start_circle, &segs).unwrap();
+        assert!(encoded.blocks.len() > 20);
+        assert_eq!(encoded.block_cum_steps.len(), encoded.blocks.len());
+        assert_eq!(encoded.block_event_indices.len(), encoded.blocks.len());
+        // Full closed circle returns to exact start_circle (±0 steps!).
+        assert_eq!(*encoded.block_cum_steps.last().unwrap(), start_circle);
+        // Event indices advance monotonically across the continuous circle.
+        for pair in encoded.block_event_indices.windows(2) {
+            assert!(pair[1] >= pair[0]);
         }
     }
 }

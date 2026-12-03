@@ -1,8 +1,8 @@
 # Sécurité et autorité matérielle
 
-> **Niveau d’autorité matérielle actif : `LEVEL 5 — MANUAL MOTION` (`M4.1`, `M4.2` `ADR-0002` Issue A, `M10`, `M11`, `M12.1` et `M12.2` tous validés sur matériel réel le `2026-12-03`)**
+> **Niveau d’autorité matérielle actif : `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`M4.1`, `M4.2` `ADR-0002` Issue A, `M10`, `M11`, `M12.1`, `M12.2` et `M13` tous validés sur matériel réel le `2026-12-03`)**
 >
-> Les déplacements manuels bornés depuis l’application bureau macOS (jog incrémental/continu, `GoToCoordinates` avec `SafeZ`, pose manuelle séparée `X0`/`Y0`/`Z0`), le référencement machine XY double passe (`IN2`/`IN3`) et le double palpage Z motorisé sur platine `3,2 mm` (`IN1`, répétabilité `< 0,20 mm`, garde plateau `Z >= 0`) sont qualifiés avec `OUT == 0x00`. Aucune exécution de fichier `.sbp` (`LEVEL 6` / `M13`) et aucune commande de sortie/broche (`0xF0`, `LEVEL 7` / `M15`) ne sont autorisées sans passage explicite au jalon correspondant.
+> Les déplacements manuels, référencements XY (`IN2`/`IN3`), double palpage Z (`IN1`), et l’exécution automatique de fichiers `.sbp` à vide (`test-air-m2.sbp`, `trophee.sbp`, chaînage continu + interpolation sous-pas `0x03`/`0x05`, `Feed override`, `Pause/Reprendre`, `Stop/Abandon`) sont qualifiés depuis l’application bureau macOS avec **`OUT == 0x00` strict** (aucune commande `0xF0` ni Modbus broche). Aucune activation broche/sortie (`LEVEL 7` / `M15`) ni coupe matière (`LEVEL 8` / `M16`) n’est autorisée sans validation de `M14` puis accord explicite.
 
 ## 1. Principes non négociables
 

@@ -103,11 +103,12 @@
 
   <div class="right">
     {#if daemon.isTauri}
-      <Popover label="Connexion ShopBot V2xx (LEVEL 5)" width={300}>
+      <Popover label="Connexion ShopBot V2xx (LEVEL 5 / 6)" width={320}>
         {#snippet trigger({ open, toggle })}
           <button
             class="live-chip"
             class:connected={mock.liveMode}
+            class:level6={mock.liveMode && mock.liveDryRunUnlocked}
             class:detected={!mock.liveMode && daemon.v2xxOnline}
             class:open
             type="button"
@@ -115,14 +116,16 @@
             aria-expanded={open}
             onclick={toggle}
             use:tip={mock.liveMode
-              ? 'ShopBot V2xx connectée en direct (LEVEL 5 — mouvements manuels uniquement, OUT = 0x00)'
+              ? mock.liveDryRunUnlocked
+                ? 'ShopBot V2xx connectée en direct (LEVEL 6 — exécution .sbp à vide, OUT = 0x00)'
+                : 'ShopBot V2xx connectée en direct (LEVEL 5 — mouvements manuels uniquement, OUT = 0x00)'
               : daemon.v2xxOnline
                 ? 'ShopBot V2xx détectée sur USB — cliquer pour connecter en mode manuel (LEVEL 5)'
                 : 'Mode Simulation (aucun contrôleur V2xx détecté sur USB)'}
           >
             {#if mock.liveMode}
               <PlugZap size={13} />
-              <span>V2xx LIVE · L5</span>
+              <span>{mock.liveDryRunUnlocked ? 'V2xx LIVE · L6' : 'V2xx LIVE · L5'}</span>
             {:else}
               <Plug size={13} />
               <span>{daemon.v2xxOnline ? 'V2xx USB prêt' : 'Simulation'}</span>
@@ -133,11 +136,36 @@
         {#snippet content({ close })}
           <div class="live-pop">
             {#if mock.liveMode}
-              <p class="live-title">ShopBot V2xx active (LEVEL 5)</p>
-              <p class="live-desc">
-                Mouvements manuels bornés, GoTo et zéros manuels X0/Y0/Z0 actifs. Sorties <code>OUT = 0x00</code>,
-                broche et lancement `.sbp` bloqués.
+              <p class="live-title">
+                {mock.liveDryRunUnlocked
+                  ? 'ShopBot V2xx active — LEVEL 6 (À vide)'
+                  : 'ShopBot V2xx active — LEVEL 5 (Manuel)'}
               </p>
+              <p class="live-desc">
+                {#if mock.liveDryRunUnlocked}
+                  Exécution automatique <code>.sbp</code> à vide active : <strong>broche OFF</strong>,
+                  <strong>sans fraise</strong>, Z0 haut en l’air. Sorties <code>0xF0</code> inhibées
+                  (<code>OUT = 0x00</code>{mock.liveInhibitedOutputs > 0 ? `, ${mock.liveInhibitedOutputs} inhibée(s)` : ''}).
+                {:else}
+                  Mouvements manuels bornés, référencement XY, palpage Z et GoTo actifs.
+                  Sorties verrouillées à <code>OUT = 0x00</code>.
+                {/if}
+              </p>
+              <button
+                class="btn"
+                class:primary={!mock.liveDryRunUnlocked}
+                type="button"
+                disabled={mock.situation === 'running' || mock.situation === 'paused'}
+                onclick={() => {
+                  void mock.setLiveDryRunUnlocked(!mock.liveDryRunUnlocked);
+                  close();
+                }}
+              >
+                <PlugZap size={13} />
+                {mock.liveDryRunUnlocked
+                  ? 'Revenir en Manuel seul (LEVEL 5)'
+                  : 'Déverrouiller Exécution à vide (LEVEL 6)'}
+              </button>
               <button
                 class="btn danger"
                 type="button"
@@ -448,6 +476,12 @@
     border-color: var(--warning);
     background: var(--warning-tint);
     color: var(--warning);
+  }
+
+  .live-chip.level6 {
+    border-color: var(--info);
+    background: var(--info-tint, rgba(56, 189, 248, 0.14));
+    color: var(--info);
   }
 
   .live-pop {

@@ -106,8 +106,14 @@
   <!-- Barre d'outils d'atelier (scénarios masqués en mode machine réelle) -->
   <div class="sim-bar">
     {#if mock.liveMode}
-      <span class="sim-badge live">
-        ShopBot V2xx · Mode réel (LEVEL 5)
+      <span class="sim-badge live" class:level6={mock.liveDryRunUnlocked}>
+        {#if mock.liveDryRunUnlocked}
+          ShopBot V2xx · Exécution à vide (LEVEL 6 · OUT = 0x00{mock.liveInhibitedOutputs > 0
+            ? ` · ${mock.liveInhibitedOutputs} sortie(s) inhibée(s)`
+            : ''})
+        {:else}
+          ShopBot V2xx · Mode réel (LEVEL 5)
+        {/if}
       </span>
     {:else if !daemon.isTauri}
       <span class="sim-badge" use:tip={t('mockup.compareTip')}>
@@ -310,7 +316,13 @@
     <span class="sep"></span>
     <span>{machineLinkLabel}</span>
     <span class="sep"></span>
-    <span>{mock.liveMode ? 'Autorité : LEVEL 5 — Manuel & capteurs (OUT = 0x00)' : t('status.authority')}</span>
+    <span>
+      {mock.liveMode
+        ? mock.liveDryRunUnlocked
+          ? 'Autorité : LEVEL 6 — Exécution .sbp à vide (OUT = 0x00)'
+          : 'Autorité : LEVEL 5 — Manuel & capteurs (OUT = 0x00)'
+        : t('status.authority')}
+    </span>
     {#snippet right()}
       {#if daemon.isTauri && daemon.linkState === 'disconnected'}
         <button class="btn sm" type="button" onclick={() => void daemon.refresh()}>
@@ -628,5 +640,11 @@
     border-color: var(--warning);
     background: var(--warning-tint);
     color: var(--warning);
+  }
+
+  .sim-badge.live.level6 {
+    border-color: var(--info);
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--info);
   }
 </style>

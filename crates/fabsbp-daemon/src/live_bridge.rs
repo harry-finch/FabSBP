@@ -11,19 +11,29 @@ use fabsbp_core::{
 };
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
+use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobPhase};
 use fabsbp_protocol::live_manual::{
     HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, ManualMoveSegment, ProbeZConfig,
     MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
 };
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
+use fabsbp_sbp::{
+    ExecutionEventKind, ExecutionPlan, JobTimeline, RuntimeEtaSnapshot, SpindleIntent,
+};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Active live manual V2xx controller state owned by `MachineDaemon` (`LEVEL 5`).
+/// Active live V2xx controller state owned by `MachineDaemon` (`LEVEL 5` / `LEVEL 6` dry-run).
 pub struct LiveManualBridge {
     session: LiveV2xxManualSession,
     work_origin_machine_mm: Point3Mm,
     machine_state: MachineState,
     pending_z_probe_surface: Option<ZReferenceSurface>,
+    dry_run_unlocked: bool,
+    journal_path: PathBuf,
     default_jog_speed_xy_mm_s: f64,
     default_jog_speed_z_mm_s: f64,
 }
@@ -33,14 +43,67 @@ impl LiveManualBridge {
     pub fn connect() -> Result<Self, DaemonError> {
         let session = LiveV2xxManualSession::connect(HardwareAuthorityLevel::Level5ManualMotion)
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        let journal_path =
+            std::env::temp_dir().join(format!("fabsbp-m13-live-{}.ndjson", std::process::id()));
         Ok(Self {
             session,
             work_origin_machine_mm: Point3Mm::default(),
             machine_state: MachineState::default(),
             pending_z_probe_surface: None,
+            dry_run_unlocked: false,
+            journal_path,
             default_jog_speed_xy_mm_s: 35.0,
             default_jog_speed_z_mm_s: 20.0,
         })
+    }
+
+    /// Returns active live authority (`Level5ManualMotion` by default, `Level6` when dry-run unlocked).
+    #[must_use]
+    pub const fn authority(&self) -> HardwareAuthorityLevel {
+        if self.dry_run_unlocked {
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob
+        } else {
+            HardwareAuthorityLevel::Level5ManualMotion
+        }
+    }
+
+    /// Explicitly unlocks or re-locks `LEVEL 6 — DRY-RUN AUTOMATIC EXECUTION` (`OUT == 0x00`).
+    pub fn set_dry_run_unlocked(&mut self, unlocked: bool) {
+        self.dry_run_unlocked = unlocked;
+        self.append_journal_event(
+            if unlocked {
+                "level6_dry_run_unlocked"
+            } else {
+                "level6_dry_run_locked"
+            },
+            "OUT verrouille a 0x00",
+        );
+    }
+
+    fn append_journal_event(&self, kind: &str, detail: &str) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let tel = self.session.telemetry();
+        let entry = serde_json::json!({
+            "ts_ms": ts_ms,
+            "kind": kind,
+            "detail": detail,
+            "authority": self.authority().as_u8(),
+            "axis_steps": tel.axis_steps,
+            "outputs_low": tel.outputs_low,
+            "completed_events": tel.job_completed_events,
+            "inhibited_outputs": tel.inhibited_outputs_count,
+        });
+        if let Ok(line) = serde_json::to_string(&entry) {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.journal_path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 
     /// Immediately triggers a lock-free controlled deceleration stop (`0x78`).
@@ -391,17 +454,331 @@ impl LiveManualBridge {
         self.machine_state.fixture_confirmed = true;
     }
 
+    /// Starts automated `LEVEL 6 — DRY-RUN` execution of the loaded `ExecutionPlan` (`OUT == 0x00`).
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    pub fn start_dry_run_job(
+        &self,
+        plan: &ExecutionPlan,
+        timeline: Option<&JobTimeline>,
+        profile: &MachineProfile,
+    ) -> Result<(), DaemonError> {
+        if !self.dry_run_unlocked {
+            return Err(DaemonError::Ipc(
+                "exécution automatique refusée en LEVEL 5 : activez d’abord « Exécution à vide (LEVEL 6 · OUT=0) » dans le menu V2xx".to_owned(),
+            ));
+        }
+        let tel = self.session.telemetry();
+        let origin = self.effective_work_origin(&tel);
+        let z_trusted =
+            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
+        if self.machine_state.xy_work_origin_trust != TrustLevel::Trusted {
+            return Err(DaemonError::Ipc(
+                "origine XY (X0/Y0) non confirmée — posez X0/Y0 avant de lancer l’exécution à vide"
+                    .to_owned(),
+            ));
+        }
+        if !z_trusted {
+            return Err(DaemonError::Ipc(
+                "référence Z0 non confirmée — posez Z0 (haut en l’air pour M13) avant de démarrer"
+                    .to_owned(),
+            ));
+        }
+
+        let env = &profile.capabilities.envelope_mm;
+        let x_max = env.x_max_mm.value();
+        let y_max = env.y_max_mm.value();
+        let z_surface = if tel.z_probe_completed {
+            self.pending_z_probe_surface
+                .or(self.machine_state.z_reference_surface)
+        } else {
+            self.machine_state.z_reference_surface
+        };
+
+        if let Some(bounds) = plan.bounds_mm {
+            if self.is_axis_homed(Axis::X)
+                && (origin.x + bounds.min.x < -0.1 || origin.x + bounds.max.x > x_max + 0.1)
+            {
+                return Err(DaemonError::Ipc(format!(
+                    "hors enveloppe X : [{:.1}, {:.1}] mm sort de [0, {x_max:.0}] mm",
+                    origin.x + bounds.min.x,
+                    origin.x + bounds.max.x
+                )));
+            }
+            if self.is_axis_homed(Axis::Y)
+                && (origin.y + bounds.min.y < -0.1 || origin.y + bounds.max.y > y_max + 0.1)
+            {
+                return Err(DaemonError::Ipc(format!(
+                    "hors enveloppe Y : [{:.1}, {:.1}] mm sort de [0, {y_max:.0}] mm",
+                    origin.y + bounds.min.y,
+                    origin.y + bounds.max.y
+                )));
+            }
+            if z_surface == Some(ZReferenceSurface::Spoilboard) && origin.z + bounds.min.z < -0.1 {
+                return Err(DaemonError::Ipc(format!(
+                    "sécurité plateau : le programme descend à Z={:.2} mm sous Z0=Plateau",
+                    origin.z + bounds.min.z
+                )));
+            }
+        }
+
+        let max_xy = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
+            .min(MANUAL_MAX_SPEED_XY_MM_S);
+        let max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
+            .min(MANUAL_MAX_SPEED_Z_MM_S);
+
+        let mut modal_move_xy_s = 25.0_f64;
+        let mut modal_move_z_s = 10.0_f64;
+        let mut modal_jog_xy_s = 45.0_f64.min(max_xy);
+        let mut modal_jog_z_s = 18.0_f64.min(max_z);
+        let mut steps = Vec::with_capacity(plan.events.len());
+        let mut last_work = Point3Mm {
+            x: tel.position_mm.x - origin.x,
+            y: tel.position_mm.y - origin.y,
+            z: tel.position_mm.z - origin.z,
+        };
+
+        for (event_index, ev) in plan.events.iter().enumerate() {
+            match &ev.kind {
+                ExecutionEventKind::SetSpeeds {
+                    move_xy_mm_min,
+                    move_z_mm_min,
+                    jog_xy_mm_min,
+                    jog_z_mm_min,
+                } => {
+                    if let Some(v) = move_xy_mm_min {
+                        modal_move_xy_s = (v / 60.0).clamp(3.5, max_xy);
+                    }
+                    if let Some(v) = move_z_mm_min {
+                        modal_move_z_s = (v / 60.0).clamp(3.5, max_z);
+                    }
+                    if let Some(v) = jog_xy_mm_min {
+                        modal_jog_xy_s = (v / 60.0).clamp(5.0, max_xy);
+                    }
+                    if let Some(v) = jog_z_mm_min {
+                        modal_jog_z_s = (v / 60.0).clamp(5.0, max_z);
+                    }
+                }
+                ExecutionEventKind::LinearMove {
+                    target_mm,
+                    feed_xy_mm_min,
+                    feed_z_mm_min,
+                } => {
+                    let only_z = (target_mm.x - last_work.x).abs() < 1e-4
+                        && (target_mm.y - last_work.y).abs() < 1e-4;
+                    let feed = if only_z {
+                        feed_z_mm_min.map_or(modal_move_z_s, |v| (v / 60.0).clamp(3.5, max_z))
+                    } else {
+                        feed_xy_mm_min.map_or(modal_move_xy_s, |v| (v / 60.0).clamp(3.5, max_xy))
+                    };
+                    let mx = origin.x + target_mm.x;
+                    let my = origin.y + target_mm.y;
+                    let mz = origin.z + target_mm.z;
+                    steps.push(LiveDryRunStep::Linear {
+                        event_index,
+                        source_line: ev.span.line,
+                        target_steps: [
+                            (mx * STEPS_PER_MM_XY).round() as i32,
+                            (my * STEPS_PER_MM_XY).round() as i32,
+                            (mz * STEPS_PER_MM_Z).round() as i32,
+                        ],
+                        feed_mm_s: feed,
+                        is_rapid: false,
+                    });
+                    last_work = *target_mm;
+                }
+                ExecutionEventKind::RapidMove {
+                    target_mm,
+                    jog_xy_mm_min,
+                    jog_z_mm_min,
+                } => {
+                    let only_z = (target_mm.x - last_work.x).abs() < 1e-4
+                        && (target_mm.y - last_work.y).abs() < 1e-4;
+                    let feed = if only_z {
+                        jog_z_mm_min.map_or(modal_jog_z_s, |v| (v / 60.0).clamp(5.0, max_z))
+                    } else {
+                        jog_xy_mm_min.map_or(modal_jog_xy_s, |v| (v / 60.0).clamp(5.0, max_xy))
+                    };
+                    let mx = origin.x + target_mm.x;
+                    let my = origin.y + target_mm.y;
+                    let mz = origin.z + target_mm.z;
+                    steps.push(LiveDryRunStep::Linear {
+                        event_index,
+                        source_line: ev.span.line,
+                        target_steps: [
+                            (mx * STEPS_PER_MM_XY).round() as i32,
+                            (my * STEPS_PER_MM_XY).round() as i32,
+                            (mz * STEPS_PER_MM_Z).round() as i32,
+                        ],
+                        feed_mm_s: feed,
+                        is_rapid: true,
+                    });
+                    last_work = *target_mm;
+                }
+                ExecutionEventKind::ArcMove {
+                    target_mm,
+                    center_offset_xy_mm,
+                    clockwise,
+                    feed_xy_mm_min,
+                } => {
+                    let feed =
+                        feed_xy_mm_min.map_or(modal_move_xy_s, |v| (v / 60.0).clamp(3.5, max_xy));
+                    steps.push(LiveDryRunStep::Arc {
+                        event_index,
+                        source_line: ev.span.line,
+                        target_machine_mm: Point3Mm {
+                            x: origin.x + target_mm.x,
+                            y: origin.y + target_mm.y,
+                            z: origin.z + target_mm.z,
+                        },
+                        center_offset_xy_mm: *center_offset_xy_mm,
+                        clockwise: *clockwise,
+                        feed_mm_s: feed,
+                    });
+                    last_work = *target_mm;
+                }
+                ExecutionEventKind::ProgrammedPause {
+                    duration_seconds: Some(secs),
+                    ..
+                } if *secs > 0.0 => {
+                    steps.push(LiveDryRunStep::Dwell {
+                        event_index,
+                        source_line: ev.span.line,
+                        duration_s: *secs,
+                    });
+                }
+                ExecutionEventKind::SpindleIntent(intent) => {
+                    let label = match intent {
+                        SpindleIntent::Start => "Broche ON (C6/OUT1)".to_owned(),
+                        SpindleIntent::Stop => "Broche OFF (C7)".to_owned(),
+                        SpindleIntent::SetSpeed { rpm } => {
+                            format!("Consigne broche {rpm:.0} tr/min")
+                        }
+                    };
+                    steps.push(LiveDryRunStep::InhibitedOutput {
+                        event_index,
+                        source_line: ev.span.line,
+                        label,
+                    });
+                }
+                ExecutionEventKind::OutputIntent { output, active } => {
+                    steps.push(LiveDryRunStep::InhibitedOutput {
+                        event_index,
+                        source_line: ev.span.line,
+                        label: format!("Sortie OUT{output} {}", if *active { "ON" } else { "OFF" }),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let safe_z_work = plan
+            .metadata_hints
+            .declared_safe_z_mm
+            .unwrap_or(25.0)
+            .max(20.0);
+        let safe_z_machine = (origin.z + safe_z_work)
+            .max(tel.position_mm.z)
+            .min(env.z_travel_mm.value());
+        let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
+        let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
+
+        let job = LiveDryRunJob {
+            source_file: plan.source_file.clone(),
+            total_plan_events: plan.events.len(),
+            planned_duration_s,
+            safe_z_machine_steps,
+            steps,
+        };
+        self.append_journal_event(
+            "level6_dry_run_started",
+            &format!("{} ({} ev)", plan.source_file, plan.events.len()),
+        );
+        self.session
+            .start_dry_run_job(self.authority(), job)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))
+    }
+
+    pub fn pause_job(&self) {
+        self.append_journal_event("level6_pause_requested", "pause propre 0x78 + SafeZ");
+        self.session.pause_job();
+    }
+
+    pub fn resume_job(&self) {
+        self.append_journal_event("level6_resume_requested", "reprise exacte");
+        self.session.resume_job();
+    }
+
+    pub fn abort_job(&self) {
+        self.append_journal_event("level6_abort_requested", "arret propre 0x78 + SafeZ + 0xC0");
+        self.session.stop_motion();
+    }
+
+    /// Stops held manual jogging on window blur WITHOUT interrupting an active `LEVEL 6` automatic job.
+    pub fn stop_manual_jog_on_blur(&self) {
+        let phase = self.session.telemetry().job_phase;
+        if !matches!(phase, LiveJobPhase::Running | LiveJobPhase::Paused) {
+            self.session.stop_motion();
+        }
+    }
+
+    pub fn set_feed_override(&self, pct: u16) {
+        self.session.set_feed_override_pct(pct);
+    }
+
+    /// Safe `LEVEL 6` post-job retract + optional park (strictly `OUT == 0x00`).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn run_post_job_park(&self, profile: &MachineProfile) -> Result<(), DaemonError> {
+        let tel = self.session.telemetry();
+        let park = profile.workshop.park_position_mm.unwrap_or(Point3Mm {
+            x: 300.0,
+            y: 1100.0,
+            z: 80.0,
+        });
+        let safe_z = park
+            .z
+            .max(tel.position_mm.z)
+            .min(profile.capabilities.envelope_mm.z_travel_mm.value());
+        let mut segs = Vec::new();
+        let dz = (safe_z * STEPS_PER_MM_Z).round() as i32 - tel.axis_steps[2];
+        if dz > 0 {
+            segs.push(ManualMoveSegment {
+                delta_steps: [0, 0, dz],
+                cruise_speed_mm_s: 20.0,
+            });
+        }
+        if self.is_axis_homed(Axis::X) && self.is_axis_homed(Axis::Y) {
+            let dx = (park.x * STEPS_PER_MM_XY).round() as i32 - tel.axis_steps[0];
+            let dy = (park.y * STEPS_PER_MM_XY).round() as i32 - tel.axis_steps[1];
+            if dx != 0 || dy != 0 {
+                segs.push(ManualMoveSegment {
+                    delta_steps: [dx, dy, 0],
+                    cruise_speed_mm_s: 45.0,
+                });
+            }
+        }
+        if segs.is_empty() {
+            return Ok(());
+        }
+        self.append_journal_event("level6_post_job_park", "degagement Z + parcage OUT=0");
+        self.session
+            .enqueue_move_segments(segs)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))
+    }
+
     /// Overlays live V2xx hardware telemetry (`ST50`) onto a `DaemonSnapshot`.
-    pub fn overlay_snapshot(&self, snap: &mut DaemonSnapshot) {
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn overlay_snapshot(&self, snap: &mut DaemonSnapshot, timeline: Option<&JobTimeline>) {
         let tel = self.session.telemetry();
         snap.live_mode = true;
+        snap.live_dry_run_unlocked = self.dry_run_unlocked;
+        snap.live_inhibited_outputs = tel.inhibited_outputs_count;
         snap.live_moving = tel.moving;
         snap.live_last_error.clone_from(&tel.last_error);
         snap.live_active_operation.clone_from(&tel.active_operation);
         snap.live_plate_reminder = tel.z_probe_plate_reminder;
         snap.live_homing_repeatability_mm = tel.homing_xy_repeatability_mm;
         snap.live_z_probe_repeatability_mm = tel.z_probe_repeatability_mm;
-        snap.authority = HardwareAuthorityLevel::Level5ManualMotion;
+        snap.authority = self.authority();
         LiveManualV2xxTransport
             .transport_name()
             .clone_into(&mut snap.transport_name);
@@ -469,15 +846,68 @@ impl LiveManualBridge {
         snap.execution_state.lifecycle = if tel.in4_stop || !tel.connected {
             ExecutionLifecycle::Faulted
         } else {
-            ExecutionLifecycle::Idle
+            match tel.job_phase {
+                LiveJobPhase::Running => ExecutionLifecycle::Running,
+                LiveJobPhase::Paused => ExecutionLifecycle::PauseConfirmed,
+                LiveJobPhase::Completed => ExecutionLifecycle::Completed,
+                LiveJobPhase::Aborted => ExecutionLifecycle::Aborted,
+                LiveJobPhase::Faulted => ExecutionLifecycle::Faulted,
+                LiveJobPhase::Idle => ExecutionLifecycle::Idle,
+            }
+        };
+
+        if tel.job_total_events > 0 {
+            snap.completed_event_index = tel.job_completed_events;
+            snap.execution_state.total_events = tel.job_total_events as u64;
+            snap.execution_state.last_confirmed_event = if tel.job_completed_events > 0 {
+                Some(fabsbp_core::EventId(tel.job_completed_events as u64))
+            } else {
+                None
+            };
+        }
+
+        // Plan-based progress & ETA (NEVER raw line count!).
+        let live_eta = if let Some(tl) = timeline {
+            let pct = if tel.job_phase == LiveJobPhase::Completed {
+                100.0
+            } else if tel.job_completed_events > 0 && !tl.entries.is_empty() {
+                let idx = (tel.job_completed_events - 1).min(tl.entries.len() - 1);
+                tl.entries[idx].cumulative_progress_pct
+            } else {
+                0.0
+            };
+            let done_planned_s = tl.total_planned_s * (pct / 100.0);
+            let rem_planned_s = (tl.total_planned_s - done_planned_s).max(0.0);
+            let ov = f64::from(tel.feed_override_pct.clamp(25, 150)) / 100.0;
+            let rem_adjusted_s = rem_planned_s / ov;
+            Some(RuntimeEtaSnapshot {
+                progress_pct: pct,
+                planned_total_s: tl.total_planned_s,
+                elapsed_active_s: tel.job_elapsed_active_s,
+                paused_s: tel.job_paused_s,
+                remaining_planned_s: rem_planned_s,
+                remaining_adjusted_s: rem_adjusted_s,
+                feed_override_pct: tel.feed_override_pct,
+                calibration_factor: 1.0,
+                current_operation: tel.active_operation.clone(),
+                next_operation: None,
+            })
+        } else {
+            None
         };
 
         if let Some(ref mut engine_tel) = snap.engine_telemetry {
             engine_tel.lifecycle = snap.execution_state.lifecycle;
+            engine_tel.feed_override_pct = tel.feed_override_pct;
+            engine_tel.blocks_buffered_total = tel.blocks_buffered_total;
+            engine_tel.blocks_confirmed_total = tel.blocks_confirmed_total;
             engine_tel.work_origin_machine_mm = effective_origin;
             engine_tel.controller_state = snap.controller_state.clone();
             engine_tel.machine_state = snap.machine_state.clone();
             engine_tel.spindle_rpm_confirmed = Some(0);
+            if live_eta.is_some() {
+                engine_tel.eta = live_eta;
+            }
         }
     }
 

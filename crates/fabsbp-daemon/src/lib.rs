@@ -60,6 +60,8 @@ pub struct DaemonSnapshot {
     pub authority: HardwareAuthorityLevel,
     pub transport_name: String,
     pub live_mode: bool,
+    pub live_dry_run_unlocked: bool,
+    pub live_inhibited_outputs: u64,
     pub live_moving: bool,
     pub live_last_error: Option<String>,
     pub live_active_operation: Option<String>,
@@ -144,6 +146,9 @@ pub enum DaemonRequest {
     },
     LiveConnectManual,
     LiveDisconnect,
+    LiveSetDryRunUnlocked {
+        unlocked: bool,
+    },
     LiveStartContinuousJog {
         axis: String,
         dir: i8,
@@ -293,8 +298,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
 
     /// Returns the currently granted hardware authority level.
     pub fn authority(&self) -> HardwareAuthorityLevel {
-        if self.live.is_some() {
-            HardwareAuthorityLevel::Level5ManualMotion
+        if let Some(ref live) = self.live {
+            live.authority()
         } else {
             self.authority
         }
@@ -342,6 +347,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             authority: self.authority,
             transport_name: self.transport.transport_name().to_string(),
             live_mode: false,
+            live_dry_run_unlocked: false,
+            live_inhibited_outputs: 0,
             live_moving: false,
             live_last_error: None,
             live_active_operation: None,
@@ -373,7 +380,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             recovery_plan: self.sim.last_recovery_plan.clone(),
         };
         if let Some(ref live) = self.live {
-            live.overlay_snapshot(&mut snap);
+            live.overlay_snapshot(&mut snap, self.sim.engine.timeline());
         }
         snap
     }
@@ -413,7 +420,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::WindowBlurStopJog => {
                 self.blur_stop_count = self.blur_stop_count.saturating_add(1);
                 if let Some(ref live) = self.live {
-                    live.stop_motion();
+                    live.stop_manual_jog_on_blur();
                 }
                 Ok(DaemonResponse::JogStoppedOnBlur {
                     blur_stop_count: self.blur_stop_count,
@@ -430,6 +437,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 if let Some(live) = self.live.take() {
                     live.stop_motion();
                     drop(live);
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveSetDryRunUnlocked { unlocked } => {
+                if let Some(ref mut live) = self.live {
+                    live.set_dry_run_unlocked(*unlocked);
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
@@ -633,27 +646,41 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::SimConfirmToolFixture => {
                 live.confirm_tool_fixture();
             }
-            DaemonRequest::SimAbortJob | DaemonRequest::SimRequestPause => {
-                live.stop_motion();
+            DaemonRequest::SimRequestPause => {
+                live.pause_job();
+            }
+            DaemonRequest::SimResumeJob => {
+                live.resume_job();
+            }
+            DaemonRequest::SimAbortJob => {
+                live.abort_job();
+            }
+            DaemonRequest::SimSetFeedOverride { pct } => {
+                live.set_feed_override(*pct);
             }
             DaemonRequest::SimHomeXy => {
                 live.start_home_xy(&profile)?;
             }
-            DaemonRequest::SimStartJob | DaemonRequest::SimResumeJob => {
-                return Err(DaemonError::Ipc(
-                    "exécution automatique de fichier .sbp interdite en LEVEL 5 (réservée à M13)"
-                        .to_owned(),
-                ));
+            DaemonRequest::SimStartJob => {
+                let plan = self.sim.engine.plan().ok_or_else(|| {
+                    DaemonError::Ipc(
+                        "aucun fichier .sbp chargé — ouvrez un .sbp avant de démarrer".to_owned(),
+                    )
+                })?;
+                live.start_dry_run_job(plan, self.sim.engine.timeline(), &profile)?;
+            }
+            DaemonRequest::RunPostJobSequence => {
+                live.run_post_job_park(&profile)?;
             }
             DaemonRequest::SimToggleDust { .. } => {
                 return Err(DaemonError::Ipc(
-                    "commande de sortie numérique (0xF0 / aspiration) interdite en LEVEL 5 (OUT == 0x00 exigé)"
+                    "commande de sortie numérique (0xF0 / aspiration) interdite en LEVEL 5/6 (OUT == 0x00 exigé)"
                         .to_owned(),
                 ));
             }
             _ => {
                 return Err(DaemonError::Ipc(
-                    "action non autorisée en mode réel LEVEL 5 (M12.1 — déplacements manuels et zéros manuels uniquement)"
+                    "action non autorisée en mode réel LEVEL 5/6 (broche et sorties 0xF0 verrouillées à 0x00)"
                         .to_owned(),
                 ));
             }

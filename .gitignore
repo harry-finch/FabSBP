@@ -15,4 +15,5 @@ branding/illustrations/*-source.txt
 captures/raw/
 docs/hardware/collecte-m1/resultat-*
 docs/hardware/collecte-m1/photos/
+docs/hardware/*.mp4
 docs/protocol/collecte-m2/captures/

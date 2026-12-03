@@ -47,6 +47,18 @@ export interface WorkshopJob {
 
 export const WORKSHOP_JOBS: WorkshopJob[] = [
   {
+    id: 'test-air-m2',
+    name: 'test-air-m2.sbp',
+    sizeXMm: 40,
+    sizeYMm: 40,
+    thicknessMm: 10,
+    safeZMm: 20,
+    declaredZSurface: 'stock_top',
+    events: 18,
+    arcs: 1,
+    durationStr: '00:24',
+  },
+  {
     id: 'tr9',
     name: 'tr9.sbp',
     sizeXMm: 567,
@@ -187,8 +199,26 @@ class MockMachine {
     this.loadedJob !== null && this.zRefTrusted && this.establishedZSurface !== this.loadedJob.declaredZSurface,
   );
 
+  // État liaison V2xx réelle (`M12.1` / `M12.2` / `M13`).
+  liveMode = $state(false);
+  liveDryRunUnlocked = $state(false);
+  liveInhibitedOutputs = $state(0);
+  liveMoving = $state(false);
+  liveLastError = $state<string | null>(null);
+  liveActiveOperation = $state<string | null>(null);
+  livePlateReminder = $state(false);
+  liveHomingRepeatabilityMm = $state<[number, number] | null>(null);
+  liveZProbeRepeatabilityMm = $state<number | null>(null);
+  in1ZPlateHigh = $state(true);
+  in2XProx = $state(false);
+  in3YProx = $state(false);
+  in4Stop = $state(false);
+
   // Vérification de débordement plateau 600 × 1200 mm selon l'origine travail active.
   envelopeOutOfBounds = $derived.by(() => {
+    if (this.liveMode && !this.xyHomed) {
+      return false;
+    }
     if (this.livePreview) {
       const minX = this.originOffsetX + this.livePreview.bounds_min_mm[0];
       const maxX = this.originOffsetX + this.livePreview.bounds_max_mm[0];
@@ -228,28 +258,29 @@ class MockMachine {
       : (this.loadedJob?.durationStr ?? '09:49'),
   );
 
-  spindleRunning = $derived(this.situation === 'running');
+  spindleRunning = $derived(!this.liveMode && this.situation === 'running');
   feedOverridePct = $state(100);
   jogStepMm = $state(10);
   jogSpeedMmS = $state(25);
   jogContinuous = $state(false);
   jogActiveAxis = $state<string | null>(null);
-  liveMode = $state(false);
-  liveMoving = $state(false);
-  liveLastError = $state<string | null>(null);
-  liveActiveOperation = $state<string | null>(null);
-  livePlateReminder = $state(false);
-  liveHomingRepeatabilityMm = $state<[number, number] | null>(null);
-  liveZProbeRepeatabilityMm = $state<number | null>(null);
-  in1ZPlateHigh = $state(true);
-  in2XProx = $state(false);
-  in3YProx = $state(false);
-  in4Stop = $state(false);
   private continuousTimer: ReturnType<typeof setInterval> | null = null;
   private continuousInFlight = false;
 
-  canStart = $derived(
-    !this.liveMode &&
+  canStart = $derived.by(() => {
+    if (this.liveMode) {
+      return (
+        this.liveDryRunUnlocked &&
+        this.loadedJob !== null &&
+        (this.situation === 'ready' || this.situation === 'paused') &&
+        this.xOriginTrusted &&
+        this.yOriginTrusted &&
+        this.zRefTrusted &&
+        !this.envelopeOutOfBounds &&
+        !this.joggedDuringPause
+      );
+    }
+    return (
       this.loadedJob !== null &&
       (this.situation === 'ready' || this.situation === 'paused') &&
       this.xyHomed &&
@@ -261,15 +292,18 @@ class MockMachine {
       this.preflightBlockers.length === 0 &&
       (!daemon.isTauri || this.workflow.pre_job_ready) &&
       !this.joggedDuringPause &&
-      (this.scenario !== 'recovery' || this.recoveryReady),
-  );
+      (this.scenario !== 'recovery' || this.recoveryReady)
+    );
+  });
 
-  canPause = $derived(!this.liveMode && this.situation === 'running');
+  canPause = $derived(this.situation === 'running');
   canStop = $derived(this.liveMode || this.situation === 'running' || this.situation === 'paused');
 
   // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
   syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
     this.liveMode = snap.live_mode;
+    this.liveDryRunUnlocked = snap.live_dry_run_unlocked;
+    this.liveInhibitedOutputs = snap.live_inhibited_outputs;
     this.liveMoving = snap.live_moving;
     this.liveLastError = snap.live_last_error;
     this.liveActiveOperation = snap.live_active_operation;
@@ -299,18 +333,31 @@ class MockMachine {
     if (preview) {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
       const sizeY = Math.max(0, Math.round(preview.bounds_max_mm[1] - preview.bounds_min_mm[1]));
-      this.loadedJob = {
-        id: preview.source_file,
-        name: preview.source_file,
-        sizeXMm: sizeX,
-        sizeYMm: sizeY,
-        thicknessMm: preview.declared_material_thickness_mm ?? 18,
-        safeZMm: preview.declared_safe_z_mm ?? 20,
-        declaredZSurface: preview.declared_z_surface ?? 'stock_top',
-        events: preview.total_events,
-        arcs: 0,
-        durationStr: formatSecondsHms(preview.planned_duration_s),
-      };
+      const durationStr = formatSecondsHms(preview.planned_duration_s);
+      const declaredZSurface = preview.declared_z_surface ?? 'stock_top';
+      const thicknessMm = preview.declared_material_thickness_mm ?? 18;
+      const safeZMm = preview.declared_safe_z_mm ?? 20;
+      if (
+        !this.loadedJob ||
+        this.loadedJob.name !== preview.source_file ||
+        this.loadedJob.events !== preview.total_events ||
+        this.loadedJob.sizeXMm !== sizeX ||
+        this.loadedJob.sizeYMm !== sizeY ||
+        this.loadedJob.declaredZSurface !== declaredZSurface
+      ) {
+        this.loadedJob = {
+          id: preview.source_file,
+          name: preview.source_file,
+          sizeXMm: sizeX,
+          sizeYMm: sizeY,
+          thicknessMm,
+          safeZMm,
+          declaredZSurface,
+          events: preview.total_events,
+          arcs: 0,
+          durationStr,
+        };
+      }
     }
 
     const ms = snap.machine_state;
@@ -510,6 +557,20 @@ class MockMachine {
     try {
       await daemon.disconnectLive();
       ui.toast('ShopBot V2xx déconnectée proprement (IFC_ENABLE = 0) — retour en Simulation.');
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
+  async setLiveDryRunUnlocked(unlocked: boolean) {
+    if (!daemon.isTauri || !this.liveMode) return;
+    try {
+      await daemon.setLiveDryRunUnlocked(unlocked);
+      ui.toast(
+        unlocked
+          ? 'LEVEL 6 activé : exécution à vide autorisée (broche OFF, sorties 0xF0 inhibées).'
+          : 'Retour en LEVEL 5 : mouvements manuels seuls.',
+      );
     } catch (err) {
       ui.toast(String(err));
     }
@@ -1006,10 +1067,17 @@ class MockMachine {
     if (!this.canStop) return;
     if (daemon.isTauri && this.liveMode) {
       this.stopContinuousJog();
-      void daemon
-        .stopLiveMotion()
-        .then(() => ui.toast('Arrêt contrôlé (0x78) envoyé au contrôleur ShopBot V2xx.'))
-        .catch((err) => ui.toast(String(err)));
+      if (this.situation === 'running' || this.situation === 'paused') {
+        void daemon
+          .sendAction({ kind: 'sim_abort_job' })
+          .then(() => ui.toast('Abandon propre envoyé : 0x78 + dégagement Z sécurité + désarmement (OUT = 0x00).'))
+          .catch((err) => ui.toast(String(err)));
+      } else {
+        void daemon
+          .stopLiveMotion()
+          .then(() => ui.toast('Arrêt contrôlé (0x78) envoyé au contrôleur ShopBot V2xx.'))
+          .catch((err) => ui.toast(String(err)));
+      }
       return;
     }
     if (daemon.isTauri) {
@@ -1047,6 +1115,9 @@ class MockMachine {
   }
 
   stopJogOnBlur() {
+    if (this.situation === 'running' || this.situation === 'paused') {
+      return;
+    }
     if (this.jogActiveAxis || this.continuousTimer !== null || (this.liveMode && this.liveMoving)) {
       this.stopContinuousJog();
       ui.toast(t('safety.blurToast'));
