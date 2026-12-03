@@ -71,6 +71,12 @@ pub enum LiveDryRunStep {
         source_line: usize,
         duration_s: f64,
     },
+    /// Indefinite operator pause (`PAUSE` or `PAUSE "message"`) awaiting explicit Resume/Stop (`AUD-003`).
+    OperatorPause {
+        event_index: usize,
+        source_line: usize,
+        message: Option<String>,
+    },
     /// Spindle or output intent explicitly inhibited in `LEVEL 6` dry-run (`OUT == 0x00`).
     InhibitedOutput {
         event_index: usize,
@@ -688,19 +694,19 @@ fn stream_blocks_interruptible(
 fn safe_retract_z(
     link: &mut Cp210xReadOnlyLink,
     safe_z_steps: i32,
+    stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
     let cur_z = telemetry.lock().map_or(0, |g| g.axis_steps[2]);
     let dz = safe_z_steps - cur_z;
     if dz > 0 {
-        let no_stop = Arc::new(AtomicBool::new(false));
         execute_move_segments(
             link,
             &[ManualMoveSegment {
                 delta_steps: [0, 0, dz],
                 cruise_speed_mm_s: 20.0_f64.min(MANUAL_MAX_SPEED_Z_MM_S),
             }],
-            &no_stop,
+            stop_flag,
             telemetry,
         )?;
     }
@@ -711,19 +717,28 @@ fn wait_while_paused(
     link: &mut Cp210xReadOnlyLink,
     paused_steps: [i32; 3],
     safe_z_steps: i32,
+    pause_label: Option<&str>,
     controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<bool, ProtocolError> {
     // Retract Z cleanly to SafeZ just like SB3 (`05-pause-reprise-abandon.pcapng`).
+    // Pass `controls.stop_flag` so pressing Stop during pause retract interrupts immediately (`AUD-006`).
     set_active_op(telemetry, Some("Pause — dégagement Z sécurité..."));
-    safe_retract_z(link, safe_z_steps, telemetry)?;
+    safe_retract_z(link, safe_z_steps, controls.stop_flag, telemetry)?;
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
 
     controls.pause_flag.store(false, Ordering::SeqCst);
     controls.resume_flag.store(false, Ordering::SeqCst);
+    let op_text = pause_label.map_or_else(
+        || "En pause (LEVEL 6) — Reprendre ou Stop".to_owned(),
+        ToOwned::to_owned,
+    );
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.job_phase = LiveJobPhase::Paused;
-        guard.active_operation = Some("En pause (LEVEL 6) — Reprendre ou Stop".to_owned());
+        guard.active_operation = Some(op_text);
     }
 
     // Idle poll 0xE0 at ~10 Hz until Resume or Stop.
@@ -789,7 +804,10 @@ fn clean_abort_disarm(
 ) -> Result<(), ProtocolError> {
     if !in4_fault {
         set_active_op(telemetry, Some("Abandon — dégagement Z sécurité..."));
-        let _ = safe_retract_z(link, safe_z_steps, telemetry);
+        // Use a dedicated fresh flag so the triggering software Stop still performs the safe
+        // Z-clear retract, while hardware IN4 continues to halt immediately inside execute_move_segments.
+        let retract_stop = Arc::new(AtomicBool::new(false));
+        let _ = safe_retract_z(link, safe_z_steps, &retract_stop, telemetry);
     }
     // Send session reset `0xC0 00 00 00 00 FF` (zero `0xF0` non-zero!) matching SB3 `05`.
     let _ = exchange_st50(
@@ -874,8 +892,14 @@ pub(crate) fn execute_dry_run_job(
         if controls.pause_flag.load(Ordering::SeqCst) {
             let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
             let p0 = Instant::now();
-            let resumed =
-                wait_while_paused(link, cur, job.safe_z_machine_steps, controls, telemetry)?;
+            let resumed = wait_while_paused(
+                link,
+                cur,
+                job.safe_z_machine_steps,
+                None,
+                controls,
+                telemetry,
+            )?;
             paused_total_s += p0.elapsed().as_secs_f64();
             if !resumed {
                 return clean_abort_disarm(link, job.safe_z_machine_steps, false, telemetry);
@@ -927,6 +951,7 @@ pub(crate) fn execute_dry_run_job(
                             link,
                             cur,
                             job.safe_z_machine_steps,
+                            None,
                             controls,
                             telemetry,
                         )?;
@@ -943,7 +968,40 @@ pub(crate) fn execute_dry_run_job(
                     thread::sleep(Duration::from_millis(50));
                 }
                 if let Ok(mut guard) = telemetry.lock() {
-                    guard.job_completed_events = *event_index;
+                    guard.job_completed_events = *event_index + 1;
+                    guard.job_elapsed_active_s =
+                        (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
+                    guard.job_paused_s = paused_total_s;
+                }
+                step_idx += 1;
+            }
+            LiveDryRunStep::OperatorPause {
+                event_index,
+                source_line,
+                message,
+            } => {
+                let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                let label = match message {
+                    Some(msg) if !msg.trim().is_empty() => {
+                        format!("Pause opérateur (l.{source_line}) : {msg}")
+                    }
+                    _ => format!("Pause opérateur (l.{source_line}) — Reprendre ou Stop"),
+                };
+                let p0 = Instant::now();
+                let resumed = wait_while_paused(
+                    link,
+                    cur,
+                    job.safe_z_machine_steps,
+                    Some(&label),
+                    controls,
+                    telemetry,
+                )?;
+                paused_total_s += p0.elapsed().as_secs_f64();
+                if !resumed {
+                    return clean_abort_disarm(link, job.safe_z_machine_steps, false, telemetry);
+                }
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.job_completed_events = *event_index + 1;
                     guard.job_elapsed_active_s =
                         (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
                     guard.job_paused_s = paused_total_s;
@@ -1005,6 +1063,7 @@ pub(crate) fn execute_dry_run_job(
                                 link,
                                 paused_at,
                                 job.safe_z_machine_steps,
+                                None,
                                 controls,
                                 telemetry,
                             )?;
@@ -1128,6 +1187,7 @@ pub(crate) fn execute_dry_run_job(
                                 link,
                                 paused_at,
                                 job.safe_z_machine_steps,
+                                None,
                                 controls,
                                 telemetry,
                             )?;
@@ -1169,57 +1229,82 @@ pub(crate) fn execute_dry_run_job(
                 feed_mm_s,
                 ..
             } => {
-                let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
-                let eff_speed = (*feed_mm_s * override_scale).max(3.5);
-                set_active_op(
-                    telemetry,
-                    Some(&format!(
-                        "Arc CG (ev {}/{}, avance {}%)",
-                        event_index + 1,
-                        job.total_plan_events,
-                        override_pct
-                    )),
-                );
-                let blocks = encode_ramped_arc_steps(
-                    cur,
-                    *target_machine_mm,
-                    *center_offset_xy_mm,
-                    *clockwise,
-                    eff_speed,
-                )?;
-                let cum_steps = compute_cumulative_block_steps(cur, &blocks);
-                match stream_blocks_interruptible(
-                    link,
-                    cur,
-                    &blocks,
-                    &cum_steps,
-                    None,
-                    job_start,
-                    paused_total_s,
-                    controls,
-                    telemetry,
-                )? {
-                    StreamOutcome::Finished => {
-                        if let Ok(mut guard) = telemetry.lock() {
-                            guard.job_completed_events = *event_index + 1;
-                            guard.job_elapsed_active_s =
-                                (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
-                            guard.job_paused_s = paused_total_s;
+                // Loop until the arc genuinely finishes, handling arbitrary repeated pauses,
+                // aborts, or IN4 stops without ever discarding a secondary outcome (`AUD-006`).
+                let initial_cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                let orig_mm = steps_to_mm(initial_cur);
+                let cx = orig_mm.x + center_offset_xy_mm.0;
+                let cy = orig_mm.y + center_offset_xy_mm.1;
+                let mut arc_start = initial_cur;
+
+                loop {
+                    let cur_mm = steps_to_mm(arc_start);
+                    let ov_now = controls
+                        .feed_override_pct
+                        .load(Ordering::Relaxed)
+                        .clamp(25, 150);
+                    let eff_speed = (*feed_mm_s * (f64::from(ov_now) / 100.0)).max(3.5);
+                    set_active_op(
+                        telemetry,
+                        Some(&format!(
+                            "Arc CG (ev {}/{}, avance {}%)",
+                            event_index + 1,
+                            job.total_plan_events,
+                            ov_now
+                        )),
+                    );
+                    let blocks = encode_ramped_arc_steps(
+                        arc_start,
+                        *target_machine_mm,
+                        (cx - cur_mm.x, cy - cur_mm.y),
+                        *clockwise,
+                        eff_speed,
+                    )?;
+                    let cum_steps = compute_cumulative_block_steps(arc_start, &blocks);
+                    match stream_blocks_interruptible(
+                        link,
+                        arc_start,
+                        &blocks,
+                        &cum_steps,
+                        None,
+                        job_start,
+                        paused_total_s,
+                        controls,
+                        telemetry,
+                    )? {
+                        StreamOutcome::Finished => {
+                            if let Ok(mut guard) = telemetry.lock() {
+                                guard.job_completed_events = *event_index + 1;
+                                guard.job_elapsed_active_s =
+                                    (job_start.elapsed().as_secs_f64() - paused_total_s).max(0.0);
+                                guard.job_paused_s = paused_total_s;
+                            }
+                            step_idx += 1;
+                            break;
                         }
-                        step_idx += 1;
-                    }
-                    StreamOutcome::Paused => {
-                        let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
-                        let p0 = Instant::now();
-                        let resumed = wait_while_paused(
-                            link,
-                            paused_at,
-                            job.safe_z_machine_steps,
-                            controls,
-                            telemetry,
-                        )?;
-                        paused_total_s += p0.elapsed().as_secs_f64();
-                        if !resumed {
+                        StreamOutcome::Paused => {
+                            let paused_at = telemetry.lock().map_or(arc_start, |g| g.axis_steps);
+                            let p0 = Instant::now();
+                            let resumed = wait_while_paused(
+                                link,
+                                paused_at,
+                                job.safe_z_machine_steps,
+                                None,
+                                controls,
+                                telemetry,
+                            )?;
+                            paused_total_s += p0.elapsed().as_secs_f64();
+                            if !resumed {
+                                return clean_abort_disarm(
+                                    link,
+                                    job.safe_z_machine_steps,
+                                    false,
+                                    telemetry,
+                                );
+                            }
+                            arc_start = paused_at;
+                        }
+                        StreamOutcome::Aborted => {
                             return clean_abort_disarm(
                                 link,
                                 job.safe_z_machine_steps,
@@ -1227,50 +1312,31 @@ pub(crate) fn execute_dry_run_job(
                                 telemetry,
                             );
                         }
-                        // Finish remaining arc cleanly with updated center offset from `paused_at`.
-                        let cur_mm = steps_to_mm(paused_at);
-                        let orig_mm = steps_to_mm(cur);
-                        let cx = orig_mm.x + center_offset_xy_mm.0;
-                        let cy = orig_mm.y + center_offset_xy_mm.1;
-                        let rem_blocks = encode_ramped_arc_steps(
-                            paused_at,
-                            *target_machine_mm,
-                            (cx - cur_mm.x, cy - cur_mm.y),
-                            *clockwise,
-                            eff_speed,
-                        )?;
-                        let rem_cum = compute_cumulative_block_steps(paused_at, &rem_blocks);
-                        let _ = stream_blocks_interruptible(
-                            link,
-                            paused_at,
-                            &rem_blocks,
-                            &rem_cum,
-                            None,
-                            job_start,
-                            paused_total_s,
-                            controls,
-                            telemetry,
-                        )?;
-                        step_idx += 1;
-                    }
-                    StreamOutcome::Aborted => {
-                        return clean_abort_disarm(
-                            link,
-                            job.safe_z_machine_steps,
-                            false,
-                            telemetry,
-                        );
-                    }
-                    StreamOutcome::In4Fault => {
-                        return clean_abort_disarm(link, job.safe_z_machine_steps, true, telemetry);
+                        StreamOutcome::In4Fault => {
+                            return clean_abort_disarm(
+                                link,
+                                job.safe_z_machine_steps,
+                                true,
+                                telemetry,
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    // Final idle confirmation (`0xE0`), verifying `OUT == 0x00`.
+    // Final idle confirmation (`0xE0`), strictly verifying `OUT == 0x00` and no IN4 stop (`AUD-006`).
     let st_end = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+    if st_end.outputs_low != 0 {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "alerte sécurité fin de job LEVEL 6 : OUT=0x{:02X} non nul",
+            st_end.outputs_low
+        )));
+    }
+    if st_end.in4_stop_triggered() {
+        return clean_abort_disarm(link, job.safe_z_machine_steps, true, telemetry);
+    }
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.active_operation = None;

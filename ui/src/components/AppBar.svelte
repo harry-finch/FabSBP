@@ -38,9 +38,12 @@
         class="file-chip"
         class:open
         type="button"
+        disabled={mock.situation === 'running' || mock.situation === 'paused'}
         aria-haspopup="menu"
         aria-expanded={open}
-        use:tip={t('file.nameHint')}
+        use:tip={mock.situation === 'running' || mock.situation === 'paused'
+          ? 'Fichier verrouillé pendant le job actif ou en pause'
+          : t('file.nameHint')}
         onclick={toggle}
       >
         <FileCode2 size={14} />

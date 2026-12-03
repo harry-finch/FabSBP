@@ -146,7 +146,15 @@
     {/if}
 
     <div class="right-tools">
-      <button class="btn primary sm" type="button" onclick={() => void mock.openNativeSbpFile()}>
+      <button
+        class="btn primary sm"
+        type="button"
+        disabled={mock.situation === 'running' || mock.situation === 'paused'}
+        use:tip={mock.situation === 'running' || mock.situation === 'paused'
+          ? 'Fichier verrouillé pendant l’exécution ou la pause — arrêtez le job pour changer de fichier'
+          : 'Ouvrir un fichier .sbp depuis le disque'}
+        onclick={() => void mock.openNativeSbpFile()}
+      >
         <FolderOpen size={12} />
         Ouvrir .sbp…
       </button>

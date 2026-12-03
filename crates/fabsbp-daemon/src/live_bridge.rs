@@ -532,150 +532,12 @@ impl LiveManualBridge {
         let max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
             .min(MANUAL_MAX_SPEED_Z_MM_S);
 
-        let mut modal_move_xy_s = 25.0_f64;
-        let mut modal_move_z_s = 10.0_f64;
-        let mut modal_jog_xy_s = 45.0_f64.min(max_xy);
-        let mut modal_jog_z_s = 18.0_f64.min(max_z);
-        let mut steps = Vec::with_capacity(plan.events.len());
-        let mut last_work = Point3Mm {
+        let start_work = Point3Mm {
             x: tel.position_mm.x - origin.x,
             y: tel.position_mm.y - origin.y,
             z: tel.position_mm.z - origin.z,
         };
-
-        for (event_index, ev) in plan.events.iter().enumerate() {
-            match &ev.kind {
-                ExecutionEventKind::SetSpeeds {
-                    move_xy_mm_min,
-                    move_z_mm_min,
-                    jog_xy_mm_min,
-                    jog_z_mm_min,
-                } => {
-                    if let Some(v) = move_xy_mm_min {
-                        modal_move_xy_s = (v / 60.0).clamp(3.5, max_xy);
-                    }
-                    if let Some(v) = move_z_mm_min {
-                        modal_move_z_s = (v / 60.0).clamp(3.5, max_z);
-                    }
-                    if let Some(v) = jog_xy_mm_min {
-                        modal_jog_xy_s = (v / 60.0).clamp(5.0, max_xy);
-                    }
-                    if let Some(v) = jog_z_mm_min {
-                        modal_jog_z_s = (v / 60.0).clamp(5.0, max_z);
-                    }
-                }
-                ExecutionEventKind::LinearMove {
-                    target_mm,
-                    feed_xy_mm_min,
-                    feed_z_mm_min,
-                } => {
-                    let only_z = (target_mm.x - last_work.x).abs() < 1e-4
-                        && (target_mm.y - last_work.y).abs() < 1e-4;
-                    let feed = if only_z {
-                        feed_z_mm_min.map_or(modal_move_z_s, |v| (v / 60.0).clamp(3.5, max_z))
-                    } else {
-                        feed_xy_mm_min.map_or(modal_move_xy_s, |v| (v / 60.0).clamp(3.5, max_xy))
-                    };
-                    let mx = origin.x + target_mm.x;
-                    let my = origin.y + target_mm.y;
-                    let mz = origin.z + target_mm.z;
-                    steps.push(LiveDryRunStep::Linear {
-                        event_index,
-                        source_line: ev.span.line,
-                        target_steps: [
-                            (mx * STEPS_PER_MM_XY).round() as i32,
-                            (my * STEPS_PER_MM_XY).round() as i32,
-                            (mz * STEPS_PER_MM_Z).round() as i32,
-                        ],
-                        feed_mm_s: feed,
-                        is_rapid: false,
-                    });
-                    last_work = *target_mm;
-                }
-                ExecutionEventKind::RapidMove {
-                    target_mm,
-                    jog_xy_mm_min,
-                    jog_z_mm_min,
-                } => {
-                    let only_z = (target_mm.x - last_work.x).abs() < 1e-4
-                        && (target_mm.y - last_work.y).abs() < 1e-4;
-                    let feed = if only_z {
-                        jog_z_mm_min.map_or(modal_jog_z_s, |v| (v / 60.0).clamp(5.0, max_z))
-                    } else {
-                        jog_xy_mm_min.map_or(modal_jog_xy_s, |v| (v / 60.0).clamp(5.0, max_xy))
-                    };
-                    let mx = origin.x + target_mm.x;
-                    let my = origin.y + target_mm.y;
-                    let mz = origin.z + target_mm.z;
-                    steps.push(LiveDryRunStep::Linear {
-                        event_index,
-                        source_line: ev.span.line,
-                        target_steps: [
-                            (mx * STEPS_PER_MM_XY).round() as i32,
-                            (my * STEPS_PER_MM_XY).round() as i32,
-                            (mz * STEPS_PER_MM_Z).round() as i32,
-                        ],
-                        feed_mm_s: feed,
-                        is_rapid: true,
-                    });
-                    last_work = *target_mm;
-                }
-                ExecutionEventKind::ArcMove {
-                    target_mm,
-                    center_offset_xy_mm,
-                    clockwise,
-                    feed_xy_mm_min,
-                } => {
-                    let feed =
-                        feed_xy_mm_min.map_or(modal_move_xy_s, |v| (v / 60.0).clamp(3.5, max_xy));
-                    steps.push(LiveDryRunStep::Arc {
-                        event_index,
-                        source_line: ev.span.line,
-                        target_machine_mm: Point3Mm {
-                            x: origin.x + target_mm.x,
-                            y: origin.y + target_mm.y,
-                            z: origin.z + target_mm.z,
-                        },
-                        center_offset_xy_mm: *center_offset_xy_mm,
-                        clockwise: *clockwise,
-                        feed_mm_s: feed,
-                    });
-                    last_work = *target_mm;
-                }
-                ExecutionEventKind::ProgrammedPause {
-                    duration_seconds: Some(secs),
-                    ..
-                } if *secs > 0.0 => {
-                    steps.push(LiveDryRunStep::Dwell {
-                        event_index,
-                        source_line: ev.span.line,
-                        duration_s: *secs,
-                    });
-                }
-                ExecutionEventKind::SpindleIntent(intent) => {
-                    let label = match intent {
-                        SpindleIntent::Start => "Broche ON (C6/OUT1)".to_owned(),
-                        SpindleIntent::Stop => "Broche OFF (C7)".to_owned(),
-                        SpindleIntent::SetSpeed { rpm } => {
-                            format!("Consigne broche {rpm:.0} tr/min")
-                        }
-                    };
-                    steps.push(LiveDryRunStep::InhibitedOutput {
-                        event_index,
-                        source_line: ev.span.line,
-                        label,
-                    });
-                }
-                ExecutionEventKind::OutputIntent { output, active } => {
-                    steps.push(LiveDryRunStep::InhibitedOutput {
-                        event_index,
-                        source_line: ev.span.line,
-                        label: format!("Sortie OUT{output} {}", if *active { "ON" } else { "OFF" }),
-                    });
-                }
-                _ => {}
-            }
-        }
+        let steps = compile_plan_to_dry_run_steps(plan, origin, start_work, max_xy, max_z);
 
         let safe_z_work = plan
             .metadata_hints
@@ -1003,6 +865,194 @@ impl LiveManualBridge {
             tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
         (z_trusted, z_surface)
     }
+
+    /// Returns `true` when a `LEVEL 6` dry-run job is currently running or paused (`AUD-009`).
+    #[must_use]
+    pub fn has_active_job(&self) -> bool {
+        matches!(
+            self.session.telemetry().job_phase,
+            LiveJobPhase::Running | LiveJobPhase::Paused
+        )
+    }
+}
+
+/// Converts a compiled `ExecutionPlan` into `LEVEL 6` dry-run steps exhaustively (`AUD-003`).
+///
+/// Pure and testable without USB hardware:
+/// - Timed `PAUSE <secs > 0>` -> `LiveDryRunStep::Dwell`
+/// - Indefinite `PAUSE` / `PAUSE "message"` / `PAUSE 0` -> `LiveDryRunStep::OperatorPause`
+/// - All spindle & digital output intents -> `LiveDryRunStep::InhibitedOutput` (`OUT == 0x00`)
+/// - Exhaustive match on `ExecutionEventKind` (no silent `_ => {}` wildcard!).
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+pub fn compile_plan_to_dry_run_steps(
+    plan: &ExecutionPlan,
+    origin: Point3Mm,
+    start_work: Point3Mm,
+    max_xy_mm_s: f64,
+    max_z_mm_s: f64,
+) -> Vec<LiveDryRunStep> {
+    let clamp_speed = |val: f64, floor: f64, ceil: f64| {
+        let hi = ceil.max(0.5);
+        let lo = floor.min(hi);
+        val.clamp(lo, hi)
+    };
+    let mut steps = Vec::with_capacity(plan.events.len());
+    let mut modal_move_xy_s = clamp_speed(25.0, 3.5, max_xy_mm_s);
+    let mut modal_move_z_s = clamp_speed(10.0, 3.5, max_z_mm_s);
+    let mut modal_jog_xy_s = clamp_speed(45.0, 5.0, max_xy_mm_s);
+    let mut modal_jog_z_s = clamp_speed(18.0, 5.0, max_z_mm_s);
+    let mut last_work = start_work;
+
+    for (event_index, ev) in plan.events.iter().enumerate() {
+        match &ev.kind {
+            ExecutionEventKind::SetSpeeds {
+                move_xy_mm_min,
+                move_z_mm_min,
+                jog_xy_mm_min,
+                jog_z_mm_min,
+            } => {
+                if let Some(v) = move_xy_mm_min {
+                    modal_move_xy_s = clamp_speed(v / 60.0, 3.5, max_xy_mm_s);
+                }
+                if let Some(v) = move_z_mm_min {
+                    modal_move_z_s = clamp_speed(v / 60.0, 3.5, max_z_mm_s);
+                }
+                if let Some(v) = jog_xy_mm_min {
+                    modal_jog_xy_s = clamp_speed(v / 60.0, 5.0, max_xy_mm_s);
+                }
+                if let Some(v) = jog_z_mm_min {
+                    modal_jog_z_s = clamp_speed(v / 60.0, 5.0, max_z_mm_s);
+                }
+            }
+            ExecutionEventKind::LinearMove {
+                target_mm,
+                feed_xy_mm_min,
+                feed_z_mm_min,
+            } => {
+                let only_z = (target_mm.x - last_work.x).abs() < 1e-4
+                    && (target_mm.y - last_work.y).abs() < 1e-4;
+                let feed = if only_z {
+                    feed_z_mm_min.map_or(modal_move_z_s, |v| clamp_speed(v / 60.0, 3.5, max_z_mm_s))
+                } else {
+                    feed_xy_mm_min
+                        .map_or(modal_move_xy_s, |v| clamp_speed(v / 60.0, 3.5, max_xy_mm_s))
+                };
+                let mx = origin.x + target_mm.x;
+                let my = origin.y + target_mm.y;
+                let mz = origin.z + target_mm.z;
+                steps.push(LiveDryRunStep::Linear {
+                    event_index,
+                    source_line: ev.span.line,
+                    target_steps: [
+                        (mx * STEPS_PER_MM_XY).round() as i32,
+                        (my * STEPS_PER_MM_XY).round() as i32,
+                        (mz * STEPS_PER_MM_Z).round() as i32,
+                    ],
+                    feed_mm_s: feed,
+                    is_rapid: false,
+                });
+                last_work = *target_mm;
+            }
+            ExecutionEventKind::RapidMove {
+                target_mm,
+                jog_xy_mm_min,
+                jog_z_mm_min,
+            } => {
+                let only_z = (target_mm.x - last_work.x).abs() < 1e-4
+                    && (target_mm.y - last_work.y).abs() < 1e-4;
+                let feed = if only_z {
+                    jog_z_mm_min.map_or(modal_jog_z_s, |v| clamp_speed(v / 60.0, 5.0, max_z_mm_s))
+                } else {
+                    jog_xy_mm_min
+                        .map_or(modal_jog_xy_s, |v| clamp_speed(v / 60.0, 5.0, max_xy_mm_s))
+                };
+                let mx = origin.x + target_mm.x;
+                let my = origin.y + target_mm.y;
+                let mz = origin.z + target_mm.z;
+                steps.push(LiveDryRunStep::Linear {
+                    event_index,
+                    source_line: ev.span.line,
+                    target_steps: [
+                        (mx * STEPS_PER_MM_XY).round() as i32,
+                        (my * STEPS_PER_MM_XY).round() as i32,
+                        (mz * STEPS_PER_MM_Z).round() as i32,
+                    ],
+                    feed_mm_s: feed,
+                    is_rapid: true,
+                });
+                last_work = *target_mm;
+            }
+            ExecutionEventKind::ArcMove {
+                target_mm,
+                center_offset_xy_mm,
+                clockwise,
+                feed_xy_mm_min,
+            } => {
+                let feed = feed_xy_mm_min
+                    .map_or(modal_move_xy_s, |v| clamp_speed(v / 60.0, 3.5, max_xy_mm_s));
+                steps.push(LiveDryRunStep::Arc {
+                    event_index,
+                    source_line: ev.span.line,
+                    target_machine_mm: Point3Mm {
+                        x: origin.x + target_mm.x,
+                        y: origin.y + target_mm.y,
+                        z: origin.z + target_mm.z,
+                    },
+                    center_offset_xy_mm: *center_offset_xy_mm,
+                    clockwise: *clockwise,
+                    feed_mm_s: feed,
+                });
+                last_work = *target_mm;
+            }
+            ExecutionEventKind::ProgrammedPause {
+                duration_seconds: Some(secs),
+                ..
+            } if *secs > 0.0 => {
+                steps.push(LiveDryRunStep::Dwell {
+                    event_index,
+                    source_line: ev.span.line,
+                    duration_s: *secs,
+                });
+            }
+            ExecutionEventKind::ProgrammedPause { message, .. } => {
+                steps.push(LiveDryRunStep::OperatorPause {
+                    event_index,
+                    source_line: ev.span.line,
+                    message: message.clone(),
+                });
+            }
+            ExecutionEventKind::SpindleIntent(intent) => {
+                let label = match intent {
+                    SpindleIntent::Start => "Broche ON (C6/OUT1)".to_owned(),
+                    SpindleIntent::Stop => "Broche OFF (C7)".to_owned(),
+                    SpindleIntent::SetSpeed { rpm } => {
+                        format!("Consigne broche {rpm:.0} tr/min")
+                    }
+                };
+                steps.push(LiveDryRunStep::InhibitedOutput {
+                    event_index,
+                    source_line: ev.span.line,
+                    label,
+                });
+            }
+            ExecutionEventKind::OutputIntent { output, active } => {
+                steps.push(LiveDryRunStep::InhibitedOutput {
+                    event_index,
+                    source_line: ev.span.line,
+                    label: format!("Sortie OUT{output} {}", if *active { "ON" } else { "OFF" }),
+                });
+            }
+            ExecutionEventKind::SetUnit { .. }
+            | ExecutionEventKind::AssertUnit { .. }
+            | ExecutionEventKind::SetDistanceMode { .. }
+            | ExecutionEventKind::SetVariable { .. }
+            | ExecutionEventKind::SetMetadata { .. }
+            | ExecutionEventKind::SetupHookIntent { .. }
+            | ExecutionEventKind::ProgramEnd => {}
+        }
+    }
+    steps
 }
 
 /// Computes the safe continuous-jog Z travel budget (`mm`) honoring the spoilboard floor (`AUD-004`).

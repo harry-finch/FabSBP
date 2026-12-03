@@ -417,6 +417,10 @@ class MockMachine {
   }
 
   async openNativeSbpFile() {
+    if (this.situation === 'running' || this.situation === 'paused') {
+      ui.toast('Fichier verrouillé pendant le job actif ou en pause — arrêtez d’abord le job.');
+      return;
+    }
     if (!daemon.isTauri) {
       this.loadJob(WORKSHOP_JOBS[0]);
       return;
@@ -780,6 +784,10 @@ class MockMachine {
   }
 
   loadJob(job: WorkshopJob) {
+    if (this.situation === 'running' || this.situation === 'paused') {
+      ui.toast('Fichier verrouillé pendant le job actif ou en pause — arrêtez d’abord le job.');
+      return;
+    }
     if (daemon.isTauri) {
       const found = daemon.workshopFixtures.find((f) => f.name === job.name);
       if (found) {

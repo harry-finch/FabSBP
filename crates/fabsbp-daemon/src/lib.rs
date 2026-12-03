@@ -309,6 +309,26 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         }
     }
 
+    /// Returns `true` when any live or simulated job is actively running or paused (`AUD-009`).
+    #[must_use]
+    pub fn has_active_job(&self) -> bool {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(LiveManualBridge::has_active_job)
+        {
+            return true;
+        }
+        matches!(
+            self.sim.engine.telemetry().lifecycle,
+            ExecutionLifecycle::Running
+                | ExecutionLifecycle::PauseRequested
+                | ExecutionLifecycle::PauseConfirmed
+                | ExecutionLifecycle::ManualIntervention
+                | ExecutionLifecycle::ResumePreparation
+        )
+    }
+
     /// Returns `true` when no job or live manual move is actively executing.
     pub fn is_idle_for_shutdown(&self) -> bool {
         if self.live.as_ref().is_some_and(LiveManualBridge::is_moving) {
@@ -487,6 +507,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 accepted: self.is_idle_for_shutdown(),
             }),
             DaemonRequest::LoadSbpFile { path } => {
+                if self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de charger un autre fichier .sbp pendant qu'un job est actif ou en pause — arrêtez d'abord le job en cours"
+                            .to_owned(),
+                    ));
+                }
                 let preview = self.sim.load_sbp_file(path)?;
                 Ok(DaemonResponse::JobLoaded {
                     snapshot: Box::new(self.snapshot()),
@@ -519,6 +545,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 self.sim.load_profile(path)?,
             ))),
             DaemonRequest::SelectProfile { path } => {
+                if self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de changer de profil machine pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
                 let document = self.sim.select_profile(path)?;
                 Ok(DaemonResponse::ProfileSelected {
                     snapshot: Box::new(self.snapshot()),
@@ -535,24 +567,38 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 profile,
                 create_new,
                 activate,
-            } => match self
-                .sim
-                .save_profile((**profile).clone(), *create_new, *activate)?
-            {
-                SaveProfileOutcome::Saved(document) => Ok(DaemonResponse::ProfileSaved {
-                    snapshot: Box::new(self.snapshot()),
-                    document,
-                    list: self.sim.list_profiles(),
-                }),
-                SaveProfileOutcome::Invalid {
-                    validation,
-                    message,
-                } => Ok(DaemonResponse::ProfileValidationError {
-                    validation,
-                    message,
-                }),
-            },
+            } => {
+                if *activate && self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible d'activer un profil modifié pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
+                match self
+                    .sim
+                    .save_profile((**profile).clone(), *create_new, *activate)?
+                {
+                    SaveProfileOutcome::Saved(document) => Ok(DaemonResponse::ProfileSaved {
+                        snapshot: Box::new(self.snapshot()),
+                        document,
+                        list: self.sim.list_profiles(),
+                    }),
+                    SaveProfileOutcome::Invalid {
+                        validation,
+                        message,
+                    } => Ok(DaemonResponse::ProfileValidationError {
+                        validation,
+                        message,
+                    }),
+                }
+            }
             DaemonRequest::SetJobOverride { job_override } => {
+                if self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de modifier les réglages de tâche pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
                 self.sim.set_job_override(job_override.clone());
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
@@ -1756,5 +1802,135 @@ mod tests {
             "expected Y envelope blocker, got {:?}",
             report.blockers
         );
+    }
+
+    #[test]
+    fn dry_run_conversion_preserves_operator_pauses_and_timed_dwells() {
+        use crate::live_bridge::compile_plan_to_dry_run_steps;
+        use fabsbp_protocol::live_dry_run::LiveDryRunStep;
+
+        let src = "SA\nVD,,,1\nMS,20,10\nM2,10,0\nPAUSE \"Vérifier serrage\"\nPAUSE 2\nPAUSE\nM2,20,0\nEND\n";
+        let plan = fabsbp_sbp::compile_sbp("pauses.sbp", src).expect("compiles");
+        let steps = compile_plan_to_dry_run_steps(
+            &plan,
+            fabsbp_core::Point3Mm::default(),
+            fabsbp_core::Point3Mm::default(),
+            80.0,
+            35.0,
+        );
+        let op_pauses: Vec<_> = steps
+            .iter()
+            .filter(|s| matches!(s, LiveDryRunStep::OperatorPause { .. }))
+            .collect();
+        let dwells: Vec<_> = steps
+            .iter()
+            .filter(|s| matches!(s, LiveDryRunStep::Dwell { .. }))
+            .collect();
+        assert_eq!(
+            op_pauses.len(),
+            2,
+            "both PAUSE \"msg\" and bare PAUSE must become OperatorPause"
+        );
+        assert_eq!(dwells.len(), 1, "PAUSE 2 must become Dwell");
+    }
+
+    #[test]
+    fn daemon_refuses_file_and_profile_replacement_while_job_active_or_paused() {
+        let mut daemon = MachineDaemon::new_offline();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbp/synthetic/01-contour-metrique.sbp");
+        let path_str = fixture.to_string_lossy().into_owned();
+
+        // Load and prepare job.
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::LoadSbpFile {
+                    path: path_str.clone(),
+                },
+            })
+            .expect("initial load");
+        for req in [
+            DaemonRequest::SimHomeXy,
+            DaemonRequest::SimSetWorkOrigin {
+                x_mm: 5.0,
+                y_mm: 5.0,
+            },
+            DaemonRequest::SimSetZReference {
+                surface: fabsbp_core::ZReferenceSurface::StockTop,
+                method: fabsbp_core::ZEstablishmentMethod::MotorizedZPlate,
+            },
+            DaemonRequest::SimConfirmToolFixture,
+            DaemonRequest::SimToggleDust { active: true },
+            DaemonRequest::SetJobOverride {
+                job_override: Some(fabsbp_profile::JobSetupOverride {
+                    required_z_surface: Some(fabsbp_core::ZReferenceSurface::StockTop),
+                    required_z_method: None,
+                    require_dust_extraction_ready: None,
+                    required_homing_axes: None,
+                }),
+            },
+            DaemonRequest::SimStartJob,
+        ] {
+            daemon
+                .handle_request(&DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 2,
+                    payload: req,
+                })
+                .expect("prepare & start");
+        }
+        assert!(daemon.has_active_job());
+
+        // Attempting to load another file or change override while Running must fail!
+        let err_run = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 3,
+            payload: DaemonRequest::LoadSbpFile {
+                path: path_str.clone(),
+            },
+        });
+        assert!(
+            err_run.is_err(),
+            "LoadSbpFile must be rejected while Running"
+        );
+
+        // Pause and verify it stays frozen while Paused too.
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 4,
+                payload: DaemonRequest::SimRequestPause,
+            })
+            .expect("pause");
+        let err_paused = daemon.handle_request(&DaemonRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 5,
+            payload: DaemonRequest::LoadSbpFile {
+                path: path_str.clone(),
+            },
+        });
+        assert!(
+            err_paused.is_err(),
+            "LoadSbpFile must be rejected while Paused"
+        );
+
+        // Abort unlocks file replacement cleanly.
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 6,
+                payload: DaemonRequest::SimAbortJob,
+            })
+            .expect("abort");
+        assert!(!daemon.has_active_job());
+        daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 7,
+                payload: DaemonRequest::LoadSbpFile { path: path_str },
+            })
+            .expect("load allowed after abort");
     }
 }
