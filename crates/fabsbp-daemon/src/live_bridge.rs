@@ -13,8 +13,9 @@ use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
 use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobPhase};
 use fabsbp_protocol::live_manual::{
-    HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, ManualMoveSegment, ProbeZConfig,
-    MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
+    HomeXyConfig, LiveManualV2xxTransport, LiveV2xxManualSession, LiveV2xxTelemetry,
+    ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S,
+    MANUAL_START_SPEED_MM_S,
 };
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
@@ -347,15 +348,11 @@ impl LiveManualBridge {
                 let spd = speed_mm_s
                     .unwrap_or(self.default_jog_speed_z_mm_s)
                     .clamp(MANUAL_START_SPEED_MM_S, lim);
-                let budget_mm = if self.machine_state.z_reference_trust == TrustLevel::Trusted {
-                    if dir > 0 {
-                        (z_max - (tel.position_mm.z - self.work_origin_machine_mm.z)).max(0.0)
-                    } else {
-                        z_max
-                    }
-                } else {
-                    z_max
-                };
+                let effective_origin = self.effective_work_origin(&tel);
+                let cur_work_z = tel.position_mm.z - effective_origin.z;
+                let (z_trusted, z_surface) = self.effective_z_trust_and_surface(&tel);
+                let budget_mm =
+                    compute_continuous_z_budget_mm(dir, cur_work_z, z_max, z_trusted, z_surface);
                 (spd, budget_mm)
             }
         };
@@ -981,14 +978,7 @@ impl LiveManualBridge {
         }
         // Protect spoilboard when Z0 is established on Spoilboard (never dive below Z = 0).
         let tel = self.session.telemetry();
-        let z_surface = if tel.z_probe_completed {
-            self.pending_z_probe_surface
-                .or(self.machine_state.z_reference_surface)
-        } else {
-            self.machine_state.z_reference_surface
-        };
-        let z_trusted =
-            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
+        let (z_trusted, z_surface) = self.effective_z_trust_and_surface(&tel);
         if z_trusted && z_surface == Some(ZReferenceSurface::Spoilboard) && target_machine.z < -0.05
         {
             return Err(DaemonError::Ipc(format!(
@@ -997,5 +987,53 @@ impl LiveManualBridge {
             )));
         }
         Ok(())
+    }
+
+    fn effective_z_trust_and_surface(
+        &self,
+        tel: &LiveV2xxTelemetry,
+    ) -> (bool, Option<ZReferenceSurface>) {
+        let z_surface = if tel.z_probe_completed {
+            self.pending_z_probe_surface
+                .or(self.machine_state.z_reference_surface)
+        } else {
+            self.machine_state.z_reference_surface
+        };
+        let z_trusted =
+            tel.z_probe_completed || self.machine_state.z_reference_trust == TrustLevel::Trusted;
+        (z_trusted, z_surface)
+    }
+}
+
+/// Computes the safe continuous-jog Z travel budget (`mm`) honoring the spoilboard floor (`AUD-004`).
+///
+/// - Upward (`dir > 0`): remaining travel to `z_travel_mm` when Z is trusted, else `z_travel_mm`.
+/// - Downward (`dir < 0`):
+///   - When `z_trusted && z_surface == Some(ZReferenceSurface::Spoilboard)`: strictly capped at
+///     remaining distance above `Z = 0.0 mm` (returns `0.0` at or below `0.05 mm` so descent is
+///     blocked immediately, matching `check_soft_limits`).
+///   - For `StockTop` or untrusted Z: full `z_travel_mm` (preserving negative cuts into stock).
+#[must_use]
+pub fn compute_continuous_z_budget_mm(
+    dir: i8,
+    cur_work_z_mm: f64,
+    z_travel_mm: f64,
+    z_trusted: bool,
+    z_surface: Option<ZReferenceSurface>,
+) -> f64 {
+    if dir > 0 {
+        if z_trusted {
+            (z_travel_mm - cur_work_z_mm).max(0.0)
+        } else {
+            z_travel_mm
+        }
+    } else if z_trusted && z_surface == Some(ZReferenceSurface::Spoilboard) {
+        if cur_work_z_mm <= 0.05 {
+            0.0
+        } else {
+            cur_work_z_mm.min(z_travel_mm)
+        }
+    } else {
+        z_travel_mm
     }
 }

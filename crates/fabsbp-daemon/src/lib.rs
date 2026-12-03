@@ -1650,4 +1650,111 @@ mod tests {
             .iter()
             .any(|e| matches!(e.kind, fabsbp_journal::JournalRecordKind::WorkflowStepExecuted { ref sequence, .. } if sequence == "post_job")));
     }
+
+    #[test]
+    fn continuous_z_jog_budget_enforces_spoilboard_floor_while_preserving_stock_top() {
+        use crate::live_bridge::compute_continuous_z_budget_mm;
+        use fabsbp_core::ZReferenceSurface;
+
+        // Spoilboard referenced: downward budget capped strictly at height above Z=0.
+        assert!(
+            (compute_continuous_z_budget_mm(
+                -1,
+                12.5,
+                152.4,
+                true,
+                Some(ZReferenceSurface::Spoilboard)
+            ) - 12.5)
+                .abs()
+                < 1e-6
+        );
+        // At or below spoilboard (<= 0.05 mm): zero budget (blocked immediately).
+        assert!(
+            (compute_continuous_z_budget_mm(
+                -1,
+                0.04,
+                152.4,
+                true,
+                Some(ZReferenceSurface::Spoilboard)
+            ))
+            .abs()
+                < 1e-6
+        );
+        assert!(
+            (compute_continuous_z_budget_mm(
+                -1,
+                -1.0,
+                152.4,
+                true,
+                Some(ZReferenceSurface::Spoilboard)
+            ))
+            .abs()
+                < 1e-6
+        );
+        // Upward budget when trusted: remaining distance to z_travel.
+        assert!(
+            (compute_continuous_z_budget_mm(
+                1,
+                52.4,
+                152.4,
+                true,
+                Some(ZReferenceSurface::Spoilboard)
+            ) - 100.0)
+                .abs()
+                < 1e-6
+        );
+        // StockTop or untrusted Z: negative plunges remain allowed up to full travel.
+        assert!(
+            (compute_continuous_z_budget_mm(
+                -1,
+                0.0,
+                152.4,
+                true,
+                Some(ZReferenceSurface::StockTop)
+            ) - 152.4)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (compute_continuous_z_budget_mm(
+                -1,
+                0.0,
+                152.4,
+                false,
+                Some(ZReferenceSurface::Spoilboard)
+            ) - 152.4)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_arc_whose_bulge_exits_machine_envelope() {
+        // Semicircle starts at (20, 5) and ends at (40, 5), CCW with R=10 -> bulges to Y = -5!
+        let src = "SA\nVD,,,1\nMS,20,10\nJ2,20,5\nCG,,40,5,10,0,T,-1\n";
+        let plan = fabsbp_sbp::compile_sbp("arc-oob.sbp", src).expect("compiles");
+        let profile = fabsbp_profile::parse_profile_toml(include_str!(
+            "../../../profiles/shopbot-prs-atelier.toml"
+        ))
+        .expect("profile");
+        let mut engine = crate::engine::SimulationEngine::new(profile);
+        engine.load_job("arc-oob", plan, None).expect("load job");
+        engine.simulate_machine_homing_xy();
+        engine.set_work_origin_xy(fabsbp_core::Point3Mm::default());
+        engine.set_z_reference(
+            fabsbp_core::ZReferenceSurface::Spoilboard,
+            fabsbp_core::ZEstablishmentMethod::MotorizedZPlate,
+        );
+        engine.confirm_tool_and_fixture();
+        let report = engine.run_preflight(None).expect("preflight");
+        assert!(
+            !report.passed,
+            "preflight MUST block arc whose intermediate bulge goes to Y=-5 mm"
+        );
+        assert!(
+            report.blockers.iter().any(|b| b.contains('Y')),
+            "expected Y envelope blocker, got {:?}",
+            report.blockers
+        );
+    }
 }

@@ -136,6 +136,7 @@ impl Compiler {
     }
 
     fn emit(&mut self, line: usize, raw: &str, kind: ExecutionEventKind) {
+        let start_mm = self.state.logical_position_mm;
         ExecutionPlan::apply_event_to_program_state(&mut self.state, &kind);
 
         match &kind {
@@ -151,9 +152,14 @@ impl Compiler {
                 self.summary.rapid_moves += 1;
                 self.record_point(*target_mm);
             }
-            ExecutionEventKind::ArcMove { target_mm, .. } => {
+            ExecutionEventKind::ArcMove {
+                target_mm,
+                center_offset_xy_mm,
+                clockwise,
+                ..
+            } => {
                 self.summary.arc_moves += 1;
-                self.record_point(*target_mm);
+                self.record_arc_bounds(start_mm, *target_mm, *center_offset_xy_mm, *clockwise);
             }
             ExecutionEventKind::SpindleIntent(_) => self.summary.spindle_intents += 1,
             ExecutionEventKind::OutputIntent { .. } => self.summary.output_intents += 1,
@@ -185,6 +191,59 @@ impl Compiler {
         match &mut self.bounds {
             Some(bbox) => bbox.expand(p),
             None => self.bounds = Some(BoundingBox3Mm { min: p, max: p }),
+        }
+    }
+
+    /// Expands `self.bounds` with the exact analytical extrema of an XY arc (`AUD-002`):
+    /// start, end, and any cardinal angle (`0, π/2, π, 3π/2`) traversed along the sweep.
+    fn record_arc_bounds(
+        &mut self,
+        start_mm: Point3Mm,
+        target_mm: Point3Mm,
+        center_offset_xy_mm: (f64, f64),
+        clockwise: bool,
+    ) {
+        self.record_point(start_mm);
+        self.record_point(target_mm);
+
+        let radius = center_offset_xy_mm.0.hypot(center_offset_xy_mm.1);
+        if radius <= 1e-6 {
+            return;
+        }
+        let cx = start_mm.x + center_offset_xy_mm.0;
+        let cy = start_mm.y + center_offset_xy_mm.1;
+        let a0 = (start_mm.y - cy).atan2(start_mm.x - cx);
+        let a1 = (target_mm.y - cy).atan2(target_mm.x - cx);
+        let mut sweep = if clockwise {
+            (a0 - a1).rem_euclid(std::f64::consts::TAU)
+        } else {
+            (a1 - a0).rem_euclid(std::f64::consts::TAU)
+        };
+        if sweep <= 1e-6 {
+            sweep = std::f64::consts::TAU;
+        }
+
+        let cardinals = [
+            0.0_f64,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ];
+        for theta in cardinals {
+            let dist = if clockwise {
+                (a0 - theta).rem_euclid(std::f64::consts::TAU)
+            } else {
+                (theta - a0).rem_euclid(std::f64::consts::TAU)
+            };
+            if sweep >= std::f64::consts::TAU - 1e-6 || dist <= sweep + 1e-9 {
+                let frac = (dist / sweep).clamp(0.0, 1.0);
+                let z = start_mm.z + (target_mm.z - start_mm.z) * frac;
+                self.record_point(Point3Mm {
+                    x: cx + radius * theta.cos(),
+                    y: cy + radius * theta.sin(),
+                    z,
+                });
+            }
         }
     }
 
@@ -961,7 +1020,8 @@ mod tests {
         assert!((bounds.min.x - 0.0).abs() < 1e-6);
         assert!((bounds.max.x - 100.0).abs() < 1e-6);
         assert!((bounds.min.y - 0.0).abs() < 1e-6);
-        assert!((bounds.max.y - 50.0).abs() < 1e-6);
+        // CG,,50,50,-25,0,-1 (CCW semicircle R=25 from (100,50) to (50,50)) bulges to Y = 75.0 mm (AUD-002).
+        assert!((bounds.max.y - 75.0).abs() < 1e-6);
         assert!((bounds.min.z - (-6.0)).abs() < 1e-6);
         assert!((bounds.max.z - 20.0).abs() < 1e-6);
 
@@ -1076,5 +1136,42 @@ mod tests {
         assert!(tl.total_planned_s > 60.0, "tr9 must take > 1 min");
         assert!(tl.cutting_distance_mm > 5_000.0, "tr9 cuts > 5 m");
         assert!((tl.entries.last().unwrap().cumulative_progress_pct - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn arc_move_bounds_include_intermediate_cardinal_extrema_and_full_circles() {
+        // 1. CW semicircle from (20,20) to (40,20) with center offset (+10,0) -> bulges to Y=30!
+        let cw_src = "SA\nVD,,,1\nMS,20,10\nJ2,20,20\nCG,,40,20,10,0,T,1\n";
+        let cw_plan = compile_sbp("cw-semi.sbp", cw_src).expect("cw semicircle compiles");
+        let cw_b = cw_plan.bounds_mm.expect("bounds");
+        assert!((cw_b.min.x - 20.0).abs() < 1e-6);
+        assert!((cw_b.max.x - 40.0).abs() < 1e-6);
+        assert!((cw_b.min.y - 20.0).abs() < 1e-6);
+        assert!(
+            (cw_b.max.y - 30.0).abs() < 1e-6,
+            "CW semicircle must include Y=30 bulge, got {}",
+            cw_b.max.y
+        );
+
+        // 2. CCW semicircle from (20,20) to (40,20) with center offset (+10,0) -> bulges to Y=10!
+        let ccw_src = "SA\nVD,,,1\nMS,20,10\nJ2,20,20\nCG,,40,20,10,0,T,-1\n";
+        let ccw_plan = compile_sbp("ccw-semi.sbp", ccw_src).expect("ccw semicircle compiles");
+        let ccw_b = ccw_plan.bounds_mm.expect("bounds");
+        assert!(
+            (ccw_b.min.y - 10.0).abs() < 1e-6,
+            "CCW semicircle must include Y=10 bulge, got {}",
+            ccw_b.min.y
+        );
+        assert!((ccw_b.max.y - 20.0).abs() < 1e-6);
+
+        // 3. Full circle returning to start (20,20) with center (30,20), R=10 -> X=[20,40], Y=[10,30]!
+        let full_src = "SA\nVD,,,1\nMS,20,10\nJ2,20,20\nCG,,20,20,10,0,T,1\n";
+        let full_plan = compile_sbp("full-circle.sbp", full_src).expect("full circle compiles");
+        let full_b = full_plan.bounds_mm.expect("bounds");
+        assert!((full_b.min.x - 20.0).abs() < 1e-6);
+        assert!((full_b.max.x - 40.0).abs() < 1e-6);
+        assert!((full_b.min.y - 10.0).abs() < 1e-6);
+        assert!((full_b.max.y - 30.0).abs() < 1e-6);
     }
 }
