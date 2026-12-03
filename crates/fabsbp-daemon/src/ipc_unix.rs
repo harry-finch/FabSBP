@@ -301,8 +301,10 @@ fn handle_client_stream<T: ControllerTransport>(
 
         let response = match serde_json::from_str::<DaemonRequestEnvelope>(trimmed) {
             Ok(envelope) => {
-                // Fast-path lock-free Stop BEFORE waiting for the daemon mutex (`INT-AUDIT-02.4`):
-                // guarantees a slow `.sbp` import or busy client NEVER delays Stop/Abort!
+                // Fast-path lock-free Stop BEFORE waiting for the daemon mutex (`AUD-101` + `AUD-102`):
+                // triggers ONCE here and passes `fast_stop_triggered` so `handle_request_with_stop_state`
+                // NEVER fires a duplicate stop signal (which would arm the 2nd-Stop retract halt!).
+                let mut fast_stop_triggered = false;
                 if envelope.protocol_version == IPC_PROTOCOL_VERSION
                     && matches!(
                         envelope.payload,
@@ -312,6 +314,7 @@ fn handle_client_stream<T: ControllerTransport>(
                     if let Ok(reg) = stop_registry.lock() {
                         if let Some(ref handle) = *reg {
                             handle.trigger_stop();
+                            fast_stop_triggered = true;
                         }
                     }
                 }
@@ -320,19 +323,20 @@ fn handle_client_stream<T: ControllerTransport>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let should_stop = matches!(envelope.payload, DaemonRequest::ShutdownIfIdle)
                     && guard.is_idle_for_shutdown();
-                let resp = match guard.handle_request(&envelope) {
-                    Ok(ok) => ok,
-                    Err(err @ DaemonError::UnsupportedProtocolVersion { .. }) => {
-                        DaemonResponse::Error {
-                            code: "UNSUPPORTED_PROTOCOL_VERSION".to_owned(),
-                            message: err.to_string(),
+                let resp =
+                    match guard.handle_request_with_stop_state(&envelope, fast_stop_triggered) {
+                        Ok(ok) => ok,
+                        Err(err @ DaemonError::UnsupportedProtocolVersion { .. }) => {
+                            DaemonResponse::Error {
+                                code: "UNSUPPORTED_PROTOCOL_VERSION".to_owned(),
+                                message: err.to_string(),
+                            }
                         }
-                    }
-                    Err(err) => DaemonResponse::Error {
-                        code: "DAEMON_ERROR".to_owned(),
-                        message: err.to_string(),
-                    },
-                };
+                        Err(err) => DaemonResponse::Error {
+                            code: "DAEMON_ERROR".to_owned(),
+                            message: err.to_string(),
+                        },
+                    };
                 if should_stop {
                     stop_flag.store(true, Ordering::Relaxed);
                 }

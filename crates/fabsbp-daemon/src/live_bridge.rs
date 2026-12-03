@@ -886,8 +886,15 @@ impl LiveManualBridge {
     }
 
     pub fn abort_job(&self) {
+        self.abort_job_with_signal(false);
+    }
+
+    /// Records the abort request and signals the worker unless the IPC fast-path already fired it (`AUD-101`).
+    pub fn abort_job_with_signal(&self, stop_already_signaled: bool) {
         self.record_journal(JournalRecordKind::Aborted, true);
-        self.session.stop_motion();
+        if !stop_already_signaled {
+            self.session.stop_motion();
+        }
     }
 
     /// Stops held manual jogging on window blur WITHOUT interrupting an admitted or active `LEVEL 6` job.

@@ -475,10 +475,20 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     }
 
     /// Handles a typed IPC request envelope deterministically.
-    #[allow(clippy::too_many_lines)]
     pub fn handle_request(
         &mut self,
         envelope: &DaemonRequestEnvelope,
+    ) -> Result<DaemonResponse, DaemonError> {
+        self.handle_request_with_stop_state(envelope, false)
+    }
+
+    /// Handles a typed IPC request envelope, knowing whether the IPC fast-path already fired
+    /// the lock-free `LiveStopHandle` for this request so one click never fires twice (`AUD-101`).
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_request_with_stop_state(
+        &mut self,
+        envelope: &DaemonRequestEnvelope,
+        stop_already_triggered: bool,
     ) -> Result<DaemonResponse, DaemonError> {
         if envelope.protocol_version != IPC_PROTOCOL_VERSION {
             return Err(DaemonError::UnsupportedProtocolVersion {
@@ -572,8 +582,10 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveStopMotion => {
-                if let Some(ref live) = self.live {
-                    live.stop_motion();
+                if !stop_already_triggered {
+                    if let Some(ref live) = self.live {
+                        live.stop_motion();
+                    }
                 }
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
@@ -626,7 +638,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             | DaemonRequest::ValidateProfile { .. }
             | DaemonRequest::SaveProfile { .. }
             | DaemonRequest::SetJobOverride { .. } => self.handle_profile_action(&envelope.payload),
-            other => self.handle_sim_action(other),
+            other => self.handle_sim_action(other, stop_already_triggered),
         }
     }
 
@@ -707,9 +719,13 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         }
     }
 
-    fn handle_sim_action(&mut self, req: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+    fn handle_sim_action(
+        &mut self,
+        req: &DaemonRequest,
+        stop_already_triggered: bool,
+    ) -> Result<DaemonResponse, DaemonError> {
         if self.live.is_some() {
-            return self.handle_live_manual_action(req);
+            return self.handle_live_manual_action(req, stop_already_triggered);
         }
         match req {
             DaemonRequest::SimHomeXy => self.sim.home_xy(),
@@ -765,6 +781,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     fn handle_live_manual_action(
         &mut self,
         req: &DaemonRequest,
+        stop_already_triggered: bool,
     ) -> Result<DaemonResponse, DaemonError> {
         let profile = self.sim.engine.profile().clone();
         let Some(ref mut live) = self.live else {
@@ -812,7 +829,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 live.resume_job();
             }
             DaemonRequest::SimAbortJob => {
-                live.abort_job();
+                live.abort_job_with_signal(stop_already_triggered);
             }
             DaemonRequest::SimSetFeedOverride { pct } => {
                 live.set_feed_override(*pct);
@@ -2575,6 +2592,112 @@ mod tests {
         ));
 
         stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_fast_path_fires_once_while_daemon_locked_and_second_stop_arms_retract_halt() {
+        use crate::ipc_unix::{send_unix_request, serve_unix_socket};
+        use fabsbp_protocol::live_manual::{JogLeaseState, LiveStopHandle, WorkerArbitration};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sock = std::env::temp_dir().join(format!("fabsbp-aud101-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+
+        let daemon = Arc::new(Mutex::new(MachineDaemon::new_offline()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let retract_stop_flag = Arc::new(AtomicBool::new(false));
+        let arb = Arc::new(Mutex::new(WorkerArbitration::default()));
+        let lease = Arc::new(Mutex::new(JogLeaseState::default()));
+        let job_op = arb.lock().unwrap().try_admit(true).expect("admit job");
+
+        // Install the observable LiveStopHandle into the daemon's stop registry.
+        {
+            let guard = daemon.lock().unwrap();
+            let reg = guard.live_stop_registry();
+            *reg.lock().unwrap() = Some(LiveStopHandle::from_parts(
+                Arc::clone(&stop_flag),
+                Arc::clone(&retract_stop_flag),
+                Arc::clone(&arb),
+                Arc::clone(&lease),
+            ));
+        }
+
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_sock = sock.clone();
+        let server_daemon = Arc::clone(&daemon);
+        let server_stop_ref = Arc::clone(&server_stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_unix_socket(&server_sock, &server_daemon, &server_stop_ref);
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Hold the main daemon mutex (simulating a slow `.sbp` import!) while Stop #1 arrives.
+        let held_guard = daemon.lock().unwrap();
+        let client_sock = sock.clone();
+        let stop1_thread = std::thread::spawn(move || {
+            send_unix_request(
+                &client_sock,
+                &DaemonRequestEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: 1,
+                    payload: DaemonRequest::LiveStopMotion,
+                },
+            )
+        });
+
+        // Verify Stop #1 reaches the worker BEFORE `held_guard` is released!
+        let mut fired_while_locked = false;
+        for _ in 0..80 {
+            if stop_flag.load(Ordering::SeqCst) {
+                fired_while_locked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            fired_while_locked,
+            "Stop must reach LiveStopHandle even while daemon mutex is held"
+        );
+        assert!(
+            !retract_stop_flag.load(Ordering::SeqCst),
+            "1st Stop MUST NOT arm second-stop retract halt (`AUD-101`)"
+        );
+        assert!(arb.lock().unwrap().is_cancelled(job_op));
+
+        // Release mutex and let Stop #1 finish normal response handling: still MUST NOT arm retract halt!
+        drop(held_guard);
+        let resp1 = stop1_thread.join().expect("thread").expect("ipc ok");
+        assert!(matches!(resp1, DaemonResponse::Snapshot(_)));
+        assert!(
+            !retract_stop_flag.load(Ordering::SeqCst),
+            "1st Stop completing handle_request MUST NOT trigger a second stop signal (`AUD-101`)"
+        );
+
+        // Now send a genuinely distinct 2nd Stop: THIS must arm `abort_retract_stop_flag`!
+        let resp2 = send_unix_request(
+            &sock,
+            &DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 2,
+                payload: DaemonRequest::LiveStopMotion,
+            },
+        )
+        .expect("2nd stop ok");
+        assert!(matches!(resp2, DaemonResponse::Snapshot(_)));
+        assert!(
+            retract_stop_flag.load(Ordering::SeqCst),
+            "2nd distinct Stop MUST arm retract halt"
+        );
+
+        server_stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
         let _ = std::fs::remove_file(&sock);
     }

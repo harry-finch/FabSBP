@@ -653,7 +653,7 @@ class MockMachine {
     this.activeJogLeaseId = null;
   }
 
-  stopContinuousJog() {
+  stopContinuousJog(sendRemoteStop = true) {
     this.jogStartSeq += 1;
     this.clearLiveJogLeaseTimer();
     if (this.continuousTimer !== null) {
@@ -662,7 +662,8 @@ class MockMachine {
     }
     const wasActive = this.jogActiveAxis !== null;
     this.jogActiveAxis = null;
-    if (daemon.isTauri && this.liveMode && (wasActive || this.liveMoving)) {
+    // Only send remote stop for an actually active continuous jog — never double-send during a job Stop (`AUD-101`).
+    if (sendRemoteStop && daemon.isTauri && this.liveMode && wasActive) {
       void daemon.stopLiveMotion().catch(() => {});
     }
   }
@@ -1116,7 +1117,9 @@ class MockMachine {
   requestStop() {
     if (!this.canStop) return;
     if (daemon.isTauri && this.liveMode) {
-      this.stopContinuousJog();
+      // Cancel local jog timers/lease WITHOUT sending a redundant `stopLiveMotion` (`AUD-101`):
+      // one operator click must emit strictly ONE IPC stop command!
+      this.stopContinuousJog(false);
       if (this.situation === 'running' || this.situation === 'paused') {
         void daemon
           .sendAction({ kind: 'sim_abort_job' })

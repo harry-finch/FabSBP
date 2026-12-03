@@ -95,7 +95,8 @@ fn check_existing_daemon_ping(socket_path: &Path) -> Result<bool, String> {
             "démon fabsbp-daemon déjà actif avec protocole IPC v{protocol_version} (interface bureau en v{IPC_PROTOCOL_VERSION}) — terminez la tâche en cours puis redémarrez le démon"
         )),
         Ok(DaemonResponse::Error { code, message })
-            if code == "UNSUPPORTED_PROTOCOL_VERSION" =>
+            if code == "UNSUPPORTED_PROTOCOL_VERSION"
+                || (code == "DAEMON_ERROR" && message.contains("version de protocole IPC")) =>
         {
             Err(format!(
                 "incompatibilité de version IPC avec le démon actif ({message}) — terminez la tâche en cours puis redémarrez le démon"
@@ -161,7 +162,17 @@ fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn send_to_daemon(state: &BridgeState, payload: DaemonRequest) -> Result<DaemonResponse, String> {
-    ensure_daemon_running(&state.socket_path)?;
+    // Priority Stop/Abort/Blur bypasses `ensure_daemon_running` (`ping` waits on the daemon mutex!)
+    // so an ongoing slow `.sbp` import NEVER delays delivering Stop to the lock-free fast-path (`AUD-102`).
+    let is_priority_stop = matches!(
+        payload,
+        DaemonRequest::LiveStopMotion
+            | DaemonRequest::SimAbortJob
+            | DaemonRequest::WindowBlurStopJog
+    );
+    if !is_priority_stop {
+        ensure_daemon_running(&state.socket_path)?;
+    }
     let envelope = DaemonRequestEnvelope {
         protocol_version: IPC_PROTOCOL_VERSION,
         request_id: state.next_id(),

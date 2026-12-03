@@ -444,6 +444,22 @@ pub struct LiveStopHandle {
 }
 
 impl LiveStopHandle {
+    /// Constructs a `LiveStopHandle` from explicit shared atomics (used in lock-free IPC tests).
+    #[must_use]
+    pub fn from_parts(
+        stop_flag: Arc<AtomicBool>,
+        abort_retract_stop_flag: Arc<AtomicBool>,
+        arbitration: Arc<Mutex<WorkerArbitration>>,
+        jog_lease: Arc<Mutex<JogLeaseState>>,
+    ) -> Self {
+        Self {
+            stop_flag,
+            abort_retract_stop_flag,
+            arbitration,
+            jog_lease,
+        }
+    }
+
     /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping).
     pub fn trigger_stop(&self) {
         let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
