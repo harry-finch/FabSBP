@@ -222,6 +222,7 @@ impl SimulationEngine {
             compiler_version: plan.compiler_version.clone(),
             profile_id: self.profile.id.clone(),
             profile_revision: self.profile.revision,
+            profile_sha256: Some(fabsbp_profile::profile_sha256(&self.profile)),
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         };
 
@@ -632,11 +633,17 @@ impl SimulationEngine {
         failure_class: FailureClass,
     ) -> Result<RecoveryPlan, EngineError> {
         let plan = self.plan.as_ref().ok_or(EngineError::NoJobLoaded)?;
-        let identity = self.identity.as_ref().ok_or(EngineError::NoJobLoaded)?;
+        let base_id = self.identity.as_ref().ok_or(EngineError::NoJobLoaded)?;
+        let current_identity = JobIdentity {
+            profile_id: self.profile.id.clone(),
+            profile_revision: self.profile.revision,
+            profile_sha256: Some(fabsbp_profile::profile_sha256(&self.profile)),
+            ..base_id.clone()
+        };
         let summary = load_journal(journal_path)?;
         let recovery = plan_recovery(
             plan,
-            identity,
+            &current_identity,
             &summary,
             failure_class,
             &self.machine_state,

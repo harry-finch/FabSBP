@@ -64,19 +64,24 @@ export interface PreflightReportDto {
 }
 
 export interface RecoveryCheckItemDto {
-  id: string;
+  code: string;
   label: string;
-  mandatory: boolean;
+  required: boolean;
 }
 
-export interface ReentryStepDto {
-  order: number;
-  description: string;
-}
+/** Exact serde representation of Rust `fabsbp_journal::ReentryStep` (`AUD-106`). */
+export type ReentryStepDto =
+  | 'VerifyAndRestoreModalState'
+  | { RetractToSafeZ: { z_mm: number } }
+  | { PositionXyAtSafeZ: { target: Point3MmDto } }
+  | { RestartSpindleAndWait: { rpm: number } }
+  | { ControlledPlungeToEntryZ: { z_mm: number } };
 
 export interface RecoveryPlanDto {
   strategy: 'fast_resume' | 'guided_recovery';
   failure_class: string;
+  last_confirmed_event: number | null;
+  resume_from_event_index: number;
   resume_event_id: number;
   resume_source_line: number;
   reentry_steps: ReentryStepDto[];

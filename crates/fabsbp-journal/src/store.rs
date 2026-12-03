@@ -81,6 +81,10 @@ pub struct JournalReplaySummary {
     pub completed: bool,
     pub paused_cleanly: bool,
     pub jogged_during_pause: bool,
+    /// `true` when `ControllerLost` was recorded in the journal (`AUD-105`).
+    pub controller_lost: bool,
+    /// `true` when `Aborted` was recorded in the journal (`AUD-105`).
+    pub aborted: bool,
 }
 
 /// Append-only NDJSON journal writer on disk (never blocks motion streaming with heavy DB locks).
@@ -200,6 +204,8 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
     let mut completed = false;
     let mut paused_cleanly = false;
     let mut jogged_during_pause = false;
+    let mut controller_lost = false;
+    let mut aborted = false;
     let mut expected_seq = 1_u64;
 
     for (idx, raw_line) in lines.iter().enumerate() {
@@ -269,9 +275,15 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
                 completed = true;
                 paused_cleanly = false;
             }
+            JournalRecordKind::Aborted => {
+                aborted = true;
+                paused_cleanly = false;
+            }
+            JournalRecordKind::ControllerLost => {
+                controller_lost = true;
+                paused_cleanly = false;
+            }
             JournalRecordKind::PauseRequested
-            | JournalRecordKind::Aborted
-            | JournalRecordKind::ControllerLost
             | JournalRecordKind::FeedOverrideChanged(_)
             | JournalRecordKind::WorkflowStepExecuted { .. }
             | JournalRecordKind::ToolChangeInvalidatedZ { .. } => {}
@@ -290,5 +302,7 @@ pub fn load_journal(path: impl AsRef<Path>) -> Result<JournalReplaySummary, Jour
         completed,
         paused_cleanly,
         jogged_during_pause,
+        controller_lost,
+        aborted,
     })
 }

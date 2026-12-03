@@ -9,6 +9,32 @@
   import ToolpathCanvas from './ToolpathCanvas.svelte';
   import ProgressFooter from './ProgressFooter.svelte';
   import ProfileManager from './ProfileManager.svelte';
+  import type { ReentryStepDto } from '../lib/daemonClient.svelte';
+
+  function formatEventId(id: number | null | undefined): string {
+    if (id === null || id === undefined) return 'Aucun événement confirmé';
+    return `E${String(id).padStart(6, '0')}`;
+  }
+
+  function formatReentryStep(step: ReentryStepDto): string {
+    if (step === 'VerifyAndRestoreModalState') {
+      return 'Vérifier et restaurer l’état modal (unités, vitesses, mode absolu)';
+    }
+    if ('RetractToSafeZ' in step) {
+      return `Remonter au Z sécurité (${step.RetractToSafeZ.z_mm.toFixed(1)} mm)`;
+    }
+    if ('PositionXyAtSafeZ' in step) {
+      const p = step.PositionXyAtSafeZ.target;
+      return `Positionner XY au-dessus du point de reprise (X ${p.x.toFixed(2)}, Y ${p.y.toFixed(2)} mm à Z ${p.z.toFixed(1)} mm)`;
+    }
+    if ('RestartSpindleAndWait' in step) {
+      return `Relancer la broche (${Math.round(step.RestartSpindleAndWait.rpm)} tr/min) et attendre la stabilisation`;
+    }
+    if ('ControlledPlungeToEntryZ' in step) {
+      return `Plongée contrôlée vers Z d’entrée (${step.ControlledPlungeToEntryZ.z_mm.toFixed(2)} mm)`;
+    }
+    return String(step);
+  }
   import WorkflowChecklist from './WorkflowChecklist.svelte';
   import { made } from '../lib/figures';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
@@ -67,19 +93,36 @@
           <dl class="kv">
             <dt>{t('recovery.lastEvent')}</dt>
             <dd class="mono">
-              {mock.recoveryPlan ? `E${String(mock.recoveryPlan.resume_event_id).padStart(6, '0')}` : 'E001890'}
+              {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.last_confirmed_event) : 'E001890'}
+            </dd>
+            <dt>Reprendre à partir de</dt>
+            <dd class="mono">
+              {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.resume_event_id) : 'E001891'}
             </dd>
             <dt>{t('recovery.sourceLine')}</dt>
             <dd class="tabular">
               {mock.recoveryPlan?.resume_source_line ?? 1942} ({mock.loadedJob?.name ?? 'tr9.sbp'})
             </dd>
             <dt>{t('recovery.entryPoint')}</dt>
-            <dd class="ok-txt">{mock.recoveryPlan ? mock.recoveryPlan.strategy : 'R017'}</dd>
+            <dd class="ok-txt">
+              {mock.recoveryPlan
+                ? mock.recoveryPlan.strategy === 'fast_resume'
+                  ? 'Reprise rapide'
+                  : 'Reprise guidée'
+                : 'R017'}
+            </dd>
           </dl>
+          {#if mock.recoveryPlan && mock.recoveryPlan.warnings.length > 0}
+            <ul class="reentry-list">
+              {#each mock.recoveryPlan.warnings as warning, wIdx (wIdx)}
+                <li>{warning}</li>
+              {/each}
+            </ul>
+          {/if}
           {#if mock.recoveryPlan && mock.recoveryPlan.reentry_steps.length > 0}
             <ol class="reentry-list">
-              {#each mock.recoveryPlan.reentry_steps as step (step.order)}
-                <li>{step.description}</li>
+              {#each mock.recoveryPlan.reentry_steps as step, sIdx (sIdx)}
+                <li>{formatReentryStep(step)}</li>
               {/each}
             </ol>
           {:else}

@@ -24,6 +24,23 @@ pub fn default_setup_state() -> JobSetupState {
     JobSetupState::default()
 }
 
+/// Computes a deterministic SHA-256 fingerprint of a `MachineProfile`'s serialized TOML (`AUD-109`).
+///
+/// Detects even a 1-byte manual edit of a profile TOML at constant `(id, revision)`.
+#[must_use]
+pub fn profile_sha256(profile: &MachineProfile) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = toml::to_string_pretty(profile)
+        .unwrap_or_else(|_| format!("{}:{}", profile.id, profile.revision));
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Errors encountered when parsing or serializing a profile.
 #[derive(Debug, Error)]
 pub enum ProfileIoError {

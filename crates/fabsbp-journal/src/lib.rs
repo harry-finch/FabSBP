@@ -80,6 +80,9 @@ pub struct JobIdentity {
     pub compiler_version: String,
     pub profile_id: String,
     pub profile_revision: u32,
+    /// Full SHA-256 of canonical profile TOML (`AUD-109`); `None` only in legacy pre-audit journals.
+    #[serde(default)]
+    pub profile_sha256: Option<String>,
     pub authority_at_start: HardwareAuthorityLevel,
 }
 
@@ -139,6 +142,7 @@ mod tests {
             compiler_version: plan.compiler_version.clone(),
             profile_id: "shopbot-prs-atelier".to_owned(),
             profile_revision: 3,
+            profile_sha256: Some("abc123profilehash".to_owned()),
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         }
     }
@@ -378,5 +382,129 @@ mod tests {
         let err = load_journal(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert_eq!(err, JournalError::DuplicateJobIdentity { line: 2 });
+    }
+
+    #[test]
+    fn controller_lost_or_aborted_in_journal_forbids_fast_resume_even_for_ui_crash_caller() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+
+        let mut trusted = MachineState::default();
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::X, TrustLevel::Trusted);
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::Y, TrustLevel::Trusted);
+        trusted.trust_xy_work_origin();
+        trusted.z_reference_trust = TrustLevel::Trusted;
+        trusted.z_reference_surface = Some(ZReferenceSurface::StockTop);
+
+        for (tag, incident) in [
+            ("ctrl-lost", JournalRecordKind::ControllerLost),
+            ("aborted", JournalRecordKind::Aborted),
+        ] {
+            let path = temp_journal_path(tag);
+            let mut journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+            journal
+                .append(
+                    1100,
+                    JournalRecordKind::EventConfirmed(plan.events[2].id),
+                    false,
+                )
+                .unwrap();
+            journal
+                .append(1200, JournalRecordKind::PauseConfirmed, false)
+                .unwrap();
+            journal.append(1300, incident, true).unwrap();
+            drop(journal);
+
+            let replay = load_journal(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(!replay.paused_cleanly);
+
+            let rec = plan_recovery(
+                &plan,
+                &identity,
+                &replay,
+                FailureClass::UiCrashOnly,
+                &trusted,
+                0.0,
+            )
+            .expect("plans guided recovery");
+            assert_eq!(
+                rec.strategy,
+                RecoveryStrategy::GuidedRecovery,
+                "{tag} in journal MUST forbid FastResume even if caller claims UiCrashOnly (`AUD-105`)"
+            );
+            assert!(!rec.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn profile_sha256_mismatch_at_constant_revision_is_refused_and_legacy_none_forces_guided() {
+        let plan = sample_plan();
+        let identity = identity_for(&plan);
+        let path = temp_journal_path("prof-sha");
+        let mut journal = AppendJournal::create_exclusive(&path, &identity, 1000).unwrap();
+        journal
+            .append(
+                1100,
+                JournalRecordKind::EventConfirmed(plan.events[2].id),
+                true,
+            )
+            .unwrap();
+        let replay = load_journal(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // 1-byte profile edit at SAME revision MUST be rejected (`AUD-109`).
+        let mut edited_same_rev = identity.clone();
+        edited_same_rev.profile_sha256 = Some("modified-1-byte-hash".to_owned());
+        let err = plan_recovery(
+            &plan,
+            &edited_same_rev,
+            &replay,
+            FailureClass::UiCrashOnly,
+            &MachineState::default(),
+            0.0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, JournalError::IdentityMismatch(_)));
+
+        // Legacy journal without `profile_sha256` (`None`) degrades safely to GuidedRecovery.
+        let mut legacy_id = identity.clone();
+        legacy_id.profile_sha256 = None;
+        let legacy_path = temp_journal_path("legacy-prof");
+        let mut lj = AppendJournal::create_exclusive(&legacy_path, &legacy_id, 1000).unwrap();
+        lj.append(
+            1100,
+            JournalRecordKind::EventConfirmed(plan.events[2].id),
+            true,
+        )
+        .unwrap();
+        let legacy_replay = load_journal(&legacy_path).unwrap();
+        let _ = std::fs::remove_file(&legacy_path);
+
+        let mut trusted = MachineState::default();
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::X, TrustLevel::Trusted);
+        trusted
+            .homed_axes
+            .insert(fabsbp_core::Axis::Y, TrustLevel::Trusted);
+        trusted.trust_xy_work_origin();
+        trusted.z_reference_trust = TrustLevel::Trusted;
+        trusted.z_reference_surface = Some(ZReferenceSurface::StockTop);
+
+        let rec = plan_recovery(
+            &plan,
+            &identity,
+            &legacy_replay,
+            FailureClass::UiCrashOnly,
+            &trusted,
+            0.0,
+        )
+        .expect("legacy journal plans guided recovery");
+        assert_eq!(rec.strategy, RecoveryStrategy::GuidedRecovery);
     }
 }

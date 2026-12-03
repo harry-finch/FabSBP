@@ -87,6 +87,7 @@ impl LiveJournalState {
             compiler_version: plan.compiler_version.clone(),
             profile_id: profile.id.clone(),
             profile_revision: profile.revision,
+            profile_sha256: Some(fabsbp_profile::profile_sha256(profile)),
             authority_at_start: authority,
         };
         let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
@@ -920,6 +921,8 @@ impl LiveManualBridge {
             total_plan_events: plan.events.len(),
             planned_duration_s,
             safe_z_machine_steps,
+            max_xy_mm_s: max_xy,
+            max_z_mm_s: max_z,
             steps,
         };
 

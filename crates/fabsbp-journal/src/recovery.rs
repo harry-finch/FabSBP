@@ -84,6 +84,14 @@ pub fn verify_job_identity(
             "profil machine ou révision modifiée".to_owned(),
         ));
     }
+    if let (Some(j_sha), Some(c_sha)) = (&journal_id.profile_sha256, &current_id.profile_sha256) {
+        if j_sha != c_sha {
+            return Err(JournalError::IdentityMismatch(
+                "empreinte SHA-256 du profil machine modifiée (même à révision constante)"
+                    .to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -124,6 +132,7 @@ fn resolve_resume_start_index(
 }
 
 /// Plans a safe, inspectable recovery from a compiled `ExecutionPlan` and durable journal replay.
+#[allow(clippy::too_many_lines)]
 pub fn plan_recovery(
     plan: &ExecutionPlan,
     current_identity: &JobIdentity,
@@ -154,10 +163,24 @@ pub fn plan_recovery(
         && current_machine_state.xy_work_origin_trust == TrustLevel::Trusted
         && current_machine_state.z_reference_trust == TrustLevel::Trusted;
 
-    let can_fast_resume = matches!(failure_class, FailureClass::UiCrashOnly)
+    let legacy_profile_without_hash = replay.identity.profile_sha256.is_none();
+
+    let effective_failure_class =
+        if replay.controller_lost && matches!(failure_class, FailureClass::UiCrashOnly) {
+            FailureClass::HostUsbDisconnect
+        } else if replay.aborted && matches!(failure_class, FailureClass::UiCrashOnly) {
+            FailureClass::EmergencyStopOrIntervention
+        } else {
+            failure_class
+        };
+
+    let can_fast_resume = matches!(effective_failure_class, FailureClass::UiCrashOnly)
         && physical_trust_intact
         && !replay.jogged_during_pause
-        && !replay.truncated_trailing_line;
+        && !replay.truncated_trailing_line
+        && !replay.controller_lost
+        && !replay.aborted
+        && !legacy_profile_without_hash;
 
     let strategy = if can_fast_resume {
         RecoveryStrategy::FastResume
@@ -187,12 +210,30 @@ pub fn plan_recovery(
 
     let required_operator_checks = build_operator_checks(
         strategy,
-        failure_class,
+        effective_failure_class,
         current_machine_state,
         replay.jogged_during_pause,
     );
 
     let mut warnings = Vec::new();
+    if replay.controller_lost {
+        warnings.push(
+            "Perte contrôleur / défaut matériel inscrit au journal : reprise rapide interdite, reprise guidée imposée."
+                .to_owned(),
+        );
+    }
+    if replay.aborted {
+        warnings.push(
+            "Abandon enregistré dans le journal : vérification complète en mode guidé obligatoire avant toute reprise."
+                .to_owned(),
+        );
+    }
+    if legacy_profile_without_hash {
+        warnings.push(
+            "Journal antérieur sans empreinte SHA-256 du profil : reprise guidée imposée par prudence."
+                .to_owned(),
+        );
+    }
     if replay.truncated_trailing_line {
         warnings.push(
             "Dernière ligne du journal tronquée lors de l'incident : reprise dégradée en mode guidé."
@@ -214,7 +255,7 @@ pub fn plan_recovery(
 
     Ok(RecoveryPlan {
         strategy,
-        failure_class,
+        failure_class: effective_failure_class,
         last_confirmed_event: replay.last_confirmed_event,
         resume_from_event_index: resume_idx,
         resume_event_id: target_event.id,

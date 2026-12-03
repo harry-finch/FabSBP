@@ -917,4 +917,18 @@ mod tests {
         assert_eq!(in4_res.phase, LiveJobPhase::Faulted);
         assert!(in4_res.disarm_confirmed);
     }
+
+    #[test]
+    fn live_override_and_auxiliary_retract_respect_slow_profile_ceiling() {
+        use crate::live_dry_run::{bounded_auxiliary_speed_mm_s, effective_live_feed_mm_s};
+
+        // Slow 5.0 mm/s profile at 150% override MUST stay capped at 5.0 mm/s (`AUD-108`)!
+        assert!((effective_live_feed_mm_s(5.0, 150, 5.0) - 5.0).abs() < 1e-6);
+        // Workshop 90 mm/s profile allows 20 mm/s * 150% = 30 mm/s cleanly.
+        assert!((effective_live_feed_mm_s(20.0, 150, 90.0) - 30.0).abs() < 1e-6);
+        // Auxiliary SafeZ retract respects slow 5.0 mm/s Z profile (never jumps to 20 mm/s!).
+        assert!((bounded_auxiliary_speed_mm_s(20.0, 5.0) - 5.0).abs() < 1e-6);
+        // Workshop Z profile (40 mm/s) preserves nominal 20 mm/s SafeZ retract.
+        assert!((bounded_auxiliary_speed_mm_s(20.0, 40.0) - 20.0).abs() < 1e-6);
+    }
 }
