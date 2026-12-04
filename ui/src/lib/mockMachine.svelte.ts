@@ -41,7 +41,16 @@ export interface BlockingIssue {
   title: string;
   fullExplanation: string;
   actionLabel: string;
-  target: RevealTarget | 'live_level6' | 'none';
+  target:
+    | RevealTarget
+    | 'live_level6'
+    | 'confirm_xy_origin'
+    | 'confirm_tool_fixture'
+    | 'run_home_xy'
+    | 'toggle_dust'
+    | 'none';
+  secondaryActionLabel?: string;
+  secondaryTarget?: RevealTarget;
 }
 
 export interface WorkshopJob {
@@ -174,6 +183,7 @@ class MockMachine {
   xOriginTrusted = $state(!daemon.isTauri);
   yOriginTrusted = $state(!daemon.isTauri);
   zRefTrusted = $state(!daemon.isTauri);
+  toolFixtureConfirmed = $state(!daemon.isTauri);
   establishedZSurface = $state<ZSurface>('spoilboard');
 
   // Sorties accessoires (aspiration manuelle sur sortie libre OUT5..OUT12).
@@ -415,31 +425,46 @@ class MockMachine {
         title: t('blockers.xyHomeTitle'),
         fullExplanation: t('blockers.xyHomeExplain'),
         actionLabel: t('blockers.xyHomeAction'),
-        target: 'homing_xy',
+        target: 'run_home_xy',
+        secondaryActionLabel: t('blockers.xyOriginAction'),
+        secondaryTarget: 'homing_xy',
       });
     }
 
-    if (!this.xOriginTrusted) {
+    if (!this.xOriginTrusted || !this.yOriginTrusted) {
+      const explain =
+        !this.xOriginTrusted && !this.yOriginTrusted
+          ? t('blockers.xyOriginExplain')
+          : !this.xOriginTrusted
+            ? t('blockers.xyOriginExplainPartialX')
+            : t('blockers.xyOriginExplainPartialY');
       issues.push({
-        id: 'x0_missing',
+        id: 'xy_origin_unconfirmed',
         priority: 'blocking',
-        shortLabel: t('blockers.x0Short'),
-        title: t('blockers.x0Title'),
-        fullExplanation: t('blockers.x0Explain'),
-        actionLabel: t('blockers.xyOriginAction'),
-        target: 'xy_origin',
+        shortLabel: t('blockers.xyOriginShort'),
+        title: t('blockers.xyOriginTitle'),
+        fullExplanation: explain,
+        actionLabel: t('blockers.xyOriginConfirmAction'),
+        target: 'confirm_xy_origin',
+        secondaryActionLabel: t('blockers.xyOriginAction'),
+        secondaryTarget: 'xy_origin',
       });
     }
 
-    if (!this.yOriginTrusted) {
+    if (
+      daemon.isTauri &&
+      !this.liveMode &&
+      this.resolvedRequirements.require_tool_and_fixture_check &&
+      !this.toolFixtureConfirmed
+    ) {
       issues.push({
-        id: 'y0_missing',
+        id: 'tool_fixture_unconfirmed',
         priority: 'blocking',
-        shortLabel: t('blockers.y0Short'),
-        title: t('blockers.y0Title'),
-        fullExplanation: t('blockers.y0Explain'),
-        actionLabel: t('blockers.xyOriginAction'),
-        target: 'xy_origin',
+        shortLabel: t('blockers.toolFixtureShort'),
+        title: t('blockers.toolFixtureTitle'),
+        fullExplanation: t('blockers.toolFixtureExplain'),
+        actionLabel: t('blockers.toolFixtureAction'),
+        target: 'confirm_tool_fixture',
       });
     }
 
@@ -487,10 +512,12 @@ class MockMachine {
       const low = msg.toLowerCase();
       if (
         (coveredIds.has('xy_not_homed') && (low.includes('référencement') || low.includes('homing'))) ||
-        ((coveredIds.has('x0_missing') || coveredIds.has('y0_missing')) &&
-          (low.includes('origine xy') || low.includes('x0') || low.includes('y0'))) ||
+        (coveredIds.has('xy_origin_unconfirmed') &&
+          (low.includes('origine xy') || low.includes('origine travail') || low.includes('x0') || low.includes('y0'))) ||
         ((coveredIds.has('z_surface_mismatch') || coveredIds.has('z_ref_missing')) &&
           (low.includes('référence z') || low.includes('surface z') || low.includes('z0'))) ||
+        (coveredIds.has('tool_fixture_unconfirmed') &&
+          (low.includes('outil') || low.includes('bridage') || low.includes('fraise'))) ||
         (coveredIds.has('envelope_oob') && low.includes('sort du plateau'))
       ) {
         continue;
@@ -505,7 +532,8 @@ class MockMachine {
             title: t('blockers.dustTitle'),
             fullExplanation: t('blockers.dustExplain'),
             actionLabel: t('blockers.dustAction'),
-            target: 'dust',
+            target: 'toggle_dust',
+            secondaryTarget: 'dust',
           });
         }
         continue;
@@ -524,9 +552,9 @@ class MockMachine {
     return issues;
   });
 
-  navigateToBlocker(issue: BlockingIssue) {
+  revealTarget(target: RevealTarget) {
     const phase = this.cockpitPhase;
-    switch (issue.target) {
+    switch (target) {
       case 'z_reference':
         panelPrefs.reveal('a.setup', phase, this.expertMode, 'z_reference');
         break;
@@ -552,12 +580,71 @@ class MockMachine {
       case 'recovery':
         this.selectScenario('recovery');
         break;
-      case 'live_level6':
-        void this.setLiveDryRunUnlocked(true);
-        break;
       default:
         break;
     }
+  }
+
+  navigateToBlocker(issue: BlockingIssue) {
+    switch (issue.target) {
+      case 'confirm_xy_origin':
+        this.confirmCurrentXyOrigin();
+        break;
+      case 'confirm_tool_fixture':
+        this.confirmToolAndFixture();
+        break;
+      case 'run_home_xy':
+        this.homeXY();
+        break;
+      case 'toggle_dust':
+        if (!this.dustActive) this.toggleDust();
+        break;
+      case 'live_level6':
+        void this.setLiveDryRunUnlocked(true);
+        break;
+      case 'none':
+        break;
+      default:
+        this.revealTarget(issue.target);
+        break;
+    }
+  }
+
+  confirmCurrentXyOrigin() {
+    if (this.situation === 'running') return;
+    const targetX = this.xOriginTrusted ? this.originOffsetX : this.machineX;
+    const targetY = this.yOriginTrusted ? this.originOffsetY : this.machineY;
+    const clampedX = this.liveMode ? targetX : Math.max(0, Math.min(TABLE_X_MM, targetX));
+    const clampedY = this.liveMode ? targetY : Math.max(0, Math.min(TABLE_Y_MM, targetY));
+
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({ kind: 'sim_set_work_origin', x_mm: clampedX, y_mm: clampedY })
+        .then(() => ui.toast(t('zero.xyConfirmedToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
+
+    this.originOffsetX = clampedX;
+    this.originOffsetY = clampedY;
+    this.workX = this.machineX - clampedX;
+    this.workY = this.machineY - clampedY;
+    this.xOriginTrusted = true;
+    this.yOriginTrusted = true;
+    ui.toast(t('zero.xyConfirmedToast'));
+  }
+
+  confirmToolAndFixture() {
+    if (this.situation === 'running') return;
+    if (daemon.isTauri) {
+      void daemon
+        .sendAction({ kind: 'sim_confirm_tool_fixture' })
+        .then(() => ui.toast(t('zero.toolFixtureConfirmedToast')))
+        .catch((err) => ui.toast(String(err)));
+      return;
+    }
+    this.toolFixtureConfirmed = true;
+    ui.toast(t('zero.toolFixtureConfirmedToast'));
   }
 
   spindleRunning = $derived(!this.liveMode && this.situation === 'running');
@@ -676,6 +763,7 @@ class MockMachine {
     this.yOriginTrusted =
       ms.y_work_origin_trust !== undefined ? isTrustTrusted(ms.y_work_origin_trust) : xyOk;
     this.zRefTrusted = isTrustTrusted(ms.z_reference_trust);
+    this.toolFixtureConfirmed = Boolean(ms.tool_confirmed && ms.fixture_confirmed);
     if (ms.z_reference_surface) {
       this.establishedZSurface = ms.z_reference_surface;
     }

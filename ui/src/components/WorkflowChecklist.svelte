@@ -53,10 +53,11 @@
         return 'z_plate';
       case 'xy_not_homed':
         return 'axes';
-      case 'x0_missing':
-      case 'y0_missing':
+      case 'xy_origin_unconfirmed':
       case 'envelope_oob':
         return 'xy_origin';
+      case 'tool_fixture_unconfirmed':
+        return 'z_reference';
       default:
         return null;
     }
@@ -122,6 +123,19 @@
               <BookOpen size={12} />{t('zero.diagramBtn')}
             </button>
           {/if}
+          {#if headline.secondaryActionLabel && headline.secondaryTarget}
+            {@const secTarget = headline.secondaryTarget}
+            <button
+              type="button"
+              class="btn sm quiet"
+              onclick={(e) => {
+                e.stopPropagation();
+                mock.revealTarget(secTarget);
+              }}
+            >
+              {headline.secondaryActionLabel}
+            </button>
+          {/if}
           <button
             type="button"
             class="btn sm primary"
@@ -131,7 +145,9 @@
             }}
           >
             {headline.actionLabel}
-            <ArrowRight size={12} />
+            {#if headline.target === 'z_reference' || headline.target === 'xy_origin' || headline.target === 'homing_xy' || headline.target === 'alerts' || headline.target === 'alarm'}
+              <ArrowRight size={12} />
+            {/if}
           </button>
           {#if issues.length > 1}
             <span class="chev" aria-hidden="true">
@@ -200,6 +216,19 @@
                       }}
                     >
                       <BookOpen size={11} />{t('zero.diagramBtn')}
+                    </button>
+                  {/if}
+                  {#if issue.secondaryActionLabel && issue.secondaryTarget}
+                    {@const secTarget = issue.secondaryTarget}
+                    <button
+                      type="button"
+                      class="btn sm quiet"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        mock.revealTarget(secTarget);
+                      }}
+                    >
+                      {issue.secondaryActionLabel}
                     </button>
                   {/if}
                   <button

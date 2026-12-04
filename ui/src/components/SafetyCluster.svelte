@@ -36,6 +36,31 @@
     mock.requestStartOrResume();
   }
 
+  function onPrimaryReminderClick() {
+    if (!primaryBlocker) return;
+    if (primaryBlocker.secondaryTarget) {
+      mock.revealTarget(primaryBlocker.secondaryTarget);
+      if (hasGuideVisible) panelPrefs.guideExpanded = true;
+      return;
+    }
+    if (
+      primaryBlocker.target === 'z_reference' ||
+      primaryBlocker.target === 'homing_xy' ||
+      primaryBlocker.target === 'xy_origin' ||
+      primaryBlocker.target === 'alarm' ||
+      primaryBlocker.target === 'alerts' ||
+      primaryBlocker.target === 'dust' ||
+      primaryBlocker.target === 'load_file' ||
+      primaryBlocker.target === 'recovery'
+    ) {
+      mock.revealTarget(primaryBlocker.target);
+    } else if (hasGuideVisible) {
+      panelPrefs.guideExpanded = true;
+    } else {
+      showLocalList = true;
+    }
+  }
+
   function onViewOtherBlockers() {
     if (hasGuideVisible) {
       panelPrefs.guideExpanded = !panelPrefs.guideExpanded;
@@ -85,7 +110,7 @@
       <button
         type="button"
         class="primary-reminder"
-        onclick={() => mock.navigateToBlocker(primaryBlocker)}
+        onclick={onPrimaryReminderClick}
         use:tip={primaryBlocker.fullExplanation}
       >
         {#if primaryBlocker.priority === 'alarm'}
