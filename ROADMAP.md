@@ -38,7 +38,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Évaluer hors ligne l’effet d’un défaut de planéité sur une gravure de surface, puis décider sur mesures si une compensation Z mérite une qualification atelier.
 14. **[R-038 Adapter les panneaux à la préparation, à l’exécution et à la pause](roadmap/items/R-038-adapter-les-panneaux-a-la-preparation-a-l.md)** · Spécifiée
    Replier les commandes manuelles peu utiles pendant l’exécution, mémoriser les panneaux épinglés et garder Pause et Stop à leur place.
-15. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · Idée
+15. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · Spécifiée
    Donner une explication complète dans le guidage, un rappel court près de Démarrer et un accès direct au réglage concerné. Garder les alarmes actives visibles.
 16. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · Idée
    Réserver « Prêt à démarrer » au départ autorisé, simplifier le libellé d’avance et afficher la progression connue lors d’une pause.
