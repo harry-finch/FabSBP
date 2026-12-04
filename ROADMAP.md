@@ -10,11 +10,11 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 
 ## Restant à faire
 
-1. **[R-038 Adapter les panneaux à la préparation, à l’exécution et à la pause](roadmap/items/R-038-adapter-les-panneaux-a-la-preparation-a-l.md)** · Spécifiée
+1. **[R-038 Adapter les panneaux à la préparation, à l’exécution et à la pause](roadmap/items/R-038-adapter-les-panneaux-a-la-preparation-a-l.md)** · À tester
    Replier les commandes manuelles peu utiles pendant l’exécution, mémoriser les panneaux épinglés et garder Pause et Stop à leur place.
-2. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · Spécifiée
+2. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · À tester
    Donner une explication complète dans le guidage, un rappel court près de Démarrer et un accès direct au réglage concerné. Garder les alarmes actives visibles.
-3. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · Spécifiée
+3. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · À tester
    Réserver « Prêt à démarrer » au départ autorisé, simplifier le libellé d’avance et afficher la progression connue lors d’une pause.
 4. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
    Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
@@ -42,6 +42,12 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
 16. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
    Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
+
+## Actions à faire
+
+- [ ] [A-025](roadmap/actions/A-025-verifier-l-adaptation-des-panneaux-par-phase-et.md) Vérifier l’adaptation des panneaux par phase et l’épinglage du jog (tester, R-038)
+- [ ] [A-026](roadmap/actions/A-026-verifier-les-explications-de-blocage-et-le.md) Vérifier les explications de blocage et le signal d’alarme replié (tester, R-039)
+- [ ] [A-027](roadmap/actions/A-027-verifier-les-libelles-de-connexion-d-avance-et.md) Vérifier les libellés de connexion, d’avance et de pause (FR/EN) (tester, R-040)
 
 ## Livré
 

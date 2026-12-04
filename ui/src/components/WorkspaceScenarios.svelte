@@ -39,12 +39,25 @@
   import { made } from '../lib/figures';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
-  import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, RotateCcw, ShieldAlert } from '@lucide/svelte';
+  import { AlertTriangle, CheckCircle2, FileCode2, FolderOpen, Pause, RotateCcw, ShieldAlert } from '@lucide/svelte';
   import type { DiagramKind } from './TechnicalDiagram.svelte';
 
   let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
   const gantryFigure = made('gantry');
+  const knownPctLabel = $derived(mock.formatKnownProgress());
+  const recoveryBadgeLabel = $derived(
+    knownPctLabel ? t('recovery.badgeWithPct', { pct: knownPctLabel }) : t('recovery.badge'),
+  );
+  const pauseBannerTitle = $derived.by(() => {
+    if (mock.pauseStatus === 'requested') return t('pause.requestedTitle');
+    return knownPctLabel
+      ? t('pause.confirmedAtTitle', { pct: knownPctLabel })
+      : t('pause.confirmedTitle');
+  });
+  const pauseBannerDetail = $derived(
+    mock.pauseStatus === 'requested' ? t('pause.requestedDetail') : t('pause.confirmedDetail'),
+  );
 </script>
 
 {#if mock.scenario === 'empty'}
@@ -84,7 +97,7 @@
     <div class="card">
       <div class="rec-badge">
         <ShieldAlert size={14} />
-        <span>{t('recovery.badge')}</span>
+        <span>{recoveryBadgeLabel}</span>
       </div>
       <h2>{t('recovery.title')}</h2>
 
@@ -157,18 +170,28 @@
 {:else}
   <div class="canvas-col">
     <WorkflowChecklist {onOpenDiagram} />
-    {#if mock.situation === 'paused' && mock.joggedDuringPause}
-      <div class="intervention-banner" role="alert">
-        <AlertTriangle size={16} />
-        <div class="ib-copy">
-          <strong>{t('pause.interventionTitle')}</strong>
-          <span>{t('pause.interventionText')}</span>
+    {#if mock.situation === 'paused'}
+      {#if mock.joggedDuringPause}
+        <div class="intervention-banner" role="alert">
+          <AlertTriangle size={16} />
+          <div class="ib-copy">
+            <strong>{t('pause.interventionTitle')}</strong>
+            <span>{t('pause.interventionText')}</span>
+          </div>
+          <button class="btn primary" type="button" onclick={() => mock.prepareResumeAfterIntervention()}>
+            <RotateCcw size={13} />
+            {t('pause.reentryBtn')}
+          </button>
         </div>
-        <button class="btn primary" type="button" onclick={() => mock.prepareResumeAfterIntervention()}>
-          <RotateCcw size={13} />
-          {t('pause.reentryBtn')}
-        </button>
-      </div>
+      {:else}
+        <div class="pause-state-banner" role="status">
+          <Pause size={15} />
+          <div class="ib-copy">
+            <strong>{pauseBannerTitle}</strong>
+            <span>{pauseBannerDetail}</span>
+          </div>
+        </div>
+      {/if}
     {/if}
     <ToolpathCanvas />
     <ProgressFooter />
@@ -194,6 +217,17 @@
     align-items: center;
     gap: var(--s3);
     padding: var(--s2) var(--s3);
+    background: var(--warning-tint);
+    border: 1px solid var(--warning-border);
+    border-radius: var(--radius-lg);
+    color: var(--warning);
+  }
+
+  .pause-state-banner {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    padding: 7px var(--s3);
     background: var(--warning-tint);
     border: 1px solid var(--warning-border);
     border-radius: var(--radius-lg);

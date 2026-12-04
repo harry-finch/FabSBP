@@ -2,7 +2,7 @@
 id: R-040
 titre: "Clarifier les libellés de connexion, d’avance et de pause"
 resume: "Réserver « Prêt à démarrer » au départ autorisé, simplifier le libellé d’avance et afficher la progression connue lors d’une pause."
-statut: specifiee
+statut: a-tester
 cree: 2026-12-04
 maj: 2026-12-04
 livree:

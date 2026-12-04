@@ -1,11 +1,18 @@
 <script lang="ts">
   // Bandeau de progression issu du plan d'exécution (jamais du nombre de lignes).
-  // Affiche l'opération courante, le pourcentage, les temps (tabular-nums) et
-  // la surcharge d'avance conditionnelle (explicitement marquée M4.2).
+  // Affiche l'opération courante, la progression connue (omise si indisponible),
+  // les temps (tabular-nums), l'état de pause (demandée/confirmée) et l'avance (`R-040`).
   import { Minus, Plus, RotateCcw } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
+
+  const knownPctLabel = $derived(mock.formatKnownProgress());
+  const pauseLabel = $derived(
+    mock.pauseStatus === 'requested'
+      ? t('panels.progressPauseRequested')
+      : t('panels.progressPauseConfirmed'),
+  );
 
   function stepFeed(delta: number) {
     mock.setFeedOverride(mock.feedOverridePct + delta);
@@ -16,10 +23,24 @@
   <div class="left">
     <div class="meta">
       <span class="op">{mock.etaSnapshot?.current_operation ?? t('panels.progressOp')}</span>
-      <span class="pct tabular">{mock.progressPct.toFixed(1)} %</span>
+      {#if knownPctLabel !== null}
+        <span class="pct tabular">{knownPctLabel}</span>
+      {/if}
     </div>
-    <div class="track" role="progressbar" aria-valuenow={mock.progressPct} aria-valuemin={0} aria-valuemax={100} aria-label={t('panels.progressOp')}>
-      <div class="fill" class:paused={mock.situation === 'paused'} class:alarm={mock.situation === 'alarm'} style:width={`${mock.progressPct}%`}></div>
+    <div
+      class="track"
+      role="progressbar"
+      aria-valuenow={mock.knownProgressPct ?? undefined}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={t('panels.progressOp')}
+    >
+      <div
+        class="fill"
+        class:paused={mock.situation === 'paused'}
+        class:alarm={mock.situation === 'alarm'}
+        style:width={`${mock.progressPct}%`}
+      ></div>
     </div>
   </div>
 
@@ -34,25 +55,32 @@
     </div>
     {#if mock.feedOverridePct !== 100}
       <div class="tpair">
-        <span class="tlbl">Prévu 100%</span>
+        <span class="tlbl">{t('panels.progressPlanned100')}</span>
         <span class="tval">{mock.plannedFormatted}</span>
       </div>
     {/if}
-    {#if mock.situation === 'paused'}
+    {#if mock.pauseStatus !== 'none'}
       <div class="tpair warn">
         <span class="tlbl">{t('panels.progressPaused')}</span>
-        <span class="tval">HOLD</span>
+        <span class="tval">{pauseLabel}</span>
       </div>
     {/if}
   </div>
 
   <div class="feed" use:tip={t('panels.feedTip')}>
-    <span class="flbl">{t('panels.feedOverride')}</span>
+    <span class="flbl">
+      {t('panels.feedOverride')} <strong class="fval tabular">{mock.feedOverridePct} %</strong>
+    </span>
     <div class="fctrl">
-      <button class="btn icon" type="button" aria-label="-10 %" onclick={() => stepFeed(-10)}><Minus size={12} /></button>
-      <span class="fval tabular">{mock.feedOverridePct} %</span>
-      <button class="btn icon" type="button" aria-label="+10 %" onclick={() => stepFeed(10)}><Plus size={12} /></button>
-      <button class="btn quiet" type="button" onclick={() => mock.setFeedOverride(100)}><RotateCcw size={12} />{t('panels.feedReset')}</button>
+      <button class="btn icon" type="button" aria-label="-10 %" onclick={() => stepFeed(-10)}>
+        <Minus size={12} />
+      </button>
+      <button class="btn icon" type="button" aria-label="+10 %" onclick={() => stepFeed(10)}>
+        <Plus size={12} />
+      </button>
+      <button class="btn quiet" type="button" onclick={() => mock.setFeedOverride(100)}>
+        <RotateCcw size={12} />{t('panels.feedReset')}
+      </button>
     </div>
   </div>
 </div>
@@ -154,6 +182,9 @@
   }
 
   .flbl {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
     font-size: var(--fs-xs);
     color: var(--text-muted);
   }
@@ -165,9 +196,8 @@
   }
 
   .fval {
-    min-width: 44px;
-    text-align: center;
     font-size: var(--fs-sm);
     font-weight: 600;
+    color: var(--text-primary);
   }
 </style>

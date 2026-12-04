@@ -2,7 +2,7 @@
 id: R-038
 titre: "Adapter les panneaux à la préparation, à l’exécution et à la pause"
 resume: "Replier les commandes manuelles peu utiles pendant l’exécution, mémoriser les panneaux épinglés et garder Pause et Stop à leur place."
-statut: specifiee
+statut: a-tester
 cree: 2026-12-04
 maj: 2026-12-04
 livree:

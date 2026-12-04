@@ -1,44 +1,47 @@
 <script lang="ts">
-  // Îlot d'arrêts asymétriques (>= 40 px) et démarrage armé.
-  // Pause et Stop/Abandon sont toujours en un clic sans modale de confirmation ;
-  // Démarrer explique explicitement pourquoi il est bloqué (fichier manquant,
-  // alarme, discordance Z0 Brut/Plateau, jog pendant pause, checks reprise).
-  import { OctagonX, Pause, Play } from '@lucide/svelte';
+  // Îlot d'arrêts asymétriques (>= 40 px) et démarrage armé (`R-038`, `R-039`).
+  // Pause et Stop/Abandon restent toujours au même emplacement fixe en un clic sans modale.
+  // Près de Démarrer : rappel court du motif prioritaire (ex. « Z0 à revoir ») et accès direct
+  // aux autres motifs distincts (« Voir les N autres blocages »).
+  import { AlertTriangle, ChevronDown, ChevronUp, OctagonX, Pause, Play, ShieldAlert } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
+  import { panelPrefs } from '../lib/panelPrefs.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
-  const startLabel = $derived(mock.situation === 'paused' ? t('safety.resume') : t('safety.start'));
+  let showLocalList = $state(false);
 
-  const startBlockedReason = $derived.by(() => {
-    if (mock.liveMode) {
-      if (!mock.liveDryRunUnlocked) {
-        return 'Mode manuel LEVEL 5 : activez « Exécution à vide (LEVEL 6) » dans le bouton V2xx en haut à droite.';
-      }
-      if (!mock.loadedJob) return t('safety.startBlockedNoFile');
-      if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
-      if (mock.envelopeOutOfBounds) return 'Le dessin sort du plateau 600 × 1200 mm depuis cette origine XY.';
-      if (!mock.xOriginTrusted || !mock.yOriginTrusted || !mock.zRefTrusted) {
-        return 'Définissez X0, Y0 et Z0 (haut en l’air, broche OFF, sans fraise) avant de lancer.';
-      }
-      return null;
+  const startLabel = $derived(mock.situation === 'paused' ? t('safety.resume') : t('safety.start'));
+  const blockers = $derived(mock.blockingIssues);
+  const primaryBlocker = $derived(blockers.length > 0 ? blockers[0] : null);
+  const otherCount = $derived(Math.max(0, blockers.length - 1));
+  const hasGuideVisible = $derived(
+    !mock.expertMode && mock.loadedJob !== null && mock.situation !== 'running' && mock.situation !== 'paused',
+  );
+
+  const otherBlockersLabel = $derived.by(() => {
+    if (otherCount <= 0) return '';
+    if (otherCount === 1) return t('blockers.otherOne');
+    return t('blockers.otherMany', { n: otherCount });
+  });
+
+  $effect(() => {
+    if (blockers.length <= 1 && showLocalList) {
+      showLocalList = false;
     }
-    if (!mock.loadedJob) return t('safety.startBlockedNoFile');
-    if (mock.situation === 'alarm') return t('safety.startBlockedAlarm');
-    if (mock.zSurfaceMismatch) return t('safety.startBlockedZMismatch');
-    if (mock.preflightBlockers.length > 0) return mock.preflightBlockers[0];
-    if (mock.envelopeOutOfBounds) return 'Le dessin sort du plateau 600 × 1200 mm depuis cette origine XY.';
-    if (mock.joggedDuringPause) return t('safety.startBlockedIntervention');
-    if (mock.scenario === 'recovery' && !mock.recoveryReady) return t('safety.startBlockedRecovery');
-    if (!mock.xyHomed || !mock.xOriginTrusted || !mock.yOriginTrusted || !mock.zRefTrusted) {
-      return t('safety.startBlockedSetup');
-    }
-    return null;
   });
 
   function onStart(e: MouseEvent) {
     (e.currentTarget as HTMLButtonElement).blur();
     mock.requestStartOrResume();
+  }
+
+  function onViewOtherBlockers() {
+    if (hasGuideVisible) {
+      panelPrefs.guideExpanded = !panelPrefs.guideExpanded;
+    } else {
+      showLocalList = !showLocalList;
+    }
   }
 </script>
 
@@ -70,16 +73,61 @@
     class="btn primary safety-start"
     type="button"
     disabled={!mock.canStart}
-    use:tip={startBlockedReason ?? t('safety.startTip')}
+    use:tip={primaryBlocker ? primaryBlocker.fullExplanation : t('safety.startTip')}
     onclick={onStart}
   >
     <Play size={16} />
     {startLabel}
   </button>
 
-  <p class="note" class:blocked={startBlockedReason !== null && mock.situation !== 'running'}>
-    {mock.situation === 'running' ? t('safety.estopNote') : (startBlockedReason ?? t('safety.estopNote'))}
-  </p>
+  {#if mock.situation !== 'running' && primaryBlocker}
+    <div class="blocker-strip" class:alarm={primaryBlocker.priority === 'alarm'}>
+      <button
+        type="button"
+        class="primary-reminder"
+        onclick={() => mock.navigateToBlocker(primaryBlocker)}
+        use:tip={primaryBlocker.fullExplanation}
+      >
+        {#if primaryBlocker.priority === 'alarm'}
+          <ShieldAlert size={13} />
+        {:else}
+          <AlertTriangle size={13} />
+        {/if}
+        <span>{primaryBlocker.shortLabel}</span>
+      </button>
+
+      {#if otherCount > 0}
+        <button
+          type="button"
+          class="others-link"
+          aria-expanded={hasGuideVisible ? panelPrefs.guideExpanded : showLocalList}
+          onclick={onViewOtherBlockers}
+        >
+          <span>{otherBlockersLabel}</span>
+          {#if hasGuideVisible ? panelPrefs.guideExpanded : showLocalList}
+            <ChevronUp size={12} />
+          {:else}
+            <ChevronDown size={12} />
+          {/if}
+        </button>
+      {/if}
+    </div>
+
+    {#if !hasGuideVisible && showLocalList && otherCount > 0}
+      <ul class="local-blockers">
+        {#each blockers as issue (issue.id)}
+          <li>
+            <button type="button" class="lb-row" onclick={() => mock.navigateToBlocker(issue)}>
+              <span class="lb-title">{issue.shortLabel}</span>
+              <span class="lb-act">{issue.actionLabel}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {:else}
+    <p class="note">{t('safety.estopNote')}</p>
+  {/if}
 </div>
 
 <style>
@@ -101,7 +149,96 @@
     line-height: 1.35;
   }
 
-  .note.blocked {
+  .blocker-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: var(--fs-xs);
+  }
+
+  .primary-reminder {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    border-radius: var(--radius);
+    border: 1px solid var(--warning-border);
+    background: var(--warning-tint);
     color: var(--warning);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .blocker-strip.alarm .primary-reminder {
+    border-color: var(--danger-border);
+    background: var(--danger-tint);
+    color: var(--danger-text);
+  }
+
+  .primary-reminder:hover {
+    filter: brightness(1.08);
+  }
+
+  .others-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .others-link:hover {
+    background: var(--bg-hover);
+    text-decoration: underline;
+  }
+
+  .local-blockers {
+    list-style: none;
+    margin: 0;
+    padding: 4px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    display: grid;
+    gap: 3px;
+  }
+
+  .lb-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--text-primary);
+    font-size: var(--fs-xs);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .lb-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .lb-title {
+    font-weight: 500;
+  }
+
+  .lb-act {
+    color: var(--accent-text);
+    font-weight: 600;
+    white-space: nowrap;
   }
 </style>

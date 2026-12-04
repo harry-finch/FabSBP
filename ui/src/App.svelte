@@ -18,11 +18,12 @@
   import WorkspaceScenarios from './components/WorkspaceScenarios.svelte';
   import TechnicalDiagram, { type DiagramKind } from './components/TechnicalDiagram.svelte';
   import { onMount } from 'svelte';
-  import { BookOpen, FlaskConical, FolderOpen, RotateCcw, ZapOff } from '@lucide/svelte';
+  import { BookOpen, FlaskConical, FolderOpen, RotateCcw, ShieldAlert, ZapOff } from '@lucide/svelte';
   import { ui } from './lib/ui.svelte';
   import { t } from './lib/i18n.svelte';
   import { tip } from './lib/tip';
   import { mock, type ScenarioId } from './lib/mockMachine.svelte';
+  import { panelPrefs } from './lib/panelPrefs.svelte';
   import { daemon } from './lib/daemonClient.svelte';
 
   const scenarios: ScenarioId[] = ['empty', 'profile', 'setup', 'running', 'paused', 'recovery', 'alarm'];
@@ -32,35 +33,70 @@
 
   onMount(() => daemon.startPolling((snap, prev) => mock.syncFromDaemon(snap, prev)));
 
-  const daemonStatusLabel = $derived.by(() => {
-    if (!daemon.isTauri) return 'Navigateur (maquette)';
-    if (daemon.linkState === 'connected' && daemon.daemonPid !== null) {
-      return `Démon #${daemon.daemonPid} · IPC v${daemon.snapshot?.protocol_version ?? 2}`;
+  const controllerConnected = $derived(mock.liveMode || (daemon.isTauri && daemon.v2xxOnline));
+
+  const connectionStatusLabel = $derived(
+    controllerConnected ? t('status.controllerConnected') : t('status.controllerOffline'),
+  );
+
+  const operatingModeLabel = $derived.by(() => {
+    if (mock.liveMode) {
+      return mock.liveDryRunUnlocked ? t('status.modeDryRun') : t('status.modeLive');
     }
-    if (daemon.linkState === 'connecting') return 'Connexion démon…';
-    return 'Démon hors ligne';
+    return t('status.modeSimulation');
   });
 
-  const machineLinkLabel = $derived.by(() => {
-    if (!daemon.isTauri) return 'V2xx : simulation';
-    const v2 = daemon.v2xxOnline ? 'En ligne' : 'Hors ligne';
-    const sp = daemon.spindleOnline ? 'OK' : 'Hors ligne';
-    return `V2xx : ${v2} · COM7 : ${sp}`;
+  const readinessState = $derived.by<'ready' | 'warning' | 'failed' | 'loading'>(() => {
+    if (mock.hasActiveAlarm) return 'failed';
+    if (mock.situation === 'running') return 'ready';
+    if (mock.pauseStatus === 'requested' || mock.situation === 'paused') return 'warning';
+    if (mock.canStart && mock.situation === 'ready') return 'ready';
+    if (mock.loadedJob !== null) return 'warning';
+    return 'loading';
+  });
+
+  const readinessLabel = $derived.by(() => {
+    if (mock.hasActiveAlarm) return t('status.alarm');
+    if (mock.situation === 'running') return t('status.running');
+    if (mock.pauseStatus === 'requested') return t('status.pauseRequested');
+    if (mock.situation === 'paused') return t('status.paused');
+    if (mock.canStart && mock.situation === 'ready') return t('status.readyToStart');
+    if (mock.loadedJob !== null) return t('status.startBlocked');
+    return t('status.waitingFile');
   });
 
   const activeAlerts = $derived.by(() => {
     const list: { code: string; severity: 'error' | 'warning' | 'info'; message: string }[] = [];
-    if (mock.situation === 'alarm') {
-      list.push({ code: 'FAULT', severity: 'error', message: daemon.lastError ?? t('panels.alarmMsg') });
-    }
-    if (mock.zSurfaceMismatch) {
-      list.push({ code: 'Z_SURFACE_MISMATCH', severity: 'error', message: t('panels.mismatchMsg') });
-    }
-    for (const blocker of mock.preflightBlockers) {
-      list.push({ code: 'PREFLIGHT', severity: 'error', message: blocker });
+    // Priorité absolue à une alarme active (`R-039`).
+    if (mock.hasActiveAlarm) {
+      list.push({
+        code: 'FAULT',
+        severity: 'error',
+        message: mock.activeAlarmMessage ?? t('panels.alarmMsg'),
+      });
     }
     if (mock.situation === 'paused' && mock.scenario !== 'recovery') {
-      list.push({ code: 'HOLD_CONFIRMED', severity: 'warning', message: t('panels.pausedMsg') });
+      if (mock.pauseStatus === 'requested') {
+        list.push({
+          code: 'PAUSE_REQUESTED',
+          severity: 'warning',
+          message: t('panels.pauseRequestedMsg'),
+        });
+      } else {
+        const pct = mock.formatKnownProgress();
+        list.push({
+          code: 'HOLD_CONFIRMED',
+          severity: 'warning',
+          message: pct ? t('panels.pausedMsgAt', { pct }) : t('panels.pausedMsg'),
+        });
+      }
+    }
+    // En mode Expert (où le guidage n'est pas affiché), conserver le détail des blocages dans le journal.
+    if (mock.expertMode) {
+      for (const issue of mock.blockingIssues) {
+        if (issue.id === 'alarm') continue;
+        list.push({ code: `BLOCK_${issue.id}`, severity: 'error', message: issue.fullExplanation });
+      }
     }
     if (list.length === 0) {
       list.push({ code: 'PLAN_READY', severity: 'info', message: t('panels.readyMsg') });
@@ -108,22 +144,17 @@
     {#if mock.liveMode}
       <span class="sim-badge live" class:level6={mock.liveDryRunUnlocked}>
         {#if mock.liveDryRunUnlocked}
-          ShopBot V2xx · Exécution à vide (LEVEL 6 · OUT = 0x00{mock.liveInhibitedOutputs > 0
+          {t('status.modeDryRun')} · ShopBot V2xx (LEVEL 6 · OUT = 0x00{mock.liveInhibitedOutputs > 0
             ? ` · ${mock.liveInhibitedOutputs} sortie(s) inhibée(s)`
             : ''})
         {:else}
-          ShopBot V2xx · Mode réel (LEVEL 5)
+          {t('status.modeLive')} · ShopBot V2xx (LEVEL 5)
         {/if}
       </span>
-    {:else if !daemon.isTauri}
+    {:else}
       <span class="sim-badge" use:tip={t('mockup.compareTip')}>
         <FlaskConical size={12} />
-        {t('mockup.badge')}
-      </span>
-    {:else}
-      <span class="sim-badge">
-        <FlaskConical size={12} />
-        Simulation hors machine
+        {t('status.modeSimulation')}
       </span>
     {/if}
 
@@ -193,7 +224,13 @@
   <div class="main">
     <aside class="panel left">
       {#if mock.loadedJob}
-        <Section id="a.prog" title={t('panels.secProgram')} step={1}>
+        <Section
+          id="a.prog"
+          title={t('panels.secProgram')}
+          step={1}
+          phase={mock.cockpitPhase}
+          expertMode={mock.expertMode}
+        >
           <dl class="kv">
             <dt>{t('panels.programFile')}</dt>
             <dd>{mock.loadedJob.name}</dd>
@@ -213,15 +250,34 @@
         </Section>
       {/if}
 
-      <Section id="a.setup" title={t('panels.secSetup')} step={2}>
+      <Section
+        id="a.setup"
+        title={t('panels.secSetup')}
+        step={2}
+        phase={mock.cockpitPhase}
+        expertMode={mock.expertMode}
+      >
         <ManualZeroPanel onOpenDiagram={(k) => (openDiagram = k)} />
       </Section>
 
-      <Section id="a.goto" title={t('panels.secGoTo')} step={3}>
+      <Section
+        id="a.goto"
+        title={t('panels.secGoTo')}
+        step={3}
+        phase={mock.cockpitPhase}
+        expertMode={mock.expertMode}
+      >
         <GoToCoordinates />
       </Section>
 
-      <Section id="a.jog" title={t('panels.secJog')} step={4}>
+      <Section
+        id="a.jog"
+        title={t('panels.secJog')}
+        step={4}
+        phase={mock.cockpitPhase}
+        expertMode={mock.expertMode}
+        pinnable={true}
+      >
         <JogPad />
       </Section>
     </aside>
@@ -237,15 +293,44 @@
       </div>
 
       <div class="right-scroll">
-        <Section id="a.coords" title={t('panels.secCoords')}>
+        <Section
+          id="a.coords"
+          title={t('panels.secCoords')}
+          phase={mock.cockpitPhase}
+          expertMode={mock.expertMode}
+        >
           <CoordinatesReadout layout="stacked" />
         </Section>
 
-        <Section id="a.trust" title={t('panels.secTrust')}>
+        <Section
+          id="a.trust"
+          title={t('panels.secTrust')}
+          phase={mock.cockpitPhase}
+          expertMode={mock.expertMode}
+        >
           <TrustStrip />
         </Section>
 
-        <Section id="a.alerts" title={t('panels.secMessages')}>
+        <Section
+          id="a.alerts"
+          title={t('panels.secMessages')}
+          phase={mock.cockpitPhase}
+          expertMode={mock.expertMode}
+        >
+          {#snippet collapsedBadge()}
+            {#if mock.hasActiveAlarm}
+              <span role="alert">
+                <button
+                  type="button"
+                  class="alarm-collapsed-pill"
+                  onclick={() => panelPrefs.reveal('a.alerts', mock.cockpitPhase, mock.expertMode, 'alerts')}
+                >
+                  <ShieldAlert size={11} />
+                  {t('blockers.alarmCollapsed')}
+                </button>
+              </span>
+            {/if}
+          {/snippet}
           <Alerts alerts={activeAlerts} />
           {#if mock.situation === 'alarm'}
             <button class="btn primary mt8" type="button" onclick={() => mock.resetAlarm()}>
@@ -312,7 +397,10 @@
                 <dt>Tampon / Blocs</dt><dd>{daemon.snapshot?.controller_state.buffer_depth ?? 0}/8 · {mock.blocksConfirmed} ST50</dd>
                 <dt>{t('panels.expertJournal')}</dt><dd>Ev {mock.completedEventIndex}/{mock.loadedJob?.events ?? 0}</dd>
                 {#if daemon.snapshot}
-                  <dt>Démon IPC</dt><dd>PID {daemon.snapshot.daemon_pid} · {daemon.snapshot.transport_name}</dd>
+                  <dt>Démon IPC</dt>
+                  <dd>
+                    PID {daemon.snapshot.daemon_pid} · IPC v{daemon.snapshot.protocol_version} · {daemon.snapshot.transport_name}
+                  </dd>
                   <dt>Arrêts blur</dt><dd>{daemon.snapshot.blur_stop_count} · HB {daemon.snapshot.heartbeat_count}</dd>
                 {/if}
               </dl>
@@ -331,19 +419,15 @@
     </aside>
   </div>
 
-  <StatusBar state={mock.situation === 'alarm' ? 'failed' : 'ready'} version="fabsbp-sbp-0.2">
+  <StatusBar state={readinessState} label={readinessLabel}>
     <span class="sep"></span>
-    <span>{daemonStatusLabel}</span>
+    <span>{connectionStatusLabel}</span>
     <span class="sep"></span>
-    <span>{machineLinkLabel}</span>
-    <span class="sep"></span>
-    <span>
-      {mock.liveMode
-        ? mock.liveDryRunUnlocked
-          ? 'Autorité : LEVEL 6 — Exécution .sbp à vide (OUT = 0x00)'
-          : 'Autorité : LEVEL 5 — Manuel & capteurs (OUT = 0x00)'
-        : t('status.authority')}
-    </span>
+    <span>{operatingModeLabel}</span>
+    {#if mock.expertMode && daemon.isTauri}
+      <span class="sep"></span>
+      <span>COM7 : {daemon.spindleOnline ? 'OK' : 'Hors ligne'}</span>
+    {/if}
     {#snippet right()}
       {#if daemon.isTauri && daemon.linkState === 'disconnected'}
         <button class="btn sm" type="button" onclick={() => void daemon.refresh()}>
@@ -665,7 +749,26 @@
 
   .sim-badge.live.level6 {
     border-color: var(--info);
-    background: rgba(56, 189, 248, 0.14);
+    background: var(--info-tint);
     color: var(--info);
+  }
+
+  .alarm-collapsed-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--danger-tint);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
+    font-size: 10px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .alarm-collapsed-pill:hover {
+    filter: brightness(1.08);
   }
 </style>

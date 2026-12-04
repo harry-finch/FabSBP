@@ -1,230 +1,216 @@
 <script lang="ts">
-  // Bandeau compact de préparation guidée (`M9A` / `R-012`) affiché UNIQUEMENT
-  // en mode « Guidé » au-dessus de la prévisualisation 2D/3D.
-  // Affiche une étape restante à la fois ; chaque étape validée (depuis ce bandeau
-  // ou depuis le panneau gauche) disparaît automatiquement. Cliquer sur le bandeau
-  // déroule toutes les étapes restantes pour les réaliser dans n'importe quel ordre.
+  // Bandeau compact de préparation guidée (`M9A` / `R-038` / `R-039`) affiché en mode « Guidé »
+  // au-dessus de la prévisualisation 2D/3D pendant la préparation.
+  // - Affiche l'explication complète du blocage prioritaire une seule fois (attendu + constaté + lien d'action).
+  // - Si Z0 manque ou est discordant, propose le choix de surface (Brut vs Martyr) sans déclencher le palpage.
+  // - Résume sur une ligne les étapes déjà acquises en distinguant Réf. machine XY, X0 et Y0.
   import {
     AlertTriangle,
+    ArrowRight,
     BookOpen,
     CheckCircle2,
     ChevronDown,
     ChevronUp,
-    CircleDashed,
     ShieldAlert,
   } from '@lucide/svelte';
-  import { daemon } from '../lib/daemonClient.svelte';
-  import { mock } from '../lib/mockMachine.svelte';
-  import type { WorkflowStepDto } from '../lib/profileTypes';
+  import { mock, type BlockingIssue, type ZSurface } from '../lib/mockMachine.svelte';
+  import { panelPrefs } from '../lib/panelPrefs.svelte';
+  import { t } from '../lib/i18n.svelte';
   import type { DiagramKind } from './TechnicalDiagram.svelte';
 
   let { onOpenDiagram }: { onOpenDiagram: (kind: DiagramKind) => void } = $props();
 
-  let expanded = $state(false);
+  const issues = $derived(mock.blockingIssues);
+  const headline = $derived<BlockingIssue | null>(issues.length > 0 ? issues[0] : null);
+  const zNeedsAttention = $derived(!mock.zRefTrusted || mock.zSurfaceMismatch);
+  const zSurfaceShort = $derived(
+    mock.establishedZSurface === 'spoilboard' ? t('trust.zSurfaceSpoilboard') : t('trust.zSurfaceStock'),
+  );
 
-  // En mode bureau Tauri, utilise directement les étapes évaluées par `fabsbp-daemon`.
-  // En mode maquette navigateur, dérive les mêmes étapes depuis `mock` pour garder la démo cohérente.
-  const allPreSteps = $derived.by<WorkflowStepDto[]>(() => {
-    if (daemon.isTauri && mock.workflow.pre_job_steps.length > 0) {
-      return mock.workflow.pre_job_steps;
+  // Résumé des étapes acquises sur une ligne en distinguant Réf. machine XY, X0, Y0 et Z0 (`R-038`).
+  const acquiredItems = $derived.by(() => {
+    const items: { id: string; label: string }[] = [];
+    if (mock.xyHomed) {
+      items.push({ id: 'xy_home', label: t('guide.acquiredXyHome') });
     }
-    const surfaceLbl = mock.loadedJob?.declaredZSurface === 'stock_top' ? 'Dessus du brut' : 'Plateau / martyr';
-    return [
-      {
-        index: 0,
-        action_kind: 'verify_homing_xy',
-        title: 'Référencement machine XY',
-        detail: 'Fins de course X (IN2) et Y (IN3)',
-        required_authority: 'Level0OfflineOnly',
-        diagram_kind: 'axes',
-        status: mock.xyHomed ? { state: 'satisfied' } : { state: 'pending' },
-        executed_at_ms: null,
-      },
-      {
-        index: 1,
-        action_kind: 'verify_xy_origin',
-        title: 'Origine travail X0 / Y0',
-        detail: 'Définir X0 et Y0 indépendamment de Z0',
-        required_authority: 'Level0OfflineOnly',
-        diagram_kind: 'xy_origin',
-        status: mock.xOriginTrusted && mock.yOriginTrusted ? { state: 'satisfied' } : { state: 'pending' },
-        executed_at_ms: null,
-      },
-      {
-        index: 2,
-        action_kind: 'establish_z_reference',
-        title: `Référence Z0 (${surfaceLbl})`,
-        detail: `Palper ou définir Z0 sur ${surfaceLbl}`,
-        required_authority: 'Level5ManualMotion',
-        diagram_kind: 'z_plate',
-        status: !mock.zRefTrusted
-          ? { state: 'invalidated', reason: 'Z0 à établir ou re-palper' }
-          : mock.zSurfaceMismatch
-            ? { state: 'blocked', reason: `Le fichier attend Z0 sur « ${surfaceLbl} »` }
-            : { state: 'satisfied' },
-        executed_at_ms: null,
-      },
-    ];
+    if (mock.xOriginTrusted) {
+      items.push({ id: 'x0', label: t('guide.acquiredX0') });
+    }
+    if (mock.yOriginTrusted) {
+      items.push({ id: 'y0', label: t('guide.acquiredY0') });
+    }
+    if (mock.zRefTrusted && !mock.zSurfaceMismatch) {
+      items.push({ id: 'z0', label: t('guide.acquiredZ0', { surface: zSurfaceShort }) });
+    }
+    return items;
   });
 
-  const remainingSteps = $derived(allPreSteps.filter((s) => s.status.state !== 'satisfied'));
-
-  // Met en avant d'abord une étape bloquée ou invalidée (ex. discordance Z0 ou après changement d'outil).
-  const headlineStep = $derived.by<WorkflowStepDto | null>(() => {
-    if (remainingSteps.length === 0) return null;
-    return (
-      remainingSteps.find((s) => s.status.state === 'blocked') ??
-      remainingSteps.find((s) => s.status.state === 'invalidated') ??
-      remainingSteps[0]
-    );
-  });
+  function diagramForIssue(issue: BlockingIssue): DiagramKind | null {
+    switch (issue.id) {
+      case 'z_surface_mismatch':
+        return 'z_reference';
+      case 'z_ref_missing':
+        return 'z_plate';
+      case 'xy_not_homed':
+        return 'axes';
+      case 'x0_missing':
+      case 'y0_missing':
+      case 'envelope_oob':
+        return 'xy_origin';
+      default:
+        return null;
+    }
+  }
 
   $effect(() => {
-    if (remainingSteps.length === 0 && expanded) {
-      expanded = false;
+    if (issues.length === 0 && panelPrefs.guideExpanded) {
+      panelPrefs.guideExpanded = false;
     }
   });
-
-  function stepReason(step: WorkflowStepDto): string | null {
-    if (step.status.state === 'blocked' || step.status.state === 'invalidated') {
-      return step.status.reason;
-    }
-    return null;
-  }
-
-  function stepButtonLabel(step: WorkflowStepDto): string {
-    switch (step.action_kind) {
-      case 'confirm_tool_and_fixtures':
-      case 'operator_confirmation':
-        return 'Confirmer';
-      case 'verify_homing_xy':
-        return 'Référencer XY';
-      case 'verify_xy_origin':
-        return 'Valider X0/Y0';
-      case 'establish_z_reference':
-        return 'Palper Z';
-      default:
-        return 'Exécuter';
-    }
-  }
-
-  function runStep(step: WorkflowStepDto, e: MouseEvent) {
-    e.stopPropagation();
-    if (daemon.isTauri) {
-      void mock.runWorkflowStep('pre_job', step.index);
-      return;
-    }
-    if (step.action_kind === 'verify_homing_xy') mock.homeXY();
-    else if (step.action_kind === 'verify_xy_origin') {
-      mock.setManualZero('x');
-      mock.setManualZero('y');
-    } else if (step.action_kind === 'establish_z_reference') {
-      if (mock.loadedJob) mock.setZSurface(mock.loadedJob.declaredZSurface);
-      mock.probeZPlate();
-    } else if (step.action_kind === 'start_dust_extraction') {
-      if (!mock.dustActive) mock.toggleDust();
-    }
-  }
 </script>
 
-{#if !mock.expertMode && mock.loadedJob !== null && mock.situation !== 'running'}
-  {#if headlineStep}
-    {@const hReason = stepReason(headlineStep)}
+{#if !mock.expertMode && mock.loadedJob !== null && mock.situation !== 'running' && mock.situation !== 'paused'}
+  {#if headline}
+    {@const hDiagram = diagramForIssue(headline)}
     <div
       class="guide-wrap"
-      class:bad={headlineStep.status.state === 'blocked'}
-      class:inv={headlineStep.status.state === 'invalidated'}
+      class:bad={headline.priority === 'alarm' || headline.id === 'z_surface_mismatch' || headline.id === 'envelope_oob'}
+      class:inv={headline.priority !== 'alarm' && headline.id !== 'z_surface_mismatch' && headline.id !== 'envelope_oob'}
     >
       <div
         class="guide-bar"
         role="button"
         tabindex="0"
-        aria-expanded={expanded}
-        onclick={() => (expanded = !expanded)}
+        aria-expanded={panelPrefs.guideExpanded}
+        onclick={() => (panelPrefs.guideExpanded = !panelPrefs.guideExpanded)}
         onkeydown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            expanded = !expanded;
+            panelPrefs.guideExpanded = !panelPrefs.guideExpanded;
           }
         }}
       >
         <div class="g-icon">
-          {#if headlineStep.status.state === 'blocked'}
+          {#if headline.priority === 'alarm' || headline.id === 'z_surface_mismatch'}
             <ShieldAlert size={15} />
-          {:else if headlineStep.status.state === 'invalidated'}
-            <AlertTriangle size={15} />
           {:else}
-            <CircleDashed size={15} />
+            <AlertTriangle size={15} />
           {/if}
         </div>
 
         <span class="g-count tabular">
-          {remainingSteps.length === 1 ? '1 étape restante' : `${remainingSteps.length} étapes restantes`}
+          {issues.length === 1
+            ? t('guide.remainingOne')
+            : t('guide.remainingMany', { n: issues.length })}
         </span>
 
         <div class="g-copy">
-          <strong>{headlineStep.title}</strong>
-          <span class="g-sub">{hReason ?? headlineStep.detail}</span>
+          <strong>{headline.title}</strong>
+          <span class="g-sub">{headline.fullExplanation}</span>
         </div>
 
         <div class="g-actions">
-          {#if headlineStep.diagram_kind}
+          {#if hDiagram}
             <button
               type="button"
               class="btn sm quiet"
               onclick={(e) => {
                 e.stopPropagation();
-                onOpenDiagram(headlineStep.diagram_kind as DiagramKind);
+                onOpenDiagram(hDiagram);
               }}
             >
-              <BookOpen size={12} />Schéma
+              <BookOpen size={12} />{t('zero.diagramBtn')}
             </button>
           {/if}
           <button
             type="button"
             class="btn sm primary"
-            onclick={(e) => runStep(headlineStep, e)}
+            onclick={(e) => {
+              e.stopPropagation();
+              mock.navigateToBlocker(headline);
+            }}
           >
-            {stepButtonLabel(headlineStep)}
+            {headline.actionLabel}
+            <ArrowRight size={12} />
           </button>
-          <span class="chev" aria-hidden="true">
-            {#if expanded}<ChevronUp size={14} />{:else}<ChevronDown size={14} />{/if}
-          </span>
+          {#if issues.length > 1}
+            <span class="chev" aria-hidden="true">
+              {#if panelPrefs.guideExpanded}<ChevronUp size={14} />{:else}<ChevronDown size={14} />{/if}
+            </span>
+          {/if}
         </div>
       </div>
 
-      {#if expanded}
-        <div class="guide-drawer">
-          <div class="drawer-hint">
-            À faire avant de démarrer (dans l’ordre de ton choix — chaque étape validée disparaît automatiquement) :
+      <!-- Si Z0 manque ou est discordant, montrer le choix Brut vs Martyr sans déclencher le palpage (`R-038`, `R-039`) -->
+      {#if zNeedsAttention}
+        <div class="z-inline">
+          <span class="z-lbl">{t('guide.zSurfacePrompt')}</span>
+          <div class="z-seg" role="radiogroup" aria-label={t('zero.surfaceLabel')}>
+            {#each [['stock_top', t('zero.surfaceStock')], ['spoilboard', t('zero.surfaceSpoilboard')]] as [val, lbl] (val)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={mock.establishedZSurface === val}
+                class:on={mock.establishedZSurface === val}
+                onclick={() => mock.setZSurface(val as ZSurface)}
+              >
+                {lbl}
+              </button>
+            {/each}
           </div>
+        </div>
+      {/if}
+
+      <!-- Résumé des étapes déjà acquises sur une ligne (`R-038`) -->
+      {#if acquiredItems.length > 0}
+        <div class="acquired-line">
+          <span class="acq-kicker">{t('guide.acquiredLabel')} :</span>
+          {#each acquiredItems as item (item.id)}
+            <span class="acq-chip">
+              <CheckCircle2 size={11} />
+              {item.label}
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      {#if panelPrefs.guideExpanded && issues.length > 1}
+        <div class="guide-drawer">
+          <div class="drawer-hint">{t('guide.allBlockersHint')}</div>
           <ul class="rem-list">
-            {#each remainingSteps as step (step.index)}
-              {@const r = stepReason(step)}
+            {#each issues as issue (issue.id)}
+              {@const d = diagramForIssue(issue)}
               <li
                 class="rem-item"
-                class:bad={step.status.state === 'blocked'}
-                class:inv={step.status.state === 'invalidated'}
+                class:bad={issue.priority === 'alarm' || issue.id === 'z_surface_mismatch' || issue.id === 'envelope_oob'}
+                class:inv={issue.priority !== 'alarm' && issue.id !== 'z_surface_mismatch' && issue.id !== 'envelope_oob'}
               >
                 <div class="rem-copy">
-                  <strong>{step.title}</strong>
-                  <span>{r ?? step.detail}</span>
+                  <strong>{issue.title}</strong>
+                  <span>{issue.fullExplanation}</span>
                 </div>
                 <div class="rem-btns">
-                  {#if step.diagram_kind}
+                  {#if d}
                     <button
                       type="button"
                       class="btn sm quiet"
                       onclick={(e) => {
                         e.stopPropagation();
-                        onOpenDiagram(step.diagram_kind as DiagramKind);
+                        onOpenDiagram(d);
                       }}
                     >
-                      <BookOpen size={11} />Schéma
+                      <BookOpen size={11} />{t('zero.diagramBtn')}
                     </button>
                   {/if}
-                  <button type="button" class="btn sm primary" onclick={(e) => runStep(step, e)}>
-                    {stepButtonLabel(step)}
+                  <button
+                    type="button"
+                    class="btn sm primary"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      mock.navigateToBlocker(issue);
+                    }}
+                  >
+                    {issue.actionLabel}
                   </button>
                 </div>
               </li>
@@ -233,10 +219,17 @@
         </div>
       {/if}
     </div>
-  {:else}
+  {:else if mock.canStart && mock.situation === 'ready'}
     <div class="guide-ready">
       <CheckCircle2 size={14} />
-      <span>Prêt à démarrer — toutes les vérifications avant découpe sont validées.</span>
+      <span>{t('guide.readyBanner')}</span>
+      {#if acquiredItems.length > 0}
+        <span class="ready-acq">
+          {#each acquiredItems as item (item.id)}
+            <span class="acq-chip ok">{item.label}</span>
+          {/each}
+        </span>
+      {/if}
     </div>
   {/if}
 {/if}
@@ -275,6 +268,7 @@
   .g-icon {
     display: grid;
     place-items: center;
+    flex: none;
     color: var(--accent-text);
   }
 
@@ -291,9 +285,10 @@
     border-radius: 999px;
     background: var(--accent-tint);
     color: var(--accent-text);
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     font-weight: 700;
     white-space: nowrap;
+    flex: none;
   }
 
   .guide-wrap.inv .g-count {
@@ -319,8 +314,7 @@
   .g-sub {
     font-size: var(--fs-xs);
     color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.35;
   }
 
   .guide-wrap.bad .g-sub {
@@ -341,12 +335,83 @@
     color: var(--text-muted);
   }
 
+  .z-inline {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    padding: 5px var(--s3);
+    border-top: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-size: var(--fs-xs);
+  }
+
+  .z-lbl {
+    color: var(--text-secondary);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .z-seg {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    background: var(--segment-track);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  .z-seg button {
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--text-muted);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    padding: 3px 8px;
+  }
+
+  .z-seg button.on {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .acquired-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 4px var(--s3);
+    border-top: 1px solid var(--divider);
+    background: var(--bg-panel);
+    font-size: var(--fs-xs);
+  }
+
+  .acq-kicker {
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .acq-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: var(--radius);
+    background: var(--success-tint);
+    border: 1px solid var(--success-border);
+    color: var(--success);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
   .guide-drawer {
     display: grid;
     gap: 6px;
     padding: 8px var(--s3) 10px;
     border-top: 1px solid var(--border);
-    background: var(--bg-inset);
+    background: var(--bg-workspace);
   }
 
   .drawer-hint {
@@ -390,6 +455,7 @@
 
   .rem-copy span {
     color: var(--text-secondary);
+    line-height: 1.35;
   }
 
   .rem-item.bad .rem-copy span {
@@ -407,6 +473,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
+    flex-wrap: wrap;
     padding: 5px var(--s3);
     border-radius: var(--radius-lg);
     border: 1px solid var(--success-border);
@@ -414,5 +481,17 @@
     color: var(--success);
     font-size: var(--fs-xs);
     font-weight: 600;
+  }
+
+  .ready-acq {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .acq-chip.ok {
+    background: var(--bg-panel);
   }
 </style>

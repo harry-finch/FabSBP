@@ -4,8 +4,11 @@
   // sur sortie contrôleur (OUT5 par défaut, configurable).
   import { AlertTriangle, CheckCircle2, CircleDashed, Fan, Power, SlidersHorizontal, Wind } from '@lucide/svelte';
   import { mock } from '../lib/mockMachine.svelte';
+  import { panelPrefs } from '../lib/panelPrefs.svelte';
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
+
+  let dustBtnEl = $state<HTMLElement | null>(null);
 
   const zSurfaceShort = $derived(
     mock.establishedZSurface === 'spoilboard' ? t('trust.zSurfaceSpoilboard') : t('trust.zSurfaceStock'),
@@ -18,6 +21,14 @@
   );
 
   const hasJobOverride = $derived(mock.activeJobOverride !== null);
+  const compactProfileInPause = $derived(!mock.expertMode && mock.cockpitPhase === 'paused');
+
+  $effect(() => {
+    void panelPrefs.highlightNonce;
+    if (panelPrefs.highlightTarget === 'dust' && dustBtnEl) {
+      dustBtnEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
 </script>
 
 <div class="trust-block">
@@ -48,7 +59,7 @@
         <span>Z0 : {zSurfaceShort}</span>
       {:else if mock.zSurfaceMismatch}
         <AlertTriangle size={12} />
-        <span>Z0 : {zSurfaceShort} (≠ .sbp)</span>
+        <span>Z0 : {zSurfaceShort}</span>
       {:else}
         <AlertTriangle size={12} />
         <span>{t('trust.zRefInvalid')}</span>
@@ -65,7 +76,9 @@
   <button
     class="dust-btn"
     class:active={mock.dustActive}
+    class:highlighted={panelPrefs.highlightTarget === 'dust'}
     type="button"
+    bind:this={dustBtnEl}
     disabled={mock.situation === 'alarm'}
     aria-pressed={mock.dustActive}
     use:tip={t('trust.dustTip', { pin: `OUT${mock.dustOutputPin}` })}
@@ -80,37 +93,48 @@
     </span>
   </button>
 
-  <!-- Résumé permanent des exigences du profil actif + surcharge ponctuelle éventuelle (`M9.3`) -->
-  <div class="setup-summary" class:overridden={hasJobOverride}>
-    <div class="ss-head">
+  <!-- Résumé du profil actif : réduit en pause en mode Guidé (`R-038`). -->
+  {#if compactProfileInPause}
+    <div class="setup-summary compact" class:overridden={hasJobOverride}>
       <span class="ss-title">
         Profil : <strong>{mock.activeProfileId}</strong>
-        <span class="tabular">· rév. {mock.activeProfileRevision}</span>
       </span>
       {#if hasJobOverride}
         <span class="ov-pill">Réglage temporaire</span>
       {/if}
-      {#if mock.expertMode}
-        <button
-          type="button"
-          class="ss-link"
-          onclick={() => mock.selectScenario('profile')}
-          use:tip={'Inspecter le profil machine ou ajuster des réglages temporaires'}
-        >
-          <SlidersHorizontal size={11} />Profil
-        </button>
-      {/if}
     </div>
-    <div class="ss-reqs">
-      <span>Z requis : <strong>{reqZSurfaceShort}</strong></span>
-      <span>·</span>
-      <span>Méthode : <strong>{mock.resolvedRequirements.required_z_method === 'motorized_z_plate' ? 'Platine Z' : 'Manuel'}</strong></span>
-      {#if mock.resolvedRequirements.require_dust_extraction_ready}
+  {:else}
+    <div class="setup-summary" class:overridden={hasJobOverride}>
+      <div class="ss-head">
+        <span class="ss-title">
+          Profil : <strong>{mock.activeProfileId}</strong>
+          <span class="tabular">· rév. {mock.activeProfileRevision}</span>
+        </span>
+        {#if hasJobOverride}
+          <span class="ov-pill">Réglage temporaire</span>
+        {/if}
+        {#if mock.expertMode}
+          <button
+            type="button"
+            class="ss-link"
+            onclick={() => mock.selectScenario('profile')}
+            use:tip={'Inspecter le profil machine ou ajuster des réglages temporaires'}
+          >
+            <SlidersHorizontal size={11} />Profil
+          </button>
+        {/if}
+      </div>
+      <div class="ss-reqs">
+        <span>Z requis : <strong>{reqZSurfaceShort}</strong></span>
         <span>·</span>
-        <span>Aspi exigée</span>
-      {/if}
+        <span>Méthode : <strong>{mock.resolvedRequirements.required_z_method === 'motorized_z_plate' ? 'Platine Z' : 'Manuel'}</strong></span>
+        {#if mock.resolvedRequirements.require_dust_extraction_ready}
+          <span>·</span>
+          <span>Aspi exigée</span>
+        {/if}
+      </div>
     </div>
-  </div>
+  {/if}
 </div>
 
 <style>
@@ -189,6 +213,10 @@
     color: var(--info);
   }
 
+  .dust-btn.highlighted {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+
   .dust-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
@@ -217,6 +245,13 @@
     border-style: dashed;
     border-color: var(--accent);
     background: var(--accent-tint);
+  }
+
+  .setup-summary.compact {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
   }
 
   .ss-head {

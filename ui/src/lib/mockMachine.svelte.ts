@@ -7,7 +7,8 @@
 // Dimensions réelles confirmées par l'opérateur : X = 600 mm, Y = 1200 mm, Z = 152.4 mm.
 
 import { ui } from './ui.svelte';
-import { t } from './i18n.svelte';
+import { i18n, t } from './i18n.svelte';
+import { panelPrefs, type CockpitPhase, type RevealTarget } from './panelPrefs.svelte';
 import {
   daemon,
   type DaemonSnapshotDto,
@@ -31,6 +32,17 @@ export type ScenarioId = 'empty' | 'profile' | 'setup' | 'running' | 'paused' | 
 export type SimSituation = 'idle' | 'ready' | 'running' | 'paused' | 'alarm';
 export type TelemetryMode = 'estimated' | 'measured';
 export type ZSurface = 'stock_top' | 'spoilboard';
+export type PauseStatus = 'none' | 'requested' | 'confirmed';
+
+export interface BlockingIssue {
+  id: string;
+  priority: 'alarm' | 'blocking';
+  shortLabel: string;
+  title: string;
+  fullExplanation: string;
+  actionLabel: string;
+  target: RevealTarget | 'live_level6' | 'none';
+}
 
 export interface WorkshopJob {
   id: string;
@@ -112,6 +124,8 @@ function isTrustTrusted(val: unknown): boolean {
 class MockMachine {
   scenario = $state<ScenarioId>(daemon.isTauri ? 'empty' : 'setup');
   situation = $state<SimSituation>(daemon.isTauri ? 'idle' : 'ready');
+  executionLifecycle = $state<string>('Idle');
+  pauseRequestPending = $state(false);
   positionProvenance = $state<'unknown' | 'simulated' | 'queue_projected' | 'controller_st50'>(
     daemon.isTauri ? 'simulated' : 'simulated',
   );
@@ -233,34 +247,318 @@ class MockMachine {
     return false;
   });
 
-  progressPct = $derived.by(() => {
-    if (this.etaSnapshot) return this.etaSnapshot.progress_pct;
-    return this.scenario === 'running' || this.scenario === 'paused' || this.scenario === 'recovery' || this.scenario === 'alarm'
-      ? 64.2
-      : 0;
+  // Progression simulée en mode navigateur hors démon (null = progression indisponible).
+  simProgressPct = $state<number | null>(null);
+  private simProgressTimer: ReturnType<typeof setInterval> | null = null;
+  private simPauseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  cockpitPhase = $derived<CockpitPhase>(
+    this.situation === 'running' ? 'running' : this.situation === 'paused' ? 'paused' : 'prep',
+  );
+
+  pauseStatus = $derived.by<PauseStatus>(() => {
+    if (this.pauseRequestPending || this.executionLifecycle === 'PauseRequested') {
+      return 'requested';
+    }
+    if (
+      this.situation === 'paused' &&
+      (this.executionLifecycle === 'PauseConfirmed' ||
+        this.executionLifecycle === 'ManualIntervention' ||
+        this.executionLifecycle === 'ResumePreparation' ||
+        !daemon.isTauri)
+    ) {
+      return 'confirmed';
+    }
+    return 'none';
   });
 
-  elapsedFormatted = $derived(
-    this.etaSnapshot
-      ? formatSecondsHms(this.etaSnapshot.elapsed_active_s)
-      : this.situation === 'ready'
-        ? '00:00'
-        : '06:18',
+  hasActiveAlarm = $derived(
+    this.situation === 'alarm' || (this.liveMode && this.in4Stop) || daemon.lastError !== null,
   );
 
-  remainingFormatted = $derived(
-    this.etaSnapshot
-      ? formatSecondsHms(this.etaSnapshot.remaining_adjusted_s)
-      : this.situation === 'ready'
-        ? (this.loadedJob?.durationStr ?? '09:49')
-        : '03:31',
-  );
+  activeAlarmMessage = $derived.by<string | null>(() => {
+    if (this.situation === 'alarm') {
+      return daemon.lastError ?? this.liveLastError ?? t('panels.alarmMsg');
+    }
+    if (this.liveMode && this.in4Stop) {
+      return t('panels.alarmMsg');
+    }
+    if (daemon.lastError) {
+      return daemon.lastError;
+    }
+    return null;
+  });
+
+  knownProgressPct = $derived.by<number | null>(() => {
+    if (this.etaSnapshot && Number.isFinite(this.etaSnapshot.progress_pct)) {
+      return Math.max(0, Math.min(100, this.etaSnapshot.progress_pct));
+    }
+    if (daemon.isTauri) {
+      if (this.loadedJob && this.loadedJob.events > 0 && this.completedEventIndex > 0) {
+        return Math.max(0, Math.min(100, (this.completedEventIndex / this.loadedJob.events) * 100));
+      }
+      return null;
+    }
+    return this.simProgressPct;
+  });
+
+  progressPct = $derived(this.knownProgressPct ?? 0);
+
+  formatKnownProgress(): string | null {
+    const pct = this.knownProgressPct;
+    if (pct === null || !Number.isFinite(pct)) return null;
+    const loc = i18n.locale === 'en' ? 'en-US' : 'fr-FR';
+    const num = pct.toLocaleString(loc, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    return i18n.locale === 'en' ? `${num}%` : `${num} %`;
+  }
+
+  elapsedFormatted = $derived.by(() => {
+    if (this.etaSnapshot) return formatSecondsHms(this.etaSnapshot.elapsed_active_s);
+    if (this.knownProgressPct === null) return '—';
+    const plannedS = 360;
+    return formatSecondsHms((plannedS * this.knownProgressPct) / 100);
+  });
+
+  remainingFormatted = $derived.by(() => {
+    if (this.etaSnapshot) return formatSecondsHms(this.etaSnapshot.remaining_adjusted_s);
+    if (this.situation === 'ready') return this.loadedJob?.durationStr ?? '—';
+    if (this.knownProgressPct === null) return '—';
+    const plannedS = 360;
+    return formatSecondsHms((plannedS * (100 - this.knownProgressPct)) / 100);
+  });
 
   plannedFormatted = $derived(
     this.etaSnapshot
       ? formatSecondsHms(this.etaSnapshot.planned_total_s)
-      : (this.loadedJob?.durationStr ?? '09:49'),
+      : (this.loadedJob?.durationStr ?? '—'),
   );
+
+  /** Liste ordonnée et dédupliquée des motifs distincts empêchant le démarrage (`R-039`). */
+  blockingIssues = $derived.by<BlockingIssue[]>(() => {
+    const issues: BlockingIssue[] = [];
+    const expectedSurface = this.loadedJob?.declaredZSurface ?? this.resolvedRequirements.required_z_surface;
+    const expectedPhrase =
+      expectedSurface === 'spoilboard'
+        ? t('blockers.zSurfaceSpoilboardPhrase')
+        : t('blockers.zSurfaceStockPhrase');
+    const actualPhrase =
+      this.establishedZSurface === 'spoilboard'
+        ? t('blockers.zSurfaceSpoilboardPhrase')
+        : t('blockers.zSurfaceStockPhrase');
+
+    if (this.situation === 'alarm' || (this.liveMode && this.in4Stop)) {
+      issues.push({
+        id: 'alarm',
+        priority: 'alarm',
+        shortLabel: t('blockers.alarmShort'),
+        title: t('blockers.alarmTitle'),
+        fullExplanation: this.activeAlarmMessage ?? t('blockers.alarmExplain'),
+        actionLabel: t('blockers.alarmAction'),
+        target: 'alarm',
+      });
+    }
+
+    if (this.liveMode && !this.liveDryRunUnlocked) {
+      issues.push({
+        id: 'live_level5',
+        priority: 'blocking',
+        shortLabel: t('blockers.level5Short'),
+        title: t('blockers.level5Title'),
+        fullExplanation: t('blockers.level5Explain'),
+        actionLabel: t('blockers.level5Action'),
+        target: 'live_level6',
+      });
+    }
+
+    if (!this.loadedJob) {
+      issues.push({
+        id: 'no_file',
+        priority: 'blocking',
+        shortLabel: t('blockers.noFileShort'),
+        title: t('blockers.noFileTitle'),
+        fullExplanation: t('blockers.noFileExplain'),
+        actionLabel: t('blockers.noFileAction'),
+        target: 'load_file',
+      });
+    }
+
+    if (this.loadedJob && this.zSurfaceMismatch) {
+      issues.push({
+        id: 'z_surface_mismatch',
+        priority: 'blocking',
+        shortLabel: t('blockers.zMismatchShort'),
+        title: t('blockers.zMismatchTitle'),
+        fullExplanation: t('blockers.zMismatchExplain', {
+          expected: expectedPhrase,
+          actual: actualPhrase,
+        }),
+        actionLabel: t('blockers.zAction'),
+        target: 'z_reference',
+      });
+    } else if (!this.zRefTrusted) {
+      issues.push({
+        id: 'z_ref_missing',
+        priority: 'blocking',
+        shortLabel: t('blockers.zMissingShort'),
+        title: t('blockers.zMissingTitle'),
+        fullExplanation: t('blockers.zMissingExplain', { expected: expectedPhrase }),
+        actionLabel: t('blockers.zAction'),
+        target: 'z_reference',
+      });
+    }
+
+    if (!this.liveMode && !this.xyHomed) {
+      issues.push({
+        id: 'xy_not_homed',
+        priority: 'blocking',
+        shortLabel: t('blockers.xyHomeShort'),
+        title: t('blockers.xyHomeTitle'),
+        fullExplanation: t('blockers.xyHomeExplain'),
+        actionLabel: t('blockers.xyHomeAction'),
+        target: 'homing_xy',
+      });
+    }
+
+    if (!this.xOriginTrusted) {
+      issues.push({
+        id: 'x0_missing',
+        priority: 'blocking',
+        shortLabel: t('blockers.x0Short'),
+        title: t('blockers.x0Title'),
+        fullExplanation: t('blockers.x0Explain'),
+        actionLabel: t('blockers.xyOriginAction'),
+        target: 'xy_origin',
+      });
+    }
+
+    if (!this.yOriginTrusted) {
+      issues.push({
+        id: 'y0_missing',
+        priority: 'blocking',
+        shortLabel: t('blockers.y0Short'),
+        title: t('blockers.y0Title'),
+        fullExplanation: t('blockers.y0Explain'),
+        actionLabel: t('blockers.xyOriginAction'),
+        target: 'xy_origin',
+      });
+    }
+
+    if (this.envelopeOutOfBounds) {
+      issues.push({
+        id: 'envelope_oob',
+        priority: 'blocking',
+        shortLabel: t('blockers.oobShort'),
+        title: t('blockers.oobTitle'),
+        fullExplanation: t('blockers.oobExplain'),
+        actionLabel: t('blockers.oobAction'),
+        target: 'xy_origin',
+      });
+    }
+
+    if (this.joggedDuringPause) {
+      issues.push({
+        id: 'pause_intervention',
+        priority: 'blocking',
+        shortLabel: t('blockers.interventionShort'),
+        title: t('blockers.interventionTitle'),
+        fullExplanation: t('blockers.interventionExplain'),
+        actionLabel: t('blockers.interventionAction'),
+        target: 'pause_reentry',
+      });
+    }
+
+    if (this.scenario === 'recovery' && !this.recoveryReady) {
+      issues.push({
+        id: 'recovery_checks',
+        priority: 'blocking',
+        shortLabel: t('blockers.recoveryShort'),
+        title: t('blockers.recoveryTitle'),
+        fullExplanation: t('blockers.recoveryExplain'),
+        actionLabel: t('blockers.recoveryAction'),
+        target: 'recovery',
+      });
+    }
+
+    // Ajoute les blocages preflight du démon qui ne doublonnent pas un motif déjà structuré.
+    const coveredIds = new Set(issues.map((i) => i.id));
+    let dustAdded = false;
+    for (let idx = 0; idx < this.preflightBlockers.length; idx += 1) {
+      const msg = this.preflightBlockers[idx];
+      const low = msg.toLowerCase();
+      if (
+        (coveredIds.has('xy_not_homed') && (low.includes('référencement') || low.includes('homing'))) ||
+        ((coveredIds.has('x0_missing') || coveredIds.has('y0_missing')) &&
+          (low.includes('origine xy') || low.includes('x0') || low.includes('y0'))) ||
+        ((coveredIds.has('z_surface_mismatch') || coveredIds.has('z_ref_missing')) &&
+          (low.includes('référence z') || low.includes('surface z') || low.includes('z0'))) ||
+        (coveredIds.has('envelope_oob') && low.includes('sort du plateau'))
+      ) {
+        continue;
+      }
+      if (low.includes('accessoires') || low.includes('aspiration')) {
+        if (!dustAdded && !this.dustActive) {
+          dustAdded = true;
+          issues.push({
+            id: 'dust_required',
+            priority: 'blocking',
+            shortLabel: t('blockers.dustShort'),
+            title: t('blockers.dustTitle'),
+            fullExplanation: t('blockers.dustExplain'),
+            actionLabel: t('blockers.dustAction'),
+            target: 'dust',
+          });
+        }
+        continue;
+      }
+      issues.push({
+        id: `preflight:${idx}`,
+        priority: 'blocking',
+        shortLabel: t('blockers.preflightShort'),
+        title: t('blockers.preflightTitle'),
+        fullExplanation: msg,
+        actionLabel: t('blockers.preflightAction'),
+        target: 'alerts',
+      });
+    }
+
+    return issues;
+  });
+
+  navigateToBlocker(issue: BlockingIssue) {
+    const phase = this.cockpitPhase;
+    switch (issue.target) {
+      case 'z_reference':
+        panelPrefs.reveal('a.setup', phase, this.expertMode, 'z_reference');
+        break;
+      case 'homing_xy':
+        panelPrefs.reveal('a.setup', phase, this.expertMode, 'homing_xy');
+        break;
+      case 'xy_origin':
+        panelPrefs.reveal('a.setup', phase, this.expertMode, 'xy_origin');
+        break;
+      case 'alarm':
+      case 'alerts':
+        panelPrefs.reveal('a.alerts', phase, this.expertMode, 'alerts');
+        break;
+      case 'dust':
+        panelPrefs.reveal('a.trust', phase, this.expertMode, 'dust');
+        break;
+      case 'load_file':
+        void this.openNativeSbpFile();
+        break;
+      case 'pause_reentry':
+        this.prepareResumeAfterIntervention();
+        break;
+      case 'recovery':
+        this.selectScenario('recovery');
+        break;
+      case 'live_level6':
+        void this.setLiveDryRunUnlocked(true);
+        break;
+      default:
+        break;
+    }
+  }
 
   spindleRunning = $derived(!this.liveMode && this.situation === 'running');
   feedOverridePct = $state(100);
@@ -403,23 +701,31 @@ class MockMachine {
     }
 
     const lc = snap.execution_state.lifecycle;
+    this.executionLifecycle = lc;
     if (lc === 'Running') {
+      this.pauseRequestPending = false;
       this.situation = 'running';
       if (this.scenario !== 'profile') this.scenario = 'running';
     } else if (lc === 'PauseRequested' || lc === 'PauseConfirmed' || lc === 'ManualIntervention' || lc === 'ResumePreparation') {
+      if (lc !== 'PauseRequested') {
+        this.pauseRequestPending = false;
+      }
       this.situation = 'paused';
       if (this.scenario !== 'profile') this.scenario = 'paused';
     } else if (lc === 'Faulted') {
+      this.pauseRequestPending = false;
       this.situation = 'alarm';
       if (this.scenario !== 'profile') {
         this.scenario = snap.recovery_plan ? 'recovery' : 'alarm';
       }
     } else if (preview) {
+      this.pauseRequestPending = false;
       this.situation = 'ready';
       if (this.scenario === 'empty' || this.scenario === 'running' || this.scenario === 'paused') {
         this.scenario = 'setup';
       }
     } else {
+      this.pauseRequestPending = false;
       this.situation = 'idle';
       if (this.scenario !== 'profile') this.scenario = 'empty';
     }
@@ -711,6 +1017,35 @@ class MockMachine {
     }
   }
 
+  private startSimProgressTimer() {
+    this.stopSimProgressTimer();
+    if (daemon.isTauri) return;
+    this.simProgressTimer = setInterval(() => {
+      if (this.situation !== 'running') {
+        this.stopSimProgressTimer();
+        return;
+      }
+      const cur = this.simProgressPct ?? 0;
+      const step = (0.7 * this.feedOverridePct) / 100;
+      const next = Math.min(99.5, Number((cur + step).toFixed(1)));
+      this.simProgressPct = next;
+    }, 250);
+  }
+
+  private stopSimProgressTimer() {
+    if (this.simProgressTimer !== null) {
+      clearInterval(this.simProgressTimer);
+      this.simProgressTimer = null;
+    }
+  }
+
+  private clearSimPauseTimer() {
+    if (this.simPauseTimer !== null) {
+      clearTimeout(this.simPauseTimer);
+      this.simPauseTimer = null;
+    }
+  }
+
   selectScenario(next: ScenarioId) {
     if (next === 'profile' && !this.expertMode) {
       ui.toast('Le profil machine n’est accessible qu’en mode Expert.');
@@ -722,20 +1057,28 @@ class MockMachine {
       return;
     }
 
+    this.stopSimProgressTimer();
+    this.clearSimPauseTimer();
+    this.pauseRequestPending = false;
     this.joggedDuringPause = false;
     if (next === 'empty') {
       this.loadedJob = null;
       this.situation = 'idle';
+      this.executionLifecycle = 'Idle';
+      this.simProgressPct = null;
       this.dustActive = false;
       return;
     }
     if (!this.loadedJob) this.loadedJob = WORKSHOP_JOBS[0];
     if (next === 'profile') {
       this.situation = 'ready';
+      this.executionLifecycle = 'Idle';
       return;
     }
     if (next === 'setup') {
       this.situation = 'ready';
+      this.executionLifecycle = 'Idle';
+      this.simProgressPct = null;
       this.xyHomed = true;
       this.xOriginTrusted = true;
       this.yOriginTrusted = true;
@@ -748,6 +1091,8 @@ class MockMachine {
     }
     if (next === 'running') {
       this.situation = 'running';
+      this.executionLifecycle = 'Running';
+      if (this.simProgressPct === null) this.simProgressPct = 14.5;
       this.xyHomed = true;
       this.xOriginTrusted = true;
       this.yOriginTrusted = true;
@@ -757,10 +1102,12 @@ class MockMachine {
       this.workY = Math.min(this.loadedJob.sizeYMm * 0.86, 386.1);
       this.workZ = 6.0;
       this.dustActive = true;
+      this.startSimProgressTimer();
       return;
     }
     if (next === 'paused') {
       this.situation = 'paused';
+      this.executionLifecycle = 'PauseConfirmed';
       this.xyHomed = true;
       this.xOriginTrusted = true;
       this.yOriginTrusted = true;
@@ -773,6 +1120,7 @@ class MockMachine {
     }
     if (next === 'recovery') {
       this.situation = 'paused';
+      this.executionLifecycle = 'Faulted';
       this.xyHomed = false;
       this.xOriginTrusted = false;
       this.yOriginTrusted = false;
@@ -783,6 +1131,7 @@ class MockMachine {
     }
     if (next === 'alarm') {
       this.situation = 'alarm';
+      this.executionLifecycle = 'Faulted';
       this.xOriginTrusted = false;
       this.yOriginTrusted = false;
       this.zRefTrusted = false;
@@ -805,6 +1154,8 @@ class MockMachine {
     this.loadedJob = job;
     this.scenario = 'setup';
     this.situation = 'ready';
+    this.executionLifecycle = 'Idle';
+    this.simProgressPct = null;
     this.workX = 0;
     this.workY = 0;
     this.workZ = job.safeZMm;
@@ -1076,6 +1427,9 @@ class MockMachine {
     if (this.loadedJob) this.establishedZSurface = this.loadedJob.declaredZSurface;
     this.scenario = 'running';
     this.situation = 'running';
+    this.executionLifecycle = 'Running';
+    if (this.simProgressPct === null) this.simProgressPct = 0.0;
+    this.startSimProgressTimer();
     ui.toast(t('recovery.startedToast'));
   }
 
@@ -1092,24 +1446,44 @@ class MockMachine {
     }
     this.scenario = 'running';
     this.situation = 'running';
+    this.executionLifecycle = 'Running';
+    this.pauseRequestPending = false;
+    if (!wasPaused || this.simProgressPct === null) {
+      this.simProgressPct = wasPaused ? this.simProgressPct : 0.0;
+    }
     this.workZ = 6.0;
     if (this.dustAutoWithSpindle) this.dustActive = true;
+    this.startSimProgressTimer();
     ui.toast(wasPaused ? t('safety.resumeToast') : t('safety.startToast'));
   }
 
   requestPause() {
     if (this.situation !== 'running') return;
+    this.pauseRequestPending = true;
     if (daemon.isTauri) {
       void daemon
         .sendAction({ kind: 'sim_request_pause' })
-        .then(() => ui.toast(t('safety.pauseToast')))
-        .catch((err) => ui.toast(String(err)));
+        .then(() => ui.toast(t('panels.pauseRequestedMsg')))
+        .catch((err) => {
+          this.pauseRequestPending = false;
+          ui.toast(String(err));
+        });
       return;
     }
+    this.stopSimProgressTimer();
+    this.clearSimPauseTimer();
     this.scenario = 'paused';
     this.situation = 'paused';
+    this.executionLifecycle = 'PauseRequested';
     this.workZ = this.loadedJob?.safeZMm ?? 24.0;
-    ui.toast(t('safety.pauseToast'));
+    ui.toast(t('panels.pauseRequestedMsg'));
+    this.simPauseTimer = setTimeout(() => {
+      if (this.situation === 'paused' && this.executionLifecycle === 'PauseRequested') {
+        this.executionLifecycle = 'PauseConfirmed';
+        this.pauseRequestPending = false;
+      }
+      this.simPauseTimer = null;
+    }, 350);
   }
 
   requestStop() {
@@ -1138,8 +1512,13 @@ class MockMachine {
         .catch((err) => ui.toast(String(err)));
       return;
     }
+    this.stopSimProgressTimer();
+    this.clearSimPauseTimer();
+    this.pauseRequestPending = false;
     this.scenario = 'setup';
     this.situation = 'ready';
+    this.executionLifecycle = 'Idle';
+    this.simProgressPct = null;
     this.joggedDuringPause = false;
     this.workZ = this.loadedJob?.safeZMm ?? 25.0;
     ui.toast(t('safety.stopToast'));

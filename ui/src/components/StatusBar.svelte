@@ -1,27 +1,39 @@
 <script lang="ts">
-  // Barre d'état : pastille d'état du moteur (ou de la connexion), versions,
-  // puis à droite le contexte (position du curseur, machine active…).
+  // Barre d'état : pastille d'état du départ/exécution, libellé explicite,
+  // état de connexion séparé et mode d'exploitation (`R-040`).
   // Toujours discrète : 24 px, texte muted, séparateurs fins.
   import type { Snippet } from 'svelte';
   import { t } from '../lib/i18n.svelte';
 
   let {
     state = 'ready',
+    label,
     version,
     children,
     right,
   }: {
-    state?: 'loading' | 'ready' | 'failed';
+    state?: 'loading' | 'ready' | 'warning' | 'failed';
+    label?: string;
     version?: string;
-    /** Éléments à gauche, après la version (chacun précédé de <span class="sep">). */
+    /** Éléments à gauche, après l'état (chacun précédé de <span class="sep">). */
     children?: Snippet;
     right?: Snippet;
   } = $props();
+
+  const resolvedLabel = $derived(
+    label ?? t(`status.${state === 'warning' ? 'loading' : state}`),
+  );
 </script>
 
 <footer class="status">
-  <span class="dot" class:off={state === 'failed'} class:wait={state === 'loading'}></span>
-  <span>{t(`status.${state}`)}</span>
+  <span
+    class="dot"
+    class:off={state === 'failed'}
+    class:wait={state === 'loading' || state === 'warning'}
+  ></span>
+  <span class="state-lbl" class:warn={state === 'warning'} class:fail={state === 'failed'}>
+    {resolvedLabel}
+  </span>
   {#if version}
     <span class="sep"></span>
     <span>{t('status.engine', { v: version })}</span>
@@ -51,6 +63,7 @@
     height: 7px;
     border-radius: 50%;
     background: var(--success);
+    flex: none;
   }
 
   .dot.wait {
@@ -61,10 +74,25 @@
     background: var(--danger);
   }
 
+  .state-lbl {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .state-lbl.warn {
+    color: var(--warning);
+  }
+
+  .state-lbl.fail {
+    color: var(--danger-text);
+    font-weight: 600;
+  }
+
   .status :global(.sep) {
     width: 1px;
     height: 12px;
     background: var(--border-strong);
+    flex: none;
   }
 
   .grow {
