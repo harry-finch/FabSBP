@@ -38,10 +38,10 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Replier les commandes manuelles peu utiles pendant l’exécution, mémoriser les panneaux épinglés et garder Pause et Stop à leur place.
 14. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · Spécifiée
    Donner une explication complète dans le guidage, un rappel court près de Démarrer et un accès direct au réglage concerné. Garder les alarmes actives visibles.
-15. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
-   Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
-16. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · Spécifiée
+15. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · Spécifiée
    Réserver « Prêt à démarrer » au départ autorisé, simplifier le libellé d’avance et afficher la progression connue lors d’une pause.
+16. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
+   Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
 
 ## Livré
 
