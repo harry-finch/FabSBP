@@ -22,16 +22,16 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Repérer avant la coupe où le plan V2xx ralentit et pourquoi. Calculer l’avance par dent indicative lorsque le régime et le nombre de dents sont renseignés.
 6. **[R-034 Tolérance de contour et fidélité des angles](roadmap/items/R-034-tolerance-de-contour-et-fidelite-des-angles.md)** · Spécifiée
    Exprimer en millimètres l’écart géométrique autorisé. Vérifier séparément la discrétisation des arcs et les raccordements entre segments.
-7. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
-   Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
-8. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
-   Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
-9. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
-   Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
-10. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
-   Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
-11. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · Spécifiée
+7. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · Spécifiée
    Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible.
+8. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
+   Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
+9. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
+   Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
+10. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
+   Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
+11. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
+   Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
 12. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
    Réutiliser l’éprouvette M16, puis comparer en M17 les cotes, les marques et la durée sur au moins trois pièces par logiciel dans les mêmes conditions.
 13. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
