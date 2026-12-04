@@ -4,7 +4,9 @@ Cadrage : `FABSBP_MASTER_PROMPT_v1.2.md`, adopté par l’utilisateur le 29 nove
 
 Chaque élément est spécifié, implémenté puis validé explicitement par l’utilisateur (voir le tableau d’avancement ci-dessous et [STATUS.md](STATUS.md)) sans jamais inventer les faits du protocole V2xx. Chaque élévation d’autorité matérielle (`LEVEL 0` → `LEVEL 8`) exige l’accord explicite prévu par le prompt.
 
-**Avancement : 23 livrés sur 30** (77 %)
+Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opensbp-complets-dans-le-flux-v2xx.md) prépare hors ligne le cercle de la première coupe M16. [R-036](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md) réutilise cette éprouvette en M17 pour comparer FabSBP et SB3 sur la même ShopBot. Les mesures serviront à choisir les améliorations de trajectoire à retenir.
+
+**Avancement : 23 livrés sur 39** (59 %)
 
 ## Restant à faire
 
@@ -22,6 +24,24 @@ Chaque élément est spécifié, implémenté puis validé explicitement par l�
    Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
 7. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
    Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
+8. **[R-032 Cercles OpenSBP complets dans le flux V2xx](roadmap/items/R-032-cercles-opensbp-complets-dans-le-flux-v2xx.md)** · Spécifiée · jalon M16
+   Vérifier hors ligne le parcours réellement encodé pour un cercle CG complet, deux demi-arcs et un cercle en cordes avant de retenir le témoin de première coupe.
+9. **[R-033 Carte des avances prévues et avance par dent](roadmap/items/R-033-carte-des-avances-prevues-et-avance-par-dent.md)** · Spécifiée
+   Repérer avant la coupe où le plan V2xx ralentit et pourquoi. Calculer l’avance par dent indicative lorsque le régime et le nombre de dents sont renseignés.
+10. **[R-034 Tolérance de contour et fidélité des angles](roadmap/items/R-034-tolerance-de-contour-et-fidelite-des-angles.md)** · Spécifiée
+   Exprimer en millimètres l’écart géométrique autorisé. Vérifier séparément la discrétisation des arcs et les raccordements entre segments.
+11. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · Spécifiée
+   Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible.
+12. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
+   Réutiliser l’éprouvette M16, puis comparer en M17 les cotes, les marques et la durée sur au moins trois pièces par logiciel dans les mêmes conditions.
+13. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
+   Évaluer hors ligne l’effet d’un défaut de planéité sur une gravure de surface, puis décider sur mesures si une compensation Z mérite une qualification atelier.
+14. **[R-038 Adapter les panneaux à la préparation, à l’exécution et à la pause](roadmap/items/R-038-adapter-les-panneaux-a-la-preparation-a-l.md)** · Spécifiée
+   Replier les commandes manuelles peu utiles pendant l’exécution, mémoriser les panneaux épinglés et garder Pause et Stop à leur place.
+15. **[R-039 Expliquer chaque blocage là où l’opérateur peut agir](roadmap/items/R-039-expliquer-chaque-blocage-la-ou-l-operateur-peut.md)** · Idée
+   Donner une explication complète dans le guidage, un rappel court près de Démarrer et un accès direct au réglage concerné. Garder les alarmes actives visibles.
+16. **[R-040 Clarifier les libellés de connexion, d’avance et de pause](roadmap/items/R-040-clarifier-les-libelles-de-connexion-d-avance-et.md)** · Idée
+   Réserver « Prêt à démarrer » au départ autorisé, simplifier le libellé d’avance et afficher la progression connue lors d’une pause.
 
 ## Livré
 
