@@ -1,7 +1,4 @@
 # Un identifiant par ligne, du plus prioritaire au moins prioritaire.
-R-038
-R-039
-R-040
 R-032
 R-033
 R-034

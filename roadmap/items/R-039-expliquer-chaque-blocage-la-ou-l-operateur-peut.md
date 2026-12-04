@@ -2,10 +2,10 @@
 id: R-039
 titre: "Expliquer chaque blocage là où l’opérateur peut agir"
 resume: "Donner une explication complète dans le guidage, un rappel court près de Démarrer et un accès direct au réglage concerné. Garder les alarmes actives visibles."
-statut: a-tester
+statut: livree
 cree: 2026-12-04
 maj: 2026-12-04
-livree:
+livree: 2026-12-04
 ---
 Réutiliser le guidage de préparation et ses motifs de blocage. Afficher l’explication complète une seule fois, avec la situation attendue, la situation constatée et l’action utile.
 
