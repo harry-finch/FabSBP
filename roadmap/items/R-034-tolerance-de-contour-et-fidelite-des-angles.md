@@ -2,9 +2,9 @@
 id: R-034
 titre: "Tolérance de contour et fidélité des angles"
 resume: "Exprimer en millimètres l’écart géométrique autorisé. Vérifier séparément la discrétisation des arcs et les raccordements entre segments."
-statut: specifiee
+statut: a-tester
 cree: 2026-12-03
-maj: 2026-12-03
+maj: 2026-12-04
 livree:
 ---
 ## But

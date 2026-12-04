@@ -2,10 +2,10 @@
 id: R-032
 titre: "Cercles OpenSBP complets dans le flux V2xx"
 resume: "Vérifier hors ligne le parcours réellement encodé pour un cercle CG complet, deux demi-arcs et un cercle en cordes avant de retenir le témoin de première coupe."
-statut: specifiee
+statut: a-tester
 jalon: M16
 cree: 2026-12-03
-maj: 2026-12-03
+maj: 2026-12-04
 livree:
 ---
 ## But

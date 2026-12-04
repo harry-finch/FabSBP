@@ -83,6 +83,7 @@ pub struct DaemonSnapshot {
     pub dust_active: bool,
     pub completed_event_index: usize,
     pub has_job_preview: bool,
+    pub preview_revision: u64,
     pub active_profile_id: String,
     pub active_profile_name: String,
     pub active_profile_revision: u32,
@@ -179,6 +180,13 @@ pub enum DaemonRequest {
     SimAbortJob,
     SimSetFeedOverride {
         pct: u16,
+    },
+    SimSetContourConfig {
+        mode: String,
+        #[serde(default)]
+        max_deviation_mm: Option<f64>,
+        #[serde(default)]
+        arc_chord_tolerance_mm: Option<f64>,
     },
     SimToggleDust {
         active: bool,
@@ -456,6 +464,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             dust_active: self.sim.dust_active,
             completed_event_index: self.sim.engine.completed_event_index(),
             has_job_preview: self.sim.preview.is_some(),
+            preview_revision: self.sim.preview_revision,
             active_profile_id: active_profile.id.clone(),
             active_profile_name: active_profile.name.clone(),
             active_profile_revision: active_profile.revision,
@@ -782,6 +791,20 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::SimResumeJob => self.sim.resume_job()?,
             DaemonRequest::SimAbortJob => self.sim.abort_job()?,
             DaemonRequest::SimSetFeedOverride { pct } => self.sim.set_feed_override(*pct)?,
+            DaemonRequest::SimSetContourConfig {
+                mode,
+                max_deviation_mm,
+                arc_chord_tolerance_mm,
+            } => {
+                if self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de changer le mode de contour pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
+                self.sim
+                    .set_contour_config(mode, *max_deviation_mm, *arc_chord_tolerance_mm)?;
+            }
             DaemonRequest::SimToggleDust { active } => {
                 self.sim.dust_active = *active;
                 self.sim.refresh_preflight();
@@ -800,6 +823,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_live_manual_action(
         &mut self,
         req: &DaemonRequest,
@@ -867,6 +891,21 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             }
             DaemonRequest::SimSetFeedOverride { pct } => {
                 live.set_feed_override(*pct);
+                let _ = self.sim.set_feed_override(*pct);
+            }
+            DaemonRequest::SimSetContourConfig {
+                mode,
+                max_deviation_mm,
+                arc_chord_tolerance_mm,
+            } => {
+                if live.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de changer le mode de contour pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
+                self.sim
+                    .set_contour_config(mode, *max_deviation_mm, *arc_chord_tolerance_mm)?;
             }
             DaemonRequest::SimHomeXy => {
                 live.start_home_xy(&profile)?;

@@ -29,6 +29,14 @@ max_cut_feed_xy = { status = "placeholder", value = 6000.0, note = "Fichiers VCa
 max_cut_feed_z = { status = "placeholder", value = 1800.0, note = "Fichiers VCarve observés jusqu'à 1794 mm/min (MS,..,29.9) ; plafond maximal sûr à confirmer" }
 max_jog_xy = { status = "confirmed", value = 9144.0 }
 max_jog_z = { status = "confirmed", value = 4572.0 }
+# Limites dynamiques par axe (R-035) : unités explicites (mm/min, mm/s², mm/s³) et origine provisoire à qualifier en R-036.
+max_feed_x_mm_min = { status = "placeholder", value = 6000.0, note = "Plafond coupe axe X en mm/min (aligné max_cut_feed_xy, à qualifier en R-036)" }
+max_feed_y_mm_min = { status = "placeholder", value = 6000.0, note = "Plafond coupe axe Y en mm/min (aligné max_cut_feed_xy, à qualifier en R-036)" }
+max_feed_z_mm_min = { status = "placeholder", value = 1800.0, note = "Plafond coupe axe Z en mm/min (aligné max_cut_feed_z, à qualifier en R-036)" }
+max_accel_x_mm_s2 = { status = "placeholder", value = 320.0, note = "Accélération axe X en mm/s² (référence chaînage M13 / VR ShopBot, à qualifier en R-036)" }
+max_accel_y_mm_s2 = { status = "placeholder", value = 320.0, note = "Accélération axe Y en mm/s² (référence chaînage M13 / VR ShopBot, à qualifier en R-036)" }
+max_accel_z_mm_s2 = { status = "placeholder", value = 200.0, note = "Accélération axe Z en mm/s² (conservateur par rapport à XY, à qualifier en R-036)" }
+max_jerk_mm_s3 = { status = "placeholder", value = 3200.0, note = "Secousse maximale candidate en mm/s³ pour étude isolée de rampe en S (R-035/R-036)" }
 
 [capabilities.spindle]
 # Électrobroche HSD AT/MT 1073-070 (220V, 300Hz, 1.7 kW, 18000 tr/min, refroidissement air)

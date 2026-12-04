@@ -26,6 +26,7 @@ use fabsbp_profile::{
     XyOriginStrategy, ZPlateConfig, PROFILE_FORMAT_VERSION,
 };
 use fabsbp_protocol::fake::InjectedFault;
+use fabsbp_protocol::motion_planner::{ContourConfig, ContourMode};
 use fabsbp_sbp::compile_sbp;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +39,9 @@ pub struct SimSession {
     pub active_job_override: Option<JobSetupOverride>,
     pub workflow: WorkflowTracker,
     pub preview: Option<JobPreviewDto>,
+    pub preview_source_path: Option<String>,
+    pub preview_revision: u64,
+    pub contour_config: ContourConfig,
     pub last_preflight: Option<PreflightReport>,
     pub last_recovery_plan: Option<RecoveryPlan>,
     pub journals_dir: PathBuf,
@@ -65,6 +69,9 @@ impl SimSession {
             active_job_override: None,
             workflow: WorkflowTracker::default(),
             preview: None,
+            preview_source_path: None,
+            preview_revision: 0,
+            contour_config: ContourConfig::default(),
             last_preflight: None,
             last_recovery_plan: None,
             journals_dir,
@@ -105,6 +112,7 @@ impl SimSession {
         self.active_job_override = None;
         self.workflow.reset_all_steps();
         self.engine.set_profile(doc.profile.clone());
+        self.rebuild_preview();
         self.refresh_preflight();
         Ok(doc)
     }
@@ -123,6 +131,7 @@ impl SimSession {
                 self.profile_is_fallback = false;
                 self.workflow.reset_all_steps();
                 self.engine.set_profile(doc.profile.clone());
+                self.rebuild_preview();
                 self.refresh_preflight();
             }
         }
@@ -189,15 +198,72 @@ impl SimSession {
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
         self.journal_path = next_journal_path;
 
+        let profile = self.engine.profile().clone();
+        let override_pct = self.engine.telemetry().feed_override_pct;
         let timeline = self
             .engine
             .timeline()
             .ok_or_else(|| DaemonError::Ipc("chronologie absente après chargement".to_owned()))?;
-        let preview = build_job_preview(&plan, timeline, Some(path_str.to_owned()));
+        let preview = build_job_preview(
+            &plan,
+            timeline,
+            Some(path_str.to_owned()),
+            &profile,
+            override_pct,
+            &self.contour_config,
+        );
+        self.preview_source_path = Some(path_str.to_owned());
+        self.preview_revision = self.preview_revision.saturating_add(1);
         self.preview = Some(preview.clone());
         self.last_recovery_plan = None;
         self.refresh_preflight();
         Ok(preview)
+    }
+
+    /// Rebuilds the preview & feed map whenever profile, feed override, or contour settings change (`R-033`, `R-034`).
+    pub fn rebuild_preview(&mut self) {
+        let (Some(plan), Some(timeline)) = (self.engine.plan(), self.engine.timeline()) else {
+            return;
+        };
+        let profile = self.engine.profile().clone();
+        let override_pct = self.engine.telemetry().feed_override_pct;
+        let preview = build_job_preview(
+            plan,
+            timeline,
+            self.preview_source_path.clone(),
+            &profile,
+            override_pct,
+            &self.contour_config,
+        );
+        self.preview_revision = self.preview_revision.saturating_add(1);
+        self.preview = Some(preview);
+    }
+
+    /// Updates contour mode / tolerances and immediately recalculates preview & validation warnings (`R-034`).
+    pub fn set_contour_config(
+        &mut self,
+        mode: &str,
+        max_deviation_mm: Option<f64>,
+        arc_chord_tolerance_mm: Option<f64>,
+    ) -> Result<(), DaemonError> {
+        let parsed_mode = match mode {
+            "legacy" => ContourMode::Legacy,
+            "exact_stop" => ContourMode::ExactStop,
+            "blended" => ContourMode::Blended {
+                max_deviation_mm: max_deviation_mm.unwrap_or(0.05),
+            },
+            other => {
+                return Err(DaemonError::Ipc(format!(
+                    "mode de contour inconnu : {other} (attendu legacy, exact_stop ou blended)"
+                )));
+            }
+        };
+        self.contour_config.mode = parsed_mode;
+        if let Some(arc_tol) = arc_chord_tolerance_mm {
+            self.contour_config.arc_chord_tolerance_mm = arc_tol;
+        }
+        self.rebuild_preview();
+        Ok(())
     }
 
     /// Evaluates the live state of pre-job, tool-change, and post-job structured sequences (`M9A`).
@@ -617,8 +683,9 @@ impl SimSession {
     pub fn set_feed_override(&mut self, pct: u16) -> Result<(), DaemonError> {
         self.engine
             .set_feed_override(pct)
-            .map(|_| ())
-            .map_err(|e| DaemonError::Ipc(e.to_string()))
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.rebuild_preview();
+        Ok(())
     }
 
     pub fn inject_fault(&mut self, kind: &str) -> Result<(), DaemonError> {
@@ -703,6 +770,13 @@ fn fallback_demo_profile() -> MachineProfile {
                 },
                 max_jog_xy: MeasuredValue::Confirmed { value: 9144.0 },
                 max_jog_z: MeasuredValue::Confirmed { value: 4572.0 },
+                max_feed_x_mm_min: None,
+                max_feed_y_mm_min: None,
+                max_feed_z_mm_min: None,
+                max_accel_x_mm_s2: None,
+                max_accel_y_mm_s2: None,
+                max_accel_z_mm_s2: None,
+                max_jerk_mm_s3: None,
             },
             spindle: SpindleConfig {
                 kind: SpindleKind::Vfd,

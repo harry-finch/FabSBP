@@ -223,6 +223,8 @@ impl SimulationEngine {
             profile_id: self.profile.id.clone(),
             profile_revision: self.profile.revision,
             profile_sha256: Some(fabsbp_profile::profile_sha256(&self.profile)),
+            contour_mode: Some("legacy".to_owned()),
+            contour_tolerance_um: None,
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         };
 

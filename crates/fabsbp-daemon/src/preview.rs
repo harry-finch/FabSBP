@@ -1,14 +1,20 @@
-//! Lightweight 2D/3D toolpath geometry extractor for the desktop UI preview (`M9.2` / `M9.4`).
+//! Lightweight 2D/3D toolpath geometry & planned feed-map extractor (`M9.2` / `M9.4` / `R-033` / `R-034`).
 //!
-//! Pure data transformation from `ExecutionPlan` (`M5`) + `JobTimeline` (`M7`), with
-//! zero GUI or WebGL dependencies in `fabsbp-daemon`.
+//! Pure data transformation from `ExecutionPlan` (`M5`) + `JobTimeline` (`M7`) + the V2xx
+//! motion planner (`motion_planner`), with zero GUI or WebGL dependencies in `fabsbp-daemon`.
 
+use crate::live_bridge::compile_plan_to_dry_run_steps;
 use fabsbp_core::{Point3Mm, ZReferenceSurface};
-use fabsbp_sbp::{ExecutionEventKind, ExecutionPlan, JobTimeline};
+use fabsbp_profile::MachineProfile;
+use fabsbp_protocol::motion_planner::{
+    min_resolvable_contour_tolerance_mm, plan_motion_steps, AxisDynamics, ContourConfig,
+    ContourMode, PlannedMoveKind, RampProfile, SlowdownCause,
+};
+use fabsbp_sbp::{ExecutionEventKind, ExecutionPlan, JobTimeline, SpindleIntent};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::TAU;
 
-/// Single line segment in work coordinates (`mm`) ready for 2D SVG or 3D WebGL preview.
+/// Single planned segment in work coordinates (`mm`) carrying both 2D/3D preview geometry and
+/// V2xx feed-map telemetry (`R-033`, `R-034`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PreviewSegment {
     pub x0: f32,
@@ -19,9 +25,14 @@ pub struct PreviewSegment {
     pub z1: f32,
     pub is_rapid: bool,
     pub event_index: u32,
+    pub source_line: u32,
+    pub kind: PlannedMoveKind,
+    pub programmed_feed_mm_min: Option<f64>,
+    pub planned_feed_mm_min: Option<f64>,
+    pub slowdown_cause: SlowdownCause,
 }
 
-/// Complete compiled preview payload sent once per loaded `.sbp` file over local IPC.
+/// Complete compiled preview & planned feed-map payload sent over local IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobPreviewDto {
     pub source_file: String,
@@ -36,6 +47,18 @@ pub struct JobPreviewDto {
     pub planned_duration_s: f64,
     pub cutting_distance_mm: f64,
     pub rapid_distance_mm: f64,
+    /// Profile identifier & revision used to compute the feed map (`R-033` invalidation check).
+    pub feed_map_profile_id: String,
+    pub feed_map_profile_revision: u32,
+    pub feed_map_override_pct: u16,
+    /// Programmed spindle speed from `TR` commands in `.sbp`, if present (`R-033`).
+    pub spindle_rpm_programmed: Option<u32>,
+    /// Active contour mode & tolerances associated with this preview (`R-034`).
+    pub contour_mode: ContourMode,
+    pub arc_chord_tolerance_mm: f64,
+    pub max_announced_deviation_mm: f64,
+    pub contour_warnings: Vec<String>,
+    pub min_junction_feed_mm_min: Option<f64>,
     pub segments: Vec<PreviewSegment>,
 }
 
@@ -44,49 +67,89 @@ fn to_f32(v: f64) -> f32 {
     v as f32
 }
 
-/// Builds a compact 2D/3D preview geometry from a compiled `ExecutionPlan` and its `JobTimeline`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn extract_programmed_rpm(plan: &ExecutionPlan) -> Option<u32> {
+    plan.events.iter().find_map(|ev| match &ev.kind {
+        ExecutionEventKind::SpindleIntent(SpindleIntent::SetSpeed { rpm })
+            if rpm.is_finite() && *rpm > 0.0 =>
+        {
+            Some(rpm.round() as u32)
+        }
+        _ => None,
+    })
+}
+
+/// Builds the 2D/3D preview and V2xx planned feed map from a compiled `ExecutionPlan` (`R-033`, `R-034`).
 pub fn build_job_preview(
     plan: &ExecutionPlan,
     timeline: &JobTimeline,
     source_path: Option<String>,
+    profile: &MachineProfile,
+    override_pct: u16,
+    contour: &ContourConfig,
 ) -> JobPreviewDto {
-    let mut segments = Vec::with_capacity(plan.events.len());
-    let mut pos = Point3Mm::default();
-
-    for (idx, ev) in plan.events.iter().enumerate() {
-        let ev_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-        match &ev.kind {
-            ExecutionEventKind::LinearMove { target_mm, .. } => {
-                push_seg(&mut segments, pos, *target_mm, false, ev_idx);
-                pos = *target_mm;
-            }
-            ExecutionEventKind::RapidMove { target_mm, .. } => {
-                push_seg(&mut segments, pos, *target_mm, true, ev_idx);
-                pos = *target_mm;
-            }
-            ExecutionEventKind::ArcMove {
-                target_mm,
-                center_offset_xy_mm,
-                clockwise,
-                ..
-            } => {
-                push_arc_segments(
-                    &mut segments,
-                    pos,
-                    *target_mm,
-                    *center_offset_xy_mm,
-                    *clockwise,
-                    ev_idx,
-                );
-                pos = *target_mm;
-            }
-            _ => {}
-        }
+    let kin = profile
+        .capabilities
+        .motion_limits
+        .resolved_axis_kinematics();
+    let max_xy = kin.max_speed_mm_s[0].min(kin.max_speed_mm_s[1]);
+    let max_z = kin.max_speed_mm_s[2];
+    let steps = compile_plan_to_dry_run_steps(
+        plan,
+        Point3Mm::default(),
+        Point3Mm::default(),
+        max_xy,
+        max_z,
+    );
+    let dynamics = AxisDynamics {
+        max_speed_mm_s: kin.max_speed_mm_s,
+        max_accel_mm_s2: kin.max_accel_mm_s2,
+        ramp_profile: RampProfile::Trapezoidal,
+    };
+    let mut effective_contour = *contour;
+    if effective_contour.envelope_mm.is_none() {
+        effective_contour.envelope_mm = Some([
+            profile.capabilities.envelope_mm.x_max_mm.value(),
+            profile.capabilities.envelope_mm.y_max_mm.value(),
+            profile.capabilities.envelope_mm.z_travel_mm.value(),
+        ]);
     }
+    let planned = plan_motion_steps(
+        Point3Mm::default(),
+        &steps,
+        override_pct,
+        &dynamics,
+        &effective_contour,
+    );
+
+    let segments = planned
+        .segments
+        .iter()
+        .map(|seg| PreviewSegment {
+            x0: to_f32(seg.start_mm.x),
+            y0: to_f32(seg.start_mm.y),
+            z0: to_f32(seg.start_mm.z),
+            x1: to_f32(seg.end_mm.x),
+            y1: to_f32(seg.end_mm.y),
+            z1: to_f32(seg.end_mm.z),
+            is_rapid: seg.kind == PlannedMoveKind::Rapid,
+            event_index: u32::try_from(seg.event_index).unwrap_or(u32::MAX),
+            source_line: u32::try_from(seg.source_line).unwrap_or(u32::MAX),
+            kind: seg.kind,
+            programmed_feed_mm_min: seg.programmed_feed_mm_min,
+            planned_feed_mm_min: seg.local_planned_feed_mm_min,
+            slowdown_cause: seg.slowdown_cause,
+        })
+        .collect();
 
     let (bounds_min_mm, bounds_max_mm) = plan.bounds_mm.map_or(([0.0; 3], [0.0; 3]), |b| {
         ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
     });
+
+    let max_announced_deviation_mm = match effective_contour.mode {
+        ContourMode::Blended { max_deviation_mm } => max_deviation_mm,
+        ContourMode::ExactStop | ContourMode::Legacy => min_resolvable_contour_tolerance_mm(),
+    };
 
     JobPreviewDto {
         source_file: plan.source_file.clone(),
@@ -101,77 +164,15 @@ pub fn build_job_preview(
         planned_duration_s: timeline.total_planned_s,
         cutting_distance_mm: timeline.cutting_distance_mm,
         rapid_distance_mm: timeline.rapid_distance_mm,
+        feed_map_profile_id: profile.id.clone(),
+        feed_map_profile_revision: profile.revision,
+        feed_map_override_pct: override_pct.clamp(25, 150),
+        spindle_rpm_programmed: extract_programmed_rpm(plan),
+        contour_mode: effective_contour.mode,
+        arc_chord_tolerance_mm: effective_contour.arc_chord_tolerance_mm,
+        max_announced_deviation_mm,
+        contour_warnings: planned.warnings,
+        min_junction_feed_mm_min: planned.min_junction_feed_mm_min,
         segments,
-    }
-}
-
-fn push_seg(
-    segments: &mut Vec<PreviewSegment>,
-    from: Point3Mm,
-    to: Point3Mm,
-    is_rapid: bool,
-    event_index: u32,
-) {
-    let dist = (to.x - from.x).hypot(to.y - from.y).hypot(to.z - from.z);
-    if dist < 1e-5 {
-        return;
-    }
-    segments.push(PreviewSegment {
-        x0: to_f32(from.x),
-        y0: to_f32(from.y),
-        z0: to_f32(from.z),
-        x1: to_f32(to.x),
-        y1: to_f32(to.y),
-        z1: to_f32(to.z),
-        is_rapid,
-        event_index,
-    });
-}
-
-fn push_arc_segments(
-    segments: &mut Vec<PreviewSegment>,
-    start: Point3Mm,
-    end: Point3Mm,
-    center_offset: (f64, f64),
-    clockwise: bool,
-    event_index: u32,
-) {
-    let cx = start.x + center_offset.0;
-    let cy = start.y + center_offset.1;
-    let radius = center_offset.0.hypot(center_offset.1);
-    if radius < 1e-4 {
-        push_seg(segments, start, end, false, event_index);
-        return;
-    }
-
-    let a0 = (start.y - cy).atan2(start.x - cx);
-    let a1 = (end.y - cy).atan2(end.x - cx);
-    let mut sweep = if clockwise { a0 - a1 } else { a1 - a0 };
-    if sweep <= 1e-6 {
-        sweep += TAU;
-    }
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let steps = ((sweep / (TAU / 24.0)).ceil() as usize).clamp(4, 32);
-    let mut prev = start;
-    for i in 1..=steps {
-        let next = if i == steps {
-            end
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            let frac = (i as f64) / (steps as f64);
-            let angle = if clockwise {
-                a0 - sweep * frac
-            } else {
-                a0 + sweep * frac
-            };
-            Point3Mm {
-                x: cx + radius * angle.cos(),
-                y: cy + radius * angle.sin(),
-                z: start.z + (end.z - start.z) * frac,
-            }
-        };
-        push_seg(segments, prev, next, false, event_index);
-        prev = next;
     }
 }

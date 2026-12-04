@@ -115,13 +115,91 @@ pub struct WorkingEnvelopeMm {
     pub z_travel_mm: MeasuredValue<f64>,
 }
 
-/// Conservative software speed ceilings in `mm/min`.
+/// Conservative software speed ceilings in `mm/min` and optional per-axis kinematics (`R-035`).
+///
+/// Legacy profiles without explicit per-axis `max_feed_*` / `max_accel_*` / `max_jerk_mm_s3`
+/// deserialize cleanly via `#[serde(default)]` and resolve to conservative defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotionLimitsMmMin {
     pub max_cut_feed_xy: MeasuredValue<f64>,
     pub max_cut_feed_z: MeasuredValue<f64>,
     pub max_jog_xy: MeasuredValue<f64>,
     pub max_jog_z: MeasuredValue<f64>,
+    #[serde(default)]
+    pub max_feed_x_mm_min: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_feed_y_mm_min: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_feed_z_mm_min: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_accel_x_mm_s2: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_accel_y_mm_s2: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_accel_z_mm_s2: Option<MeasuredValue<f64>>,
+    #[serde(default)]
+    pub max_jerk_mm_s3: Option<MeasuredValue<f64>>,
+}
+
+/// Resolved per-axis speed (`mm/s`), acceleration (`mm/s²`), and optional jerk (`mm/s³`) limits (`R-035`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedAxisKinematics {
+    pub max_speed_mm_s: [f64; 3],
+    pub max_accel_mm_s2: [f64; 3],
+    pub max_jerk_mm_s3: Option<f64>,
+}
+
+impl MotionLimitsMmMin {
+    /// Default conservative XY acceleration (`mm/s²`) matching M13 V2xx chaining when unset in legacy profiles.
+    pub const DEFAULT_ACCEL_XY_MM_S2: f64 = 320.0;
+    /// Default conservative Z acceleration (`mm/s²`) when unset in legacy profiles.
+    pub const DEFAULT_ACCEL_Z_MM_S2: f64 = 200.0;
+
+    /// Resolves per-axis velocity (`mm/s`) and acceleration (`mm/s²`) limits with full
+    /// backwards-compatibility fallback for pre-`R-035` profiles.
+    #[must_use]
+    pub fn resolved_axis_kinematics(&self) -> ResolvedAxisKinematics {
+        let xy_cap_mm_min = self.max_cut_feed_xy.value();
+        let z_cap_mm_min = self.max_cut_feed_z.value();
+        let vx = self
+            .max_feed_x_mm_min
+            .as_ref()
+            .map_or(xy_cap_mm_min, MeasuredValue::value)
+            .min(xy_cap_mm_min)
+            / 60.0;
+        let vy = self
+            .max_feed_y_mm_min
+            .as_ref()
+            .map_or(xy_cap_mm_min, MeasuredValue::value)
+            .min(xy_cap_mm_min)
+            / 60.0;
+        let vz = self
+            .max_feed_z_mm_min
+            .as_ref()
+            .map_or(z_cap_mm_min, MeasuredValue::value)
+            .min(z_cap_mm_min)
+            / 60.0;
+
+        let ax = self
+            .max_accel_x_mm_s2
+            .as_ref()
+            .map_or(Self::DEFAULT_ACCEL_XY_MM_S2, MeasuredValue::value);
+        let ay = self
+            .max_accel_y_mm_s2
+            .as_ref()
+            .map_or(Self::DEFAULT_ACCEL_XY_MM_S2, MeasuredValue::value);
+        let az = self
+            .max_accel_z_mm_s2
+            .as_ref()
+            .map_or(Self::DEFAULT_ACCEL_Z_MM_S2, MeasuredValue::value);
+        let jerk = self.max_jerk_mm_s3.as_ref().map(MeasuredValue::value);
+
+        ResolvedAxisKinematics {
+            max_speed_mm_s: [vx.max(0.5), vy.max(0.5), vz.max(0.5)],
+            max_accel_mm_s2: [ax.max(10.0), ay.max(10.0), az.max(10.0)],
+            max_jerk_mm_s3: jerk.filter(|j| j.is_finite() && *j > 0.0),
+        }
+    }
 }
 
 /// Spindle type installed on the machine.

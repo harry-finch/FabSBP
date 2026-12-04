@@ -1462,10 +1462,33 @@ class MockMachine {
   }
 
   setFeedOverride(pct: number) {
-    const clamped = Math.max(20, Math.min(150, pct));
+    const clamped = Math.max(25, Math.min(150, pct));
     this.feedOverridePct = clamped;
     if (daemon.isTauri) {
       void daemon.sendAction({ kind: 'sim_set_feed_override', pct: clamped }).catch(() => {});
+    }
+  }
+
+  async setContourConfig(
+    mode: 'legacy' | 'exact_stop' | 'blended',
+    maxDeviationMm?: number,
+    arcChordToleranceMm?: number,
+  ) {
+    if (this.situation === 'running' || this.situation === 'paused') {
+      ui.toast('Mode de contour verrouillé pendant l’exécution ou la pause.');
+      return;
+    }
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({
+          kind: 'sim_set_contour_config',
+          mode,
+          max_deviation_mm: maxDeviationMm ?? null,
+          arc_chord_tolerance_mm: arcChordToleranceMm ?? null,
+        });
+      } catch (err) {
+        ui.toast(String(err));
+      }
     }
   }
 

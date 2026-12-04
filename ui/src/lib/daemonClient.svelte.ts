@@ -17,6 +17,22 @@ import type {
   WorkflowSnapshotDto,
 } from './profileTypes';
 
+export type PlannedMoveKindDto = 'cut' | 'rapid' | 'pause';
+
+export type SlowdownCauseDto =
+  | 'none'
+  | 'ramp'
+  | 'axis_ceiling'
+  | 'junction'
+  | 'chaining_limit'
+  | 'programmed_stop'
+  | 'undetermined';
+
+export type ContourModeDto =
+  | { mode: 'legacy' }
+  | { mode: 'exact_stop' }
+  | { mode: 'blended'; max_deviation_mm: number };
+
 export interface PreviewSegmentDto {
   x0: number;
   y0: number;
@@ -26,6 +42,11 @@ export interface PreviewSegmentDto {
   z1: number;
   is_rapid: boolean;
   event_index: number;
+  source_line: number;
+  kind: PlannedMoveKindDto;
+  programmed_feed_mm_min: number | null;
+  planned_feed_mm_min: number | null;
+  slowdown_cause: SlowdownCauseDto;
 }
 
 export interface JobPreviewDto {
@@ -41,6 +62,15 @@ export interface JobPreviewDto {
   planned_duration_s: number;
   cutting_distance_mm: number;
   rapid_distance_mm: number;
+  feed_map_profile_id: string;
+  feed_map_profile_revision: number;
+  feed_map_override_pct: number;
+  spindle_rpm_programmed: number | null;
+  contour_mode: ContourModeDto;
+  arc_chord_tolerance_mm: number;
+  max_announced_deviation_mm: number;
+  contour_warnings: string[];
+  min_junction_feed_mm_min: number | null;
   segments: PreviewSegmentDto[];
 }
 
@@ -130,6 +160,7 @@ export interface DaemonSnapshotDto {
   dust_active: boolean;
   completed_event_index: number;
   has_job_preview: boolean;
+  preview_revision?: number;
   active_profile_id: string;
   active_profile_name: string;
   active_profile_revision: number;
@@ -195,6 +226,7 @@ class DaemonClientStore {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private stepTimer: ReturnType<typeof setInterval> | null = null;
   private stepInFlight = false;
+  private lastPreviewRevision = 0;
   private onSnapshotCallback: ((snap: DaemonSnapshotDto, preview: JobPreviewDto | null) => void) | null = null;
 
   get daemonPid(): number | null {
@@ -273,9 +305,13 @@ class DaemonClientStore {
       this.snapshot = snap;
       this.linkState = 'connected';
       this.lastError = null;
-      if ((fetchPreviewIfMissing || !this.preview) && snap.has_job_preview) {
+      const rev = snap.preview_revision ?? 0;
+      if (snap.has_job_preview && (fetchPreviewIfMissing || !this.preview || rev !== this.lastPreviewRevision)) {
         const prev = await invoke<JobPreviewDto | null>('daemon_get_preview');
-        if (prev) this.preview = prev;
+        if (prev) {
+          this.preview = prev;
+          this.lastPreviewRevision = rev;
+        }
       }
       this.emitSync();
       void invoke('daemon_heartbeat').catch(() => {});
@@ -298,6 +334,7 @@ class DaemonClientStore {
       const payload = resp.data as { snapshot: DaemonSnapshotDto; preview: JobPreviewDto };
       this.snapshot = payload.snapshot;
       this.preview = payload.preview;
+      this.lastPreviewRevision = payload.snapshot.preview_revision ?? 0;
       this.linkState = 'connected';
       this.lastError = null;
       this.emitSync();
@@ -309,9 +346,18 @@ class DaemonClientStore {
   async sendAction(payload: Record<string, unknown>): Promise<DaemonSnapshotDto> {
     const resp = await invoke<DaemonResponseEnvelope>('daemon_request', { payload });
     if (resp.kind === 'snapshot' && resp.data) {
-      this.snapshot = resp.data as DaemonSnapshotDto;
+      const snap = resp.data as DaemonSnapshotDto;
+      this.snapshot = snap;
       this.linkState = 'connected';
       this.lastError = null;
+      const rev = snap.preview_revision ?? 0;
+      if (snap.has_job_preview && (!this.preview || rev !== this.lastPreviewRevision)) {
+        const prev = await invoke<JobPreviewDto | null>('daemon_get_preview').catch(() => null);
+        if (prev) {
+          this.preview = prev;
+          this.lastPreviewRevision = rev;
+        }
+      }
       this.emitSync();
       return this.snapshot;
     }

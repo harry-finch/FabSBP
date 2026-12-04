@@ -2,9 +2,9 @@
 id: R-033
 titre: "Carte des avances prévues et avance par dent"
 resume: "Repérer avant la coupe où le plan V2xx ralentit et pourquoi. Calculer l’avance par dent indicative lorsque le régime et le nombre de dents sont renseignés."
-statut: specifiee
+statut: a-tester
 cree: 2026-12-03
-maj: 2026-12-03
+maj: 2026-12-04
 livree:
 ---
 ## But

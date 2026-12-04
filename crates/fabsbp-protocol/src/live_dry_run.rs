@@ -138,6 +138,9 @@ pub fn bounded_auxiliary_speed_mm_s(nominal_mm_s: f64, profile_ceiling_mm_s: f64
 }
 
 /// Encodes a circular or helical `CG` arc into gap-free `192 B` V2xx motion blocks (`±0` steps).
+///
+/// Full 360° circles (`start_steps == end_steps` with non-zero radius) are encoded across all
+/// four quadrants and verified to emit non-zero step events (`R-032`).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -151,16 +154,44 @@ pub fn encode_ramped_arc_steps(
     clockwise: bool,
     feed_mm_s: f64,
 ) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    encode_ramped_arc_steps_with_chord_tol(
+        start_steps,
+        end_machine_mm,
+        center_offset_xy_mm,
+        clockwise,
+        feed_mm_s,
+        None,
+        None,
+    )
+}
+
+/// Encodes a circular or helical `CG` arc with optional explicit chordal sagitta tolerance
+/// (`arc_chord_tol_mm`, `R-034`) and optional explicit entry/exit speeds (`R-035`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+pub fn encode_ramped_arc_steps_with_chord_tol(
+    start_steps: [i32; 3],
+    end_machine_mm: Point3Mm,
+    center_offset_xy_mm: (f64, f64),
+    clockwise: bool,
+    feed_mm_s: f64,
+    arc_chord_tol_mm: Option<f64>,
+    boundary_speeds_mm_s: Option<(f64, f64)>,
+) -> Result<Vec<Vec<u8>>, ProtocolError> {
     let start_mm = steps_to_mm(start_steps);
     let end_steps = mm_to_steps(end_machine_mm);
-    if start_steps == end_steps {
-        return Ok(Vec::new());
-    }
 
     let cx = start_mm.x + center_offset_xy_mm.0;
     let cy = start_mm.y + center_offset_xy_mm.1;
     let radius = center_offset_xy_mm.0.hypot(center_offset_xy_mm.1);
     if radius < 1e-4 {
+        if start_steps == end_steps {
+            return Ok(Vec::new());
+        }
         let delta = [
             end_steps[0] - start_steps[0],
             end_steps[1] - start_steps[1],
@@ -171,15 +202,36 @@ pub fn encode_ramped_arc_steps(
 
     let a0 = (start_mm.y - cy).atan2(start_mm.x - cx);
     let a1 = (end_machine_mm.y - cy).atan2(end_machine_mm.x - cx);
-    let mut sweep = if clockwise { a0 - a1 } else { a1 - a0 };
-    if sweep <= 1e-6 {
-        sweep += TAU;
-    }
+    let sweep = if start_steps == end_steps {
+        // Exact 360° full circle regardless of ±0.5-step quantization between `start_mm` and `end_machine_mm` (`R-032`).
+        TAU
+    } else {
+        let mut s = if clockwise { a0 - a1 } else { a1 - a0 };
+        while s <= 1e-6 {
+            s += TAU;
+        }
+        s
+    };
 
     let arc_len = radius * sweep;
-    let segments = ((arc_len / 0.35).ceil() as usize).clamp(8, 512);
+    let segments = if let Some(tol) = arc_chord_tol_mm {
+        let safe_tol = tol.clamp(0.002, radius * 0.5);
+        // Exact chordal sagitta bound: h = R * (1 - cos(dtheta / 2)) <= safe_tol.
+        let cos_half = (1.0 - safe_tol / radius).clamp(-1.0, 1.0);
+        let max_dtheta = (2.0 * cos_half.acos()).max(1e-3);
+        let by_tol = (sweep / max_dtheta).ceil() as usize;
+        by_tol.clamp(8, 2048)
+    } else {
+        ((arc_len / 0.35).ceil() as usize).clamp(8, 512)
+    };
     let speed = feed_mm_s.clamp(3.5, MANUAL_MAX_SPEED_XY_MM_S);
-    let v_start = MANUAL_START_SPEED_MM_S.min(speed);
+    let (v_start_in, v_end_out) = boundary_speeds_mm_s.map_or_else(
+        || {
+            let vs = MANUAL_START_SPEED_MM_S.min(speed);
+            (vs, vs)
+        },
+        |(vi, vo)| (vi.clamp(3.5, speed), vo.clamp(3.5, speed)),
+    );
 
     let mut raw_stream = Vec::with_capacity(((arc_len * STEPS_PER_MM_XY) as usize) * 2 + 256);
     raw_stream.extend_from_slice(&[0x74, 0x00]);
@@ -221,28 +273,28 @@ pub fn encode_ramped_arc_steps(
         let s_next = (s_traveled + seg_len).min(arc_len);
         let v_in = speed
             .min(
-                v_start
-                    .mul_add(v_start, 2.0 * CHAIN_ACCEL_MM_S2 * s_traveled)
+                v_start_in
+                    .mul_add(v_start_in, 2.0 * CHAIN_ACCEL_MM_S2 * s_traveled)
                     .sqrt(),
             )
             .min(
-                v_start
+                v_end_out
                     .mul_add(
-                        v_start,
+                        v_end_out,
                         2.0 * CHAIN_ACCEL_MM_S2 * (arc_len - s_traveled).max(0.0),
                     )
                     .sqrt(),
             );
         let v_out = speed
             .min(
-                v_start
-                    .mul_add(v_start, 2.0 * CHAIN_ACCEL_MM_S2 * s_next)
+                v_start_in
+                    .mul_add(v_start_in, 2.0 * CHAIN_ACCEL_MM_S2 * s_next)
                     .sqrt(),
             )
             .min(
-                v_start
+                v_end_out
                     .mul_add(
-                        v_start,
+                        v_end_out,
                         2.0 * CHAIN_ACCEL_MM_S2 * (arc_len - s_next).max(0.0),
                     )
                     .sqrt(),
@@ -265,7 +317,7 @@ pub fn encode_ramped_arc_steps(
     raw_stream.push(0x78);
     let blocks = pack_stream_192(&raw_stream)?;
 
-    // Independently verify every checksum and exact ±0 step decode BEFORE returning.
+    // Independently verify every checksum, non-empty motion for non-zero radius, and exact ±0 step decode BEFORE returning.
     let mut concat = Vec::with_capacity(blocks.len() * (V2XX_CUT_BLOCK_LEN - 1));
     for block in &blocks {
         concat.extend_from_slice(verify_motion_block(block)?);
@@ -276,13 +328,365 @@ pub fn encode_ramped_arc_steps(
         end_steps[1] - start_steps[1],
         end_steps[2] - start_steps[2],
     ];
-    if !decoded.ended_cleanly || decoded.delta_steps != expected {
+    if !decoded.ended_cleanly || decoded.delta_steps != expected || decoded.total_step_events == 0 {
         return Err(ProtocolError::ConstrainedMotionBoundViolation(format!(
-            "vérification arc CG pré-USB échouée : attendu {expected:?}, décodé {:?}",
-            decoded.delta_steps
+            "vérification arc CG pré-USB échouée : attendu {expected:?}, décodé {:?} ({} pas)",
+            decoded.delta_steps, decoded.total_step_events
         )));
     }
     Ok(blocks)
+}
+
+/// Encodes only the remaining portion of an arc after an interruption at `paused_at`,
+/// guaranteeing that a completed full circle never re-executes a second full revolution (`R-032`).
+pub fn encode_arc_remainder_after_pause(
+    paused_at: [i32; 3],
+    target_machine_mm: Point3Mm,
+    center_machine_xy_mm: (f64, f64),
+    clockwise: bool,
+    feed_mm_s: f64,
+    already_moved_steps: u32,
+) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    let end_steps = mm_to_steps(target_machine_mm);
+    // If the cutter already moved on this arc and stopped right on the target endpoint,
+    // no remaining sweep exists — never trigger a spurious second 360° circle.
+    if already_moved_steps > 0 && paused_at == end_steps {
+        return Ok(Vec::new());
+    }
+    let cur_mm = steps_to_mm(paused_at);
+    let offset = (
+        center_machine_xy_mm.0 - cur_mm.x,
+        center_machine_xy_mm.1 - cur_mm.y,
+    );
+    encode_ramped_arc_steps(paused_at, target_machine_mm, offset, clockwise, feed_mm_s)
+}
+
+/// Single decoded step sample reconstructed offline from `192 B` V2xx motion blocks (`R-032` / `R-034` / `R-035`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodedStepSample {
+    pub steps: [i32; 3],
+    pub position_mm: Point3Mm,
+    /// Instantaneous step-timer rate converted to effective feed in `mm/s` (from `0x40`/`0x60..0x6F`).
+    pub step_rate_hz: f64,
+    pub dt_s: f64,
+}
+
+/// Full offline trajectory reconstructed step-by-step from framed V2xx motion blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedTrajectory {
+    pub samples: Vec<DecodedStepSample>,
+    pub total_step_events: u32,
+    pub total_distance_mm: f64,
+    pub total_duration_s: f64,
+    pub bounds_min_mm: Point3Mm,
+    pub bounds_max_mm: Point3Mm,
+    pub ended_cleanly: bool,
+}
+
+/// Reconstructs the exact step-by-step XYZ trajectory and timing decoded from framed `192 B`
+/// V2xx motion blocks (`R-032`, `R-034`, `R-035`).
+#[allow(clippy::too_many_lines)]
+pub fn reconstruct_trajectory_from_blocks(
+    start_steps: [i32; 3],
+    blocks: &[Vec<u8>],
+) -> Result<DecodedTrajectory, ProtocolError> {
+    use crate::v2xx::V2XX_TIMER_CLOCK_HZ;
+
+    let start_mm = steps_to_mm(start_steps);
+    let mut samples = vec![DecodedStepSample {
+        steps: start_steps,
+        position_mm: start_mm,
+        step_rate_hz: 0.0,
+        dt_s: 0.0,
+    }];
+    let mut bounds_min = start_mm;
+    let mut bounds_max = start_mm;
+    if blocks.is_empty() {
+        return Ok(DecodedTrajectory {
+            samples,
+            total_step_events: 0,
+            total_distance_mm: 0.0,
+            total_duration_s: 0.0,
+            bounds_min_mm: bounds_min,
+            bounds_max_mm: bounds_max,
+            ended_cleanly: true,
+        });
+    }
+
+    let payload_len = V2XX_CUT_BLOCK_LEN - 1;
+    let mut concat = Vec::with_capacity(blocks.len() * payload_len);
+    for block in blocks {
+        concat.extend_from_slice(verify_motion_block(block)?);
+    }
+
+    let mut dirs = [1_i32; 3];
+    let mut cur = start_steps;
+    let mut prev_mm = start_mm;
+    let mut cur_reload: u16 = 0xD000;
+    let mut total_step_events = 0_u32;
+    let mut total_distance_mm = 0.0_f64;
+    let mut total_duration_s = 0.0_f64;
+    let mut ended_cleanly = false;
+    let mut idx = 0_usize;
+
+    while idx < concat.len() {
+        let byte = concat[idx];
+        match byte {
+            0x00 => idx += 1,
+            0x74 => {
+                if idx + 1 >= concat.len() {
+                    return Err(ProtocolError::TruncatedStepStream { offset: idx });
+                }
+                idx += 2;
+            }
+            0x78 => {
+                ended_cleanly = true;
+                break;
+            }
+            0x40 => {
+                if idx + 8 > concat.len() {
+                    return Err(ProtocolError::TruncatedStepStream { offset: idx });
+                }
+                let dir_byte = concat[idx + 1];
+                dirs = [
+                    if (dir_byte & 0x01) != 0 { 1 } else { -1 },
+                    if (dir_byte & 0x02) != 0 { 1 } else { -1 },
+                    if (dir_byte & 0x04) != 0 { 1 } else { -1 },
+                ];
+                cur_reload = u16::from_be_bytes([concat[idx + 6], concat[idx + 7]]);
+                idx += 8;
+            }
+            0x60..=0x6F => {
+                if idx + 1 >= concat.len() {
+                    return Err(ProtocolError::TruncatedStepStream { offset: idx });
+                }
+                let hi = byte | 0x90;
+                cur_reload = u16::from_be_bytes([hi, concat[idx + 1]]);
+                idx += 2;
+            }
+            0x01..=0x3F => {
+                let interpolated_biaxis = (byte & 0x01) != 0;
+                if interpolated_biaxis && idx + 1 >= concat.len() {
+                    return Err(ProtocolError::TruncatedStepStream { offset: idx });
+                }
+                if (byte & 0x02) != 0 {
+                    cur[0] += dirs[0];
+                }
+                if (byte & 0x04) != 0 {
+                    cur[1] += dirs[1];
+                }
+                if (byte & 0x08) != 0 {
+                    cur[2] += dirs[2];
+                }
+                if interpolated_biaxis {
+                    if (byte & 0x02) != 0 && (byte & 0x04) == 0 {
+                        cur[1] += dirs[1];
+                    } else if (byte & 0x04) != 0 && (byte & 0x02) == 0 {
+                        cur[0] += dirs[0];
+                    }
+                }
+                if (byte & 0x1E) != 0 {
+                    total_step_events = total_step_events.saturating_add(1);
+                    let ticks = (65_536_u32.saturating_sub(u32::from(cur_reload))).max(1);
+                    let rate_hz = f64::from(V2XX_TIMER_CLOCK_HZ) / f64::from(ticks);
+                    let dt_s = 1.0 / rate_hz;
+                    let mm = steps_to_mm(cur);
+                    let ds = (mm.x - prev_mm.x)
+                        .hypot(mm.y - prev_mm.y)
+                        .hypot(mm.z - prev_mm.z);
+                    total_distance_mm += ds;
+                    total_duration_s += dt_s;
+                    bounds_min.x = bounds_min.x.min(mm.x);
+                    bounds_min.y = bounds_min.y.min(mm.y);
+                    bounds_min.z = bounds_min.z.min(mm.z);
+                    bounds_max.x = bounds_max.x.max(mm.x);
+                    bounds_max.y = bounds_max.y.max(mm.y);
+                    bounds_max.z = bounds_max.z.max(mm.z);
+                    samples.push(DecodedStepSample {
+                        steps: cur,
+                        position_mm: mm,
+                        step_rate_hz: rate_hz,
+                        dt_s,
+                    });
+                    prev_mm = mm;
+                }
+                idx += if interpolated_biaxis { 2 } else { 1 };
+            }
+            other => {
+                return Err(ProtocolError::UnknownStepOpcode {
+                    offset: idx,
+                    byte: other,
+                });
+            }
+        }
+    }
+
+    Ok(DecodedTrajectory {
+        samples,
+        total_step_events,
+        total_distance_mm,
+        total_duration_s,
+        bounds_min_mm: bounds_min,
+        bounds_max_mm: bounds_max,
+        ended_cleanly,
+    })
+}
+
+/// Offline encoded motion chunk preserving OpenSBP event provenance (`R-032`).
+#[derive(Debug, Clone)]
+pub struct OfflineEncodedChunk {
+    pub event_indices: Vec<usize>,
+    pub source_lines: Vec<usize>,
+    pub start_steps: [i32; 3],
+    pub end_steps: [i32; 3],
+    pub blocks: Vec<Vec<u8>>,
+    pub block_event_indices: Vec<usize>,
+}
+
+/// Encodes a sequence of `LiveDryRunStep` offline into exact `192 B` V2xx motion blocks using
+/// the same encoder as live execution, preserving event provenance for every block (`R-032`).
+#[allow(clippy::too_many_lines)]
+pub fn encode_dry_run_steps_offline(
+    start_steps: [i32; 3],
+    steps: &[LiveDryRunStep],
+    override_pct: u16,
+    max_xy_mm_s: f64,
+    max_z_mm_s: f64,
+) -> Result<Vec<OfflineEncodedChunk>, ProtocolError> {
+    let mut chunks = Vec::new();
+    let mut cur = start_steps;
+    let mut step_idx = 0_usize;
+
+    while step_idx < steps.len() {
+        match &steps[step_idx] {
+            LiveDryRunStep::Linear {
+                event_index,
+                source_line,
+                target_steps,
+                feed_mm_s,
+                is_rapid: true,
+            } => {
+                let delta = [
+                    target_steps[0] - cur[0],
+                    target_steps[1] - cur[1],
+                    target_steps[2] - cur[2],
+                ];
+                if delta != [0, 0, 0] {
+                    let blocks = encode_ramped_linear_steps(delta, *feed_mm_s)?;
+                    let blk_evs = vec![*event_index; blocks.len()];
+                    chunks.push(OfflineEncodedChunk {
+                        event_indices: vec![*event_index],
+                        source_lines: vec![*source_line],
+                        start_steps: cur,
+                        end_steps: *target_steps,
+                        blocks,
+                        block_event_indices: blk_evs,
+                    });
+                }
+                cur = *target_steps;
+                step_idx += 1;
+            }
+            LiveDryRunStep::Linear {
+                is_rapid: false, ..
+            } => {
+                let mut chain = Vec::new();
+                let mut ev_indices = Vec::new();
+                let mut src_lines = Vec::new();
+                let mut chain_end = step_idx;
+                let mut prev_pos = cur;
+                let mut prev_delta: Option<[i32; 3]> = None;
+
+                while chain_end < steps.len() {
+                    let LiveDryRunStep::Linear {
+                        event_index: ev_i,
+                        source_line: src_l,
+                        target_steps: tgt,
+                        feed_mm_s: spd,
+                        is_rapid: false,
+                    } = &steps[chain_end]
+                    else {
+                        break;
+                    };
+                    let d = [
+                        tgt[0] - prev_pos[0],
+                        tgt[1] - prev_pos[1],
+                        tgt[2] - prev_pos[2],
+                    ];
+                    if let Some(pd) = prev_delta {
+                        if d != [0, 0, 0] && !segments_are_smoothly_chainable(pd, d) {
+                            break;
+                        }
+                    }
+                    if d != [0, 0, 0] {
+                        prev_delta = Some(d);
+                    }
+                    let seg_is_z = d[0] == 0 && d[1] == 0 && d[2] != 0;
+                    let axis_cap = if seg_is_z { max_z_mm_s } else { max_xy_mm_s };
+                    chain.push(PolylineSegment {
+                        event_index: *ev_i,
+                        target_steps: *tgt,
+                        feed_mm_s: effective_live_feed_mm_s(*spd, override_pct, axis_cap),
+                    });
+                    ev_indices.push(*ev_i);
+                    src_lines.push(*src_l);
+                    prev_pos = *tgt;
+                    chain_end += 1;
+                }
+
+                let encoded = encode_continuous_polyline(cur, &chain)?;
+                if !encoded.blocks.is_empty() {
+                    chunks.push(OfflineEncodedChunk {
+                        event_indices: ev_indices,
+                        source_lines: src_lines,
+                        start_steps: cur,
+                        end_steps: prev_pos,
+                        blocks: encoded.blocks,
+                        block_event_indices: encoded.block_event_indices,
+                    });
+                }
+                cur = prev_pos;
+                step_idx = chain_end;
+            }
+            LiveDryRunStep::Arc {
+                event_index,
+                source_line,
+                target_machine_mm,
+                center_offset_xy_mm,
+                clockwise,
+                feed_mm_s,
+            } => {
+                let eff_speed = effective_live_feed_mm_s(*feed_mm_s, override_pct, max_xy_mm_s);
+                let blocks = encode_ramped_arc_steps(
+                    cur,
+                    *target_machine_mm,
+                    *center_offset_xy_mm,
+                    *clockwise,
+                    eff_speed,
+                )?;
+                let end_steps = mm_to_steps(*target_machine_mm);
+                if !blocks.is_empty() {
+                    let blk_evs = vec![*event_index; blocks.len()];
+                    chunks.push(OfflineEncodedChunk {
+                        event_indices: vec![*event_index],
+                        source_lines: vec![*source_line],
+                        start_steps: cur,
+                        end_steps,
+                        blocks,
+                        block_event_indices: blk_evs,
+                    });
+                }
+                cur = end_steps;
+                step_idx += 1;
+            }
+            LiveDryRunStep::Dwell { .. }
+            | LiveDryRunStep::OperatorPause { .. }
+            | LiveDryRunStep::InhibitedOutput { .. } => {
+                step_idx += 1;
+            }
+        }
+    }
+
+    Ok(chunks)
 }
 
 /// Shared runtime controls for a `LEVEL 6` dry-run `.sbp` job.
@@ -1357,7 +1761,7 @@ pub(crate) fn execute_dry_run_job(
                     let mut prev_pos = cur;
                     let mut prev_delta: Option<[i32; 3]> = None;
 
-                    while chain_end < job.steps.len() && chain.len() < 180 {
+                    while chain_end < job.steps.len() {
                         let LiveDryRunStep::Linear {
                             event_index: ev_i,
                             target_steps: tgt,
@@ -1509,9 +1913,9 @@ pub(crate) fn execute_dry_run_job(
                 let cx = orig_mm.x + center_offset_xy_mm.0;
                 let cy = orig_mm.y + center_offset_xy_mm.1;
                 let mut arc_start = initial_cur;
+                let mut moved_steps_on_arc = 0_u32;
 
                 loop {
-                    let cur_mm = steps_to_mm(arc_start);
                     let ov_now = controls
                         .feed_override_pct
                         .load(Ordering::Relaxed)
@@ -1526,12 +1930,13 @@ pub(crate) fn execute_dry_run_job(
                             ov_now
                         )),
                     );
-                    let blocks = encode_ramped_arc_steps(
+                    let blocks = encode_arc_remainder_after_pause(
                         arc_start,
                         *target_machine_mm,
-                        (cx - cur_mm.x, cy - cur_mm.y),
+                        (cx, cy),
                         *clockwise,
                         eff_speed,
+                        moved_steps_on_arc,
                     )?;
                     let cum_steps = compute_cumulative_block_steps(arc_start, &blocks);
                     match stream_blocks_interruptible(
@@ -1585,6 +1990,11 @@ pub(crate) fn execute_dry_run_job(
                                     );
                                 }
                             }
+                            let delta_moved = paused_at[0].abs_diff(arc_start[0])
+                                + paused_at[1].abs_diff(arc_start[1])
+                                + paused_at[2].abs_diff(arc_start[2]);
+                            moved_steps_on_arc =
+                                moved_steps_on_arc.saturating_add(delta_moved.max(1));
                             arc_start = paused_at;
                         }
                         StreamOutcome::Aborted => {

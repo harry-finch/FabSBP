@@ -83,6 +83,12 @@ pub struct JobIdentity {
     /// Full SHA-256 of canonical profile TOML (`AUD-109`); `None` only in legacy pre-audit journals.
     #[serde(default)]
     pub profile_sha256: Option<String>,
+    /// Contour mode active when the job started (`legacy`, `exact_stop`, `blended`) (`R-034`).
+    #[serde(default)]
+    pub contour_mode: Option<String>,
+    /// Contour blend deviation tolerance in micrometres (`µm`), if applicable (`R-034`).
+    #[serde(default)]
+    pub contour_tolerance_um: Option<u32>,
     pub authority_at_start: HardwareAuthorityLevel,
 }
 
@@ -143,6 +149,8 @@ mod tests {
             profile_id: "shopbot-prs-atelier".to_owned(),
             profile_revision: 3,
             profile_sha256: Some("abc123profilehash".to_owned()),
+            contour_mode: Some("legacy".to_owned()),
+            contour_tolerance_um: None,
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         }
     }

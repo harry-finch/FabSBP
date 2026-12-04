@@ -3,10 +3,17 @@
   // plateau atelier : X = 600 mm × Y = 1200 mm (ratio portrait 1:2).
   // Affiche les bornes réelles des fichiers atelier (tr9.sbp, contour-1.sbp,
   // trophee.sbp), M0 vs W0, indicateur Z0 (Brut vs Plateau) et marqueur outil.
+  import { Activity, AlertTriangle } from '@lucide/svelte';
   import { mock, TABLE_X_MM, TABLE_Y_MM } from '../lib/mockMachine.svelte';
+  import type { PreviewSegmentDto } from '../lib/daemonClient.svelte';
   import { t } from '../lib/i18n.svelte';
 
   let viewMode = $state<'2d' | '3d'>('2d');
+  let showFeedMap = $state(false);
+  let selectedSegIndex = $state<number | null>(null);
+  let flutesInput = $state<number>(2);
+  let customRpmInput = $state<string>('');
+  let blendTolInput = $state<number>(0.05);
 
   // Plateau X=600 × Y=1200 mm mappé proprement dans un viewBox portrait 440×680.
   const X0 = 60;
@@ -48,13 +55,17 @@
     const done: string[] = [];
     const planned: string[] = [];
     const oob: string[] = [];
+    const feedNominal: string[] = [];
+    const feedModerate: string[] = [];
+    const feedSlow: string[] = [];
+    const pauseMarks: { x: number; y: number; idx: number }[] = [];
 
-    for (const seg of preview.segments) {
+    for (let i = 0; i < preview.segments.length; i += 1) {
+      const seg = preview.segments[i];
       const mx0 = ox + seg.x0;
       const my0 = oy + seg.y0;
       const mx1 = ox + seg.x1;
       const my1 = oy + seg.y1;
-      const cmd = `M${sx(mx0).toFixed(1)} ${sy(my0).toFixed(1)}L${sx(mx1).toFixed(1)} ${sy(my1).toFixed(1)}`;
       const isOut =
         mx0 < -0.01 ||
         mx0 > TABLE_X_MM + 0.01 ||
@@ -65,14 +76,32 @@
         my1 < -0.01 ||
         my1 > TABLE_Y_MM + 0.01;
 
+      if (seg.kind === 'pause') {
+        pauseMarks.push({ x: sx(mx0), y: sy(my0), idx: i });
+        continue;
+      }
+
+      const cmd = `M${sx(mx0).toFixed(1)} ${sy(my0).toFixed(1)}L${sx(mx1).toFixed(1)} ${sy(my1).toFixed(1)}`;
       if (isOut) {
         oob.push(cmd);
-      } else if (seg.is_rapid) {
+      } else if (seg.is_rapid || seg.kind === 'rapid') {
         rapids.push(cmd);
-      } else if (seg.event_index < doneIdx) {
-        done.push(cmd);
       } else {
-        planned.push(cmd);
+        if (seg.event_index < doneIdx) {
+          done.push(cmd);
+        } else {
+          planned.push(cmd);
+        }
+        const prog = seg.programmed_feed_mm_min;
+        const local = seg.planned_feed_mm_min;
+        if (prog && local && prog > 0) {
+          const ratio = local / prog;
+          if (ratio < 0.65) feedSlow.push(cmd);
+          else if (ratio < 0.94) feedModerate.push(cmd);
+          else feedNominal.push(cmd);
+        } else {
+          feedNominal.push(cmd);
+        }
       }
     }
 
@@ -81,9 +110,71 @@
       doneD: done.join(''),
       plannedD: planned.join(''),
       oobD: oob.join(''),
+      feedNominalD: feedNominal.join(''),
+      feedModerateD: feedModerate.join(''),
+      feedSlowD: feedSlow.join(''),
+      pauseMarks,
       hasOob: oob.length > 0,
     };
   });
+
+  const feedMapStale = $derived(
+    preview !== null &&
+      (preview.feed_map_profile_id !== mock.activeProfileId ||
+        preview.feed_map_profile_revision !== mock.activeProfileRevision ||
+        preview.feed_map_override_pct !== mock.feedOverridePct),
+  );
+
+  // Ralentissements significatifs ou pauses pour l'inspecteur lisible hors couleur (`R-033`).
+  const notableSegments = $derived.by<{ idx: number; seg: PreviewSegmentDto }[]>(() => {
+    if (!preview) return [];
+    const list: { idx: number; seg: PreviewSegmentDto }[] = [];
+    for (let i = 0; i < preview.segments.length; i += 1) {
+      const seg = preview.segments[i];
+      if (seg.kind === 'pause' || (seg.kind === 'cut' && seg.slowdown_cause !== 'none')) {
+        list.push({ idx: i, seg });
+      }
+      if (list.length >= 60) break;
+    }
+    if (list.length === 0) {
+      for (let i = 0; i < Math.min(preview.segments.length, 20); i += 1) {
+        list.push({ idx: i, seg: preview.segments[i] });
+      }
+    }
+    return list;
+  });
+
+  const activeInspected = $derived.by<{ idx: number; seg: PreviewSegmentDto } | null>(() => {
+    if (!preview || preview.segments.length === 0) return null;
+    if (selectedSegIndex !== null && preview.segments[selectedSegIndex]) {
+      return { idx: selectedSegIndex, seg: preview.segments[selectedSegIndex] };
+    }
+    return notableSegments[0] ?? { idx: 0, seg: preview.segments[0] };
+  });
+
+  const effectiveRpm = $derived.by<{ value: number | null; source: string }>(() => {
+    const manual = Number(customRpmInput.trim());
+    if (customRpmInput.trim() !== '' && Number.isFinite(manual) && manual > 0) {
+      return { value: manual, source: t('feedMap.rpmSourceOperator') };
+    }
+    if (preview?.spindle_rpm_programmed && preview.spindle_rpm_programmed > 0) {
+      return { value: preview.spindle_rpm_programmed, source: t('feedMap.rpmSourceProgrammed') };
+    }
+    return { value: null, source: t('feedMap.rpmSourceUnavailable') };
+  });
+
+  function computeChipLoad(seg: PreviewSegmentDto): number | null {
+    if (seg.kind !== 'cut' || !seg.planned_feed_mm_min || seg.planned_feed_mm_min <= 0) return null;
+    const rpm = effectiveRpm.value;
+    if (!rpm || !Number.isFinite(rpm) || rpm <= 0) return null;
+    if (!Number.isFinite(flutesInput) || flutesInput <= 0) return null;
+    return seg.planned_feed_mm_min / (rpm * flutesInput);
+  }
+
+  function applyContourMode(mode: 'legacy' | 'exact_stop' | 'blended') {
+    const tol = mode === 'blended' ? blendTolInput : undefined;
+    void mock.setContourConfig(mode, tol, preview?.arc_chord_tolerance_mm ?? 0.02);
+  }
 </script>
 
 <div class="canvas-wrap">
@@ -112,11 +203,30 @@
           3D
         </button>
       </div>
+      {#if preview}
+        <button
+          type="button"
+          class="fm-toggle"
+          class:on={showFeedMap}
+          aria-pressed={showFeedMap}
+          onclick={() => (showFeedMap = !showFeedMap)}
+        >
+          <Activity size={12} />
+          {t('feedMap.toggle')}
+        </button>
+      {/if}
     </div>
     <div class="legend">
-      <span class="leg"><i class="sw done"></i>{t('canvas.done')}</span>
-      <span class="leg"><i class="sw planned"></i>{t('canvas.planned')}</span>
-      <span class="leg"><i class="sw rapid"></i>{t('canvas.rapid')}</span>
+      {#if showFeedMap && viewMode === '2d'}
+        <span class="leg"><i class="sw fm-ok"></i>{t('feedMap.nominal')}</span>
+        <span class="leg"><i class="sw fm-mid"></i>{t('feedMap.moderate')}</span>
+        <span class="leg"><i class="sw fm-slow"></i>{t('feedMap.slow')}</span>
+        <span class="leg"><i class="sw rapid"></i>{t('canvas.rapid')}</span>
+      {:else}
+        <span class="leg"><i class="sw done"></i>{t('canvas.done')}</span>
+        <span class="leg"><i class="sw planned"></i>{t('canvas.planned')}</span>
+        <span class="leg"><i class="sw rapid"></i>{t('canvas.rapid')}</span>
+      {/if}
       <span class="leg"><i class="sw m0"></i>{t('canvas.machineZero')}</span>
       <span class="leg"><i class="sw w0"></i>{t('canvas.workZero')}</span>
     </div>
@@ -175,11 +285,42 @@
           {#if realPaths.rapidD}
             <path d={realPaths.rapidD} class="path-rapid" />
           {/if}
-          {#if realPaths.plannedD}
-            <path d={realPaths.plannedD} class="path-planned" />
-          {/if}
-          {#if realPaths.doneD}
-            <path d={realPaths.doneD} class="path-done" />
+          {#if showFeedMap}
+            {#if realPaths.feedNominalD}
+              <path d={realPaths.feedNominalD} class="path-fm-ok" />
+            {/if}
+            {#if realPaths.feedModerateD}
+              <path d={realPaths.feedModerateD} class="path-fm-mid" />
+            {/if}
+            {#if realPaths.feedSlowD}
+              <path d={realPaths.feedSlowD} class="path-fm-slow" />
+            {/if}
+            {#each realPaths.pauseMarks as pm (pm.idx)}
+              <circle cx={pm.x} cy={pm.y} r="4" class="pause-mark" />
+            {/each}
+            {#if activeInspected}
+              {@const a = activeInspected.seg}
+              <line
+                x1={sx(mock.originOffsetX + a.x0)}
+                y1={sy(mock.originOffsetY + a.y0)}
+                x2={sx(mock.originOffsetX + a.x1)}
+                y2={sy(mock.originOffsetY + a.y1)}
+                class="path-inspected"
+              />
+              <circle
+                cx={sx(mock.originOffsetX + a.x1)}
+                cy={sy(mock.originOffsetY + a.y1)}
+                r="5.5"
+                class="inspected-dot"
+              />
+            {/if}
+          {:else}
+            {#if realPaths.plannedD}
+              <path d={realPaths.plannedD} class="path-planned" />
+            {/if}
+            {#if realPaths.doneD}
+              <path d={realPaths.doneD} class="path-done" />
+            {/if}
           {/if}
           {#if realPaths.oobD}
             <path d={realPaths.oobD} class="path-oob" />
@@ -236,18 +377,383 @@
     </svg>
     {/if}
   </div>
+
+  {#if showFeedMap && preview}
+    {@const curSeg = activeInspected?.seg ?? null}
+    {@const chipLoad = curSeg ? computeChipLoad(curSeg) : null}
+    <div class="feed-inspector">
+      <div class="fi-top">
+        <div class="fi-meta">
+          <strong>{t('feedMap.title')}</strong>
+          <span class="tabular">
+            {preview.feed_map_profile_id} (rév. {preview.feed_map_profile_revision}) · {preview.feed_map_override_pct} %
+          </span>
+          {#if feedMapStale}
+            <span class="fi-stale">{t('feedMap.stale')}</span>
+          {/if}
+        </div>
+
+        <div class="fi-controls">
+          <div class="contour-bar">
+            <span class="fi-lbl">{t('contour.label')}</span>
+            <div class="view-toggle" role="radiogroup" aria-label={t('contour.label')}>
+              {#each [['legacy', t('contour.legacy')], ['exact_stop', t('contour.exactStop')], ['blended', t('contour.blended')]] as [m, lbl] (m)}
+                <button
+                  type="button"
+                  class="vt-btn"
+                  class:active={preview.contour_mode.mode === m}
+                  disabled={mock.situation === 'running' || mock.situation === 'paused'}
+                  onclick={() => applyContourMode(m as 'legacy' | 'exact_stop' | 'blended')}
+                >
+                  {lbl}
+                </button>
+              {/each}
+            </div>
+            {#if preview.contour_mode.mode === 'blended'}
+              <label class="mini-field">
+                <span>{t('contour.tolerance')}</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max="2"
+                  step="0.01"
+                  bind:value={blendTolInput}
+                  disabled={mock.situation === 'running' || mock.situation === 'paused'}
+                  onchange={() => applyContourMode('blended')}
+                />
+                <span>mm</span>
+              </label>
+            {/if}
+            <span class="dev-pill tabular">
+              {t('contour.announcedDeviation')} : ±{preview.max_announced_deviation_mm.toFixed(3)} mm
+            </span>
+          </div>
+
+          <div class="chipload-bar">
+            <label class="mini-field">
+              <span>{t('feedMap.flutes')}</span>
+              <input type="number" min="1" max="8" step="1" bind:value={flutesInput} />
+            </label>
+            <label class="mini-field">
+              <span>{t('feedMap.rpm')}</span>
+              <input
+                type="number"
+                min="0"
+                max="30000"
+                step="500"
+                placeholder={preview.spindle_rpm_programmed ? String(preview.spindle_rpm_programmed) : 'tr/min'}
+                bind:value={customRpmInput}
+              />
+            </label>
+            <span class="rpm-src">{effectiveRpm.source}</span>
+          </div>
+        </div>
+      </div>
+
+      {#if preview.contour_warnings.length > 0}
+        <div class="fi-warn" role="alert">
+          <AlertTriangle size={12} />
+          <span>{preview.contour_warnings.join(' · ')}</span>
+        </div>
+      {/if}
+
+      <div class="fi-body">
+        {#if curSeg}
+          <div class="fi-detail tabular">
+            <span class="dchip">
+              {t('feedMap.linePrefix')}{curSeg.source_line} · {t('feedMap.eventPrefix')}{curSeg.event_index + 1} · {t(`feedMap.kinds.${curSeg.kind}`)}
+            </span>
+            <span>
+              {t('feedMap.programmed')} :
+              <strong>
+                {curSeg.programmed_feed_mm_min !== null
+                  ? `${Math.round(curSeg.programmed_feed_mm_min)} mm/min`
+                  : t('feedMap.unavailable')}
+              </strong>
+            </span>
+            <span>
+              {t('feedMap.planned')} :
+              <strong>
+                {curSeg.planned_feed_mm_min !== null
+                  ? `${Math.round(curSeg.planned_feed_mm_min)} mm/min`
+                  : t('feedMap.unavailable')}
+              </strong>
+            </span>
+            <span class="dcause">{t(`feedMap.causes.${curSeg.slowdown_cause}`)}</span>
+            {#if curSeg.kind === 'cut'}
+              <span>
+                {t('feedMap.chipLoad')} :
+                <strong>
+                  {chipLoad !== null ? `${chipLoad.toFixed(3)} mm/dent` : t('feedMap.unavailable')}
+                </strong>
+              </span>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="fi-list" role="listbox" aria-label={t('feedMap.slowdownsTitle')}>
+          {#if notableSegments.length === 0}
+            <span class="fi-empty">{t('feedMap.noSlowdowns')}</span>
+          {:else}
+            {#each notableSegments as item (item.idx)}
+              <button
+                type="button"
+                class="fi-row tabular"
+                class:sel={activeInspected?.idx === item.idx}
+                onclick={() => (selectedSegIndex = item.idx)}
+              >
+                <span>{t('feedMap.linePrefix')}{item.seg.source_line}</span>
+                <span>{t(`feedMap.kinds.${item.seg.kind}`)}</span>
+                <span>
+                  {item.seg.planned_feed_mm_min !== null
+                    ? `${Math.round(item.seg.planned_feed_mm_min)} mm/min`
+                    : '—'}
+                </span>
+                <span class="rcause">{t(`feedMap.causes.${item.seg.slowdown_cause}`)}</span>
+              </button>
+            {/each}
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
   .canvas-wrap {
-    display: grid;
-    grid-template-rows: auto 1fr;
+    display: flex;
+    flex-direction: column;
     min-height: 0;
     height: 100%;
     background: var(--canvas-bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     overflow: hidden;
+  }
+
+  .fm-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .fm-toggle.on {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+    color: var(--accent-text);
+  }
+
+  .sw.fm-ok { background: var(--success); }
+  .sw.fm-mid { background: var(--warning); }
+  .sw.fm-slow { background: var(--danger); }
+
+  .path-fm-ok {
+    fill: none;
+    stroke: var(--success);
+    stroke-width: 2.3;
+    stroke-linecap: round;
+  }
+
+  .path-fm-mid {
+    fill: none;
+    stroke: var(--warning);
+    stroke-width: 2.6;
+    stroke-linecap: round;
+  }
+
+  .path-fm-slow {
+    fill: none;
+    stroke: var(--danger);
+    stroke-width: 2.9;
+    stroke-linecap: round;
+  }
+
+  .pause-mark {
+    fill: var(--warning);
+    stroke: var(--bg-panel);
+    stroke-width: 1.4;
+  }
+
+  .path-inspected {
+    stroke: var(--accent);
+    stroke-width: 4.5;
+    stroke-linecap: round;
+  }
+
+  .inspected-dot {
+    fill: var(--accent);
+    stroke: var(--on-accent);
+    stroke-width: 1.5;
+  }
+
+  .feed-inspector {
+    flex: none;
+    display: grid;
+    gap: 6px;
+    padding: 7px var(--s3);
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-xs);
+  }
+
+  .fi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+    flex-wrap: wrap;
+  }
+
+  .fi-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    color: var(--text-secondary);
+  }
+
+  .fi-meta strong { color: var(--text-primary); }
+
+  .fi-stale {
+    padding: 1px 6px;
+    border-radius: var(--radius);
+    background: var(--warning-tint);
+    border: 1px solid var(--warning-border);
+    color: var(--warning);
+    font-weight: 600;
+  }
+
+  .fi-controls {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    flex-wrap: wrap;
+  }
+
+  .contour-bar,
+  .chipload-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .fi-lbl {
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .mini-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-secondary);
+  }
+
+  .mini-field input {
+    width: 62px;
+    height: 22px;
+    padding: 0 5px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-size: var(--fs-xs);
+    text-align: right;
+  }
+
+  .dev-pill,
+  .rpm-src {
+    color: var(--text-muted);
+  }
+
+  .fi-warn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 7px;
+    border-radius: var(--radius);
+    background: var(--danger-tint);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .fi-body {
+    display: grid;
+    gap: 5px;
+  }
+
+  .fi-detail {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 5px 8px;
+    border-radius: var(--radius);
+    background: var(--bg-workspace);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  .fi-detail strong { color: var(--text-primary); }
+
+  .dchip {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .dcause {
+    padding: 1px 6px;
+    border-radius: var(--radius);
+    background: var(--warning-tint);
+    border: 1px solid var(--warning-border);
+    color: var(--warning);
+    font-weight: 600;
+  }
+
+  .fi-list {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .fi-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 7px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .fi-row.sel {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+    color: var(--text-primary);
+  }
+
+  .rcause {
+    color: var(--warning);
+    font-weight: 500;
+  }
+
+  .fi-empty {
+    color: var(--text-muted);
   }
 
   .canvas-head {
@@ -347,6 +853,7 @@
   }
 
   .stage {
+    flex: 1;
     display: grid;
     place-items: center;
     min-height: 0;

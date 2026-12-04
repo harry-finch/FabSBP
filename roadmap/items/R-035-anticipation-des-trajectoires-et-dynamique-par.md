@@ -2,9 +2,9 @@
 id: R-035
 titre: "Anticipation des trajectoires et dynamique par axe"
 resume: "Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible."
-statut: specifiee
+statut: a-tester
 cree: 2026-12-03
-maj: 2026-12-03
+maj: 2026-12-04
 livree:
 ---
 ## But

@@ -10,13 +10,13 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 
 ## Restant à faire
 
-1. **[R-032 Cercles OpenSBP complets dans le flux V2xx](roadmap/items/R-032-cercles-opensbp-complets-dans-le-flux-v2xx.md)** · Spécifiée · jalon M16
+1. **[R-032 Cercles OpenSBP complets dans le flux V2xx](roadmap/items/R-032-cercles-opensbp-complets-dans-le-flux-v2xx.md)** · À tester · jalon M16
    Vérifier hors ligne le parcours réellement encodé pour un cercle CG complet, deux demi-arcs et un cercle en cordes avant de retenir le témoin de première coupe.
-2. **[R-033 Carte des avances prévues et avance par dent](roadmap/items/R-033-carte-des-avances-prevues-et-avance-par-dent.md)** · Spécifiée
+2. **[R-033 Carte des avances prévues et avance par dent](roadmap/items/R-033-carte-des-avances-prevues-et-avance-par-dent.md)** · À tester
    Repérer avant la coupe où le plan V2xx ralentit et pourquoi. Calculer l’avance par dent indicative lorsque le régime et le nombre de dents sont renseignés.
-3. **[R-034 Tolérance de contour et fidélité des angles](roadmap/items/R-034-tolerance-de-contour-et-fidelite-des-angles.md)** · Spécifiée
+3. **[R-034 Tolérance de contour et fidélité des angles](roadmap/items/R-034-tolerance-de-contour-et-fidelite-des-angles.md)** · À tester
    Exprimer en millimètres l’écart géométrique autorisé. Vérifier séparément la discrétisation des arcs et les raccordements entre segments.
-4. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · Spécifiée
+4. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · À tester
    Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible.
 5. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
    Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
@@ -36,6 +36,13 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
 13. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
    Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
+
+## Actions à faire
+
+- [ ] [A-028](roadmap/actions/A-028-relire-le-trace-decode-du-cercle-r-032-pour-la.md) Relire le tracé décodé du cercle R-032 pour la préparation M16 (tester, R-032)
+- [ ] [A-029](roadmap/actions/A-029-tester-la-carte-des-avances-prevues-et-l-avance.md) Tester la carte des avances prévues et l’avance par dent (R-033) (tester, R-033)
+- [ ] [A-030](roadmap/actions/A-030-examiner-les-modes-de-contour-et-l-ecart-annonce.md) Examiner les modes de contour et l’écart annoncé dans l’aperçu (R-034) (tester, R-034)
+- [ ] [A-031](roadmap/actions/A-031-verifier-le-profil-dynamique-par-axe-et-le.md) Vérifier le profil dynamique par axe et le comparateur look-ahead hors ligne (R-035) (tester, R-035)
 
 ## Livré
 

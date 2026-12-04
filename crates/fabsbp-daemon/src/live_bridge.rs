@@ -88,6 +88,8 @@ impl LiveJournalState {
             profile_id: profile.id.clone(),
             profile_revision: profile.revision,
             profile_sha256: Some(fabsbp_profile::profile_sha256(profile)),
+            contour_mode: Some("legacy".to_owned()),
+            contour_tolerance_um: None,
             authority_at_start: authority,
         };
         let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())

@@ -53,6 +53,7 @@ fn track_placeholder_u8(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_capabilities(profile: &MachineProfile, report: &mut ProfileValidationReport) {
     check_positive_f64(
         &profile.capabilities.envelope_mm.x_max_mm,
@@ -89,6 +90,65 @@ fn validate_capabilities(profile: &MachineProfile, report: &mut ProfileValidatio
         "capabilities.motion_limits.max_jog_z",
         report,
     );
+    let optional_kinematics = [
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_feed_x_mm_min
+                .as_ref(),
+            "capabilities.motion_limits.max_feed_x_mm_min",
+        ),
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_feed_y_mm_min
+                .as_ref(),
+            "capabilities.motion_limits.max_feed_y_mm_min",
+        ),
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_feed_z_mm_min
+                .as_ref(),
+            "capabilities.motion_limits.max_feed_z_mm_min",
+        ),
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_accel_x_mm_s2
+                .as_ref(),
+            "capabilities.motion_limits.max_accel_x_mm_s2",
+        ),
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_accel_y_mm_s2
+                .as_ref(),
+            "capabilities.motion_limits.max_accel_y_mm_s2",
+        ),
+        (
+            profile
+                .capabilities
+                .motion_limits
+                .max_accel_z_mm_s2
+                .as_ref(),
+            "capabilities.motion_limits.max_accel_z_mm_s2",
+        ),
+        (
+            profile.capabilities.motion_limits.max_jerk_mm_s3.as_ref(),
+            "capabilities.motion_limits.max_jerk_mm_s3",
+        ),
+    ];
+    for (maybe_val, field) in optional_kinematics {
+        if let Some(val) = maybe_val {
+            check_positive_f64(val, field, report);
+        }
+    }
 
     let spindle = &profile.capabilities.spindle;
     if spindle.min_rpm.is_placeholder() {
