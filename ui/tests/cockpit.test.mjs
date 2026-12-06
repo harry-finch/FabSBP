@@ -449,3 +449,46 @@ test('M14 recovery blocks bypass on identity refusal and requires physical trust
     mock.selectScenario('empty');
   }
 });
+
+test('R-029 saved XY origin presets require XY homing and never alter Z0 trust', async () => {
+  mock.selectScenario('setup');
+  try {
+    mock.originOffsetX = 140;
+    mock.originOffsetY = 260;
+    mock.xyHomed = false;
+    await mock.saveWorkOriginPreset('Gabarit test');
+    assert.equal(mock.workOriginPresets.length, 0);
+
+    mock.xyHomed = true;
+    await mock.saveWorkOriginPreset('Gabarit test');
+    assert.equal(mock.workOriginPresets.length, 1);
+    const id = mock.workOriginPresets[0].id;
+
+    // Simulate unhomed restart with untrusted X0/Y0/Z0.
+    mock.xyHomed = false;
+    mock.xOriginTrusted = false;
+    mock.yOriginTrusted = false;
+    mock.zRefTrusted = false;
+    mock.originOffsetX = 0;
+    mock.originOffsetY = 0;
+
+    await mock.applyWorkOriginPreset(id);
+    assert.equal(mock.xOriginTrusted, false);
+    assert.equal(mock.originOffsetX, 0);
+
+    // Home XY -> restore XY succeeds, while Z0 remains strictly untrusted.
+    mock.xyHomed = true;
+    await mock.applyWorkOriginPreset(id);
+    assert.equal(mock.xOriginTrusted, true);
+    assert.equal(mock.yOriginTrusted, true);
+    assert.equal(mock.originOffsetX, 140);
+    assert.equal(mock.originOffsetY, 260);
+    assert.equal(mock.zRefTrusted, false);
+
+    await mock.deleteWorkOriginPreset(id);
+    assert.equal(mock.workOriginPresets.length, 0);
+  } finally {
+    mock.workOriginPresets = [];
+    mock.selectScenario('empty');
+  }
+});

@@ -9,6 +9,7 @@ pub mod preflight;
 pub mod preview;
 pub mod profile_store;
 pub mod sim_bridge;
+pub mod work_origins;
 pub mod workflow;
 
 use crate::engine::EngineTelemetry;
@@ -22,6 +23,7 @@ use crate::profile_store::{
     SaveProfileOutcome,
 };
 use crate::sim_bridge::SimSession;
+use crate::work_origins::{default_work_origins_path, WorkOriginPreset, WorkOriginStore};
 use crate::workflow::{WorkflowSequenceKind, WorkflowSnapshotDto};
 use fabsbp_core::{
     ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
@@ -109,6 +111,9 @@ pub struct DaemonSnapshot {
     /// File name of the inspected interrupted durable journal, when present (`M14`).
     #[serde(default)]
     pub recovery_journal_file: Option<String>,
+    /// Saved absolute-machine XY work origin presets (`R-029`).
+    #[serde(default)]
+    pub work_origin_presets: Vec<WorkOriginPreset>,
 }
 
 /// Versioned request envelope sent by CLI or UI clients over local IPC.
@@ -237,6 +242,22 @@ pub enum DaemonRequest {
     LiveStartGuidedRecovery {
         operator_checks_confirmed: bool,
     },
+    /// Saves the current trusted absolute-machine XY work origin as a named/per-file preset (`R-029`).
+    SaveWorkOriginPreset {
+        name: String,
+        #[serde(default)]
+        source_file: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Explicitly restores a saved XY work-origin preset (requires XY homed; never alters Z0, `R-029`).
+    ApplyWorkOriginPreset {
+        id: String,
+    },
+    /// Deletes a saved XY work-origin preset by ID (`R-029`).
+    DeleteWorkOriginPreset {
+        id: String,
+    },
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -305,6 +326,8 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     interrupted_recovery: Option<InterruptedJournalAssessment>,
     /// Journals explicitly dismissed by the operator during this daemon session.
     dismissed_recovery_journals: Vec<PathBuf>,
+    /// Durable store of named / per-file XY work-origin presets (`R-029`).
+    work_origins: WorkOriginStore,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -337,6 +360,7 @@ impl MachineDaemon<OfflineNullTransport> {
             profile_placeholder_cache: Mutex::new(None),
             interrupted_recovery: None,
             dismissed_recovery_journals: Vec::new(),
+            work_origins: WorkOriginStore::open(default_work_origins_path()),
         }
     }
 }
@@ -358,12 +382,18 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             profile_placeholder_cache: Mutex::new(None),
             interrupted_recovery: None,
             dismissed_recovery_journals: Vec::new(),
+            work_origins: WorkOriginStore::open(default_work_origins_path()),
         }
     }
 
     /// Overrides the journals directory used by offline simulation & `M14` recovery inspection (for isolated tests).
     pub fn set_journals_dir(&mut self, dir: PathBuf) {
         self.sim.journals_dir = dir;
+    }
+
+    /// Overrides the durable work-origin presets file path (for isolated tests).
+    pub fn set_work_origins_path(&mut self, path: PathBuf) {
+        self.work_origins = WorkOriginStore::open(path);
     }
 
     /// Re-evaluates the latest interrupted durable journal against the currently loaded plan,
@@ -549,6 +579,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             recovery_plan: self.sim.last_recovery_plan.clone(),
             recovery_refusal_reason: None,
             recovery_journal_file: None,
+            work_origin_presets: self.work_origins.presets().to_vec(),
         };
         if let Some(ref live) = self.live {
             live.overlay_snapshot(
@@ -738,6 +769,113 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 self.interrupted_recovery = None;
                 self.sim.last_recovery_plan = None;
                 self.refresh_interrupted_recovery();
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::SaveWorkOriginPreset {
+                name,
+                source_file,
+                note,
+            } => {
+                let profile = self.sim.engine.profile();
+                let env = &profile.capabilities.envelope_mm;
+                let (ms, ox, oy) = if let Some(ref live) = self.live {
+                    let (x, y) = live.current_work_origin_xy();
+                    (live.current_machine_state(), x, y)
+                } else {
+                    let tel = self.sim.telemetry();
+                    (
+                        tel.machine_state,
+                        tel.work_origin_machine_mm.x,
+                        tel.work_origin_machine_mm.y,
+                    )
+                };
+                if ms.homed_axes.get(&fabsbp_core::Axis::X)
+                    != Some(&fabsbp_core::TrustLevel::Trusted)
+                    || ms.homed_axes.get(&fabsbp_core::Axis::Y)
+                        != Some(&fabsbp_core::TrustLevel::Trusted)
+                {
+                    return Err(DaemonError::Ipc(
+                        "mémorisation refusée : référencement absolu XY (IN2/IN3) requis avant d'enregistrer un repère"
+                            .to_owned(),
+                    ));
+                }
+                if ms.x_work_origin_trust != fabsbp_core::TrustLevel::Trusted
+                    || ms.y_work_origin_trust != fabsbp_core::TrustLevel::Trusted
+                {
+                    return Err(DaemonError::Ipc(
+                        "mémorisation refusée : posez d'abord X0 et Y0 avant d'enregistrer le repère"
+                            .to_owned(),
+                    ));
+                }
+                if ox < -0.5
+                    || ox > env.x_max_mm.value() + 0.5
+                    || oy < -0.5
+                    || oy > env.y_max_mm.value() + 0.5
+                {
+                    return Err(DaemonError::Ipc(format!(
+                        "mémorisation refusée : origine ({ox:.2}, {oy:.2}) hors enveloppe plateau"
+                    )));
+                }
+                let effective_source = source_file
+                    .clone()
+                    .or_else(|| self.sim.engine.plan().map(|p| p.source_file.clone()));
+                self.work_origins.upsert(
+                    name,
+                    effective_source,
+                    ox,
+                    oy,
+                    ms.z_reference_surface,
+                    note.clone(),
+                )?;
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::ApplyWorkOriginPreset { id } => {
+                if self.has_active_job() {
+                    return Err(DaemonError::Ipc(
+                        "impossible de restaurer un repère XY pendant qu'un job est actif ou en pause"
+                            .to_owned(),
+                    ));
+                }
+                let preset = self.work_origins.get(id).cloned().ok_or_else(|| {
+                    DaemonError::Ipc(format!("repère d'origine XY introuvable : {id}"))
+                })?;
+                let env = &self.sim.engine.profile().capabilities.envelope_mm;
+                if preset.machine_x_mm < -0.5
+                    || preset.machine_x_mm > env.x_max_mm.value() + 0.5
+                    || preset.machine_y_mm < -0.5
+                    || preset.machine_y_mm > env.y_max_mm.value() + 0.5
+                {
+                    return Err(DaemonError::Ipc(format!(
+                        "restauration refusée : repère « {} » ({:.2}, {:.2}) hors enveloppe du profil actif",
+                        preset.name, preset.machine_x_mm, preset.machine_y_mm
+                    )));
+                }
+                let ms = if let Some(ref live) = self.live {
+                    live.current_machine_state()
+                } else {
+                    self.sim.telemetry().machine_state
+                };
+                if ms.homed_axes.get(&fabsbp_core::Axis::X)
+                    != Some(&fabsbp_core::TrustLevel::Trusted)
+                    || ms.homed_axes.get(&fabsbp_core::Axis::Y)
+                        != Some(&fabsbp_core::TrustLevel::Trusted)
+                {
+                    return Err(DaemonError::Ipc(
+                        "restauration refusée : référencement absolu XY (IN2/IN3) requis avant de restaurer une origine mémorisée"
+                            .to_owned(),
+                    ));
+                }
+                // Strictly restores XY work origin ONLY — NEVER modifies or trusts Z0 (`R-029`).
+                if let Some(ref mut live) = self.live {
+                    live.set_work_origin_xy(preset.machine_x_mm, preset.machine_y_mm);
+                } else {
+                    self.sim
+                        .set_work_origin(preset.machine_x_mm, preset.machine_y_mm);
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::DeleteWorkOriginPreset { id } => {
+                let _ = self.work_origins.delete(id)?;
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::ListProfiles

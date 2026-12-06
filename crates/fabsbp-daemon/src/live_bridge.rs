@@ -1003,6 +1003,12 @@ impl LiveManualBridge {
             .map_or_else(|_| default_journal_dir(), |g| g.journals_dir.clone())
     }
 
+    /// Returns the currently stored XY work origin in absolute machine coordinates (`mm`).
+    #[must_use]
+    pub const fn current_work_origin_xy(&self) -> (f64, f64) {
+        (self.work_origin_machine_mm.x, self.work_origin_machine_mm.y)
+    }
+
     /// Returns the live reconciled physical `MachineState` snapshot used for recovery planning (`M14`).
     #[must_use]
     pub fn current_machine_state(&self) -> MachineState {

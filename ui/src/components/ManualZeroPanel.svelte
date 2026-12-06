@@ -2,7 +2,8 @@
   // Panneau compact des origines : référencement XY (IN2/IN3), pose séparée X0/Y0,
   // choix de surface Z0 (Dessus du brut vs Plateau / martyr), Z0 manuel / Palper Z
   // et position changement d'outil. L'état détaillé des capteurs est en mode Expert (panneau droit).
-  import { AlertTriangle, BookOpen, Crosshair, Home, Target, Wrench } from '@lucide/svelte';
+  import { AlertTriangle, BookOpen, Bookmark, Crosshair, Home, Navigation, Target, Trash2, Wrench } from '@lucide/svelte';
+  import Disclosure from './Disclosure.svelte';
   import { mock, type ZSurface } from '../lib/mockMachine.svelte';
   import { panelPrefs } from '../lib/panelPrefs.svelte';
   import { t } from '../lib/i18n.svelte';
@@ -19,6 +20,19 @@
   const homeDisabled = $derived(
     disabled || (mock.liveMode && (mock.in2XProx || mock.in3YProx || mock.in4Stop)),
   );
+  let presetName = $state('');
+  const canSavePreset = $derived(
+    !disabled && mock.xyHomed && mock.xOriginTrusted && mock.yOriginTrusted,
+  );
+  const canApplyPreset = $derived(
+    !disabled && mock.situation !== 'paused' && mock.xyHomed,
+  );
+
+  async function saveCurrentPreset() {
+    const label = presetName.trim() || mock.loadedJob?.name || 'Gabarit atelier';
+    await mock.saveWorkOriginPreset(label);
+    presetName = '';
+  }
   $effect(() => {
     void panelPrefs.highlightNonce;
     const target = panelPrefs.highlightTarget;
@@ -83,6 +97,85 @@
       <Crosshair size={13} />{t('zero.setY0')}
     </button>
   </div>
+
+  <!-- Repères XY mémorisés (R-029 : restauration explicite après XY Home, sans jamais toucher Z0) -->
+  <Disclosure
+    id="work-origin-presets"
+    label={`Repères XY mémorisés (${mock.workOriginPresets.length})`}
+  >
+    <div class="preset-save-row">
+      <input
+        class="preset-input"
+        type="text"
+        placeholder={mock.loadedJob?.name ?? 'Nom du gabarit / butée'}
+        bind:value={presetName}
+        disabled={!canSavePreset}
+      />
+      <button
+        class="btn sm"
+        type="button"
+        disabled={!canSavePreset}
+        onclick={() => void saveCurrentPreset()}
+        use:tip={canSavePreset
+          ? 'Mémoriser X0/Y0 actuel en coordonnées machine absolues (Z0 non enregistré)'
+          : 'Référencement XY (IN2/IN3) et X0/Y0 requis avant de mémoriser'}
+      >
+        <Bookmark size={12} />Mémoriser
+      </button>
+    </div>
+
+    {#if mock.workOriginPresets.length > 0}
+      <div class="preset-list">
+        {#each mock.workOriginPresets as preset (preset.id)}
+          {@const matchesFile =
+            mock.loadedJob !== null && preset.source_file === mock.loadedJob.name}
+          <div class="preset-item" class:matches={matchesFile}>
+            <div class="preset-meta">
+              <strong>{preset.name}</strong>
+              <span class="tabular">
+                X {preset.machine_x_mm.toFixed(1)} · Y {preset.machine_y_mm.toFixed(1)} mm
+              </span>
+            </div>
+            <div class="preset-actions">
+              <button
+                class="btn sm"
+                type="button"
+                disabled={!canApplyPreset}
+                onclick={() => void mock.applyWorkOriginPreset(preset.id)}
+                use:tip={canApplyPreset
+                  ? 'Restaurer uniquement X0/Y0 (Z0 reste inchangé et à poser)'
+                  : 'Effectuez d’abord le référencement XY (IN2/IN3)'}
+              >
+                Restaurer XY
+              </button>
+              <button
+                class="btn quiet icon"
+                type="button"
+                disabled={disabled || !mock.xOriginTrusted || !mock.yOriginTrusted}
+                onclick={() =>
+                  mock.goToCoordinates('work', 0, 0, mock.loadedJob?.safeZMm ?? 25, true)}
+                use:tip={'Vérifier (0, 0) travail en SafeZ'}
+                aria-label={'Vérifier (0, 0) en SafeZ'}
+              >
+                <Navigation size={12} />
+              </button>
+              <button
+                class="btn quiet icon"
+                type="button"
+                onclick={() => void mock.deleteWorkOriginPreset(preset.id)}
+                use:tip={'Supprimer ce repère'}
+                aria-label={'Supprimer ce repère'}
+              >
+                <Trash2 size={12} />
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class="preset-empty">Aucun repère XY mémorisé. Z0 reste toujours posé séparément.</p>
+    {/if}
+  </Disclosure>
 
   <!-- 2. Référence Z0 : choix surface Brut / Plateau + Z0 manuel / Palper Z -->
   <div
@@ -180,6 +273,70 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
+  }
+
+  .preset-save-row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+  }
+
+  .preset-input {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-size: var(--fs-xs);
+  }
+
+  .preset-list {
+    display: grid;
+    gap: 5px;
+  }
+
+  .preset-item {
+    display: grid;
+    gap: 4px;
+    padding: 6px 7px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    font-size: var(--fs-xs);
+  }
+
+  .preset-item.matches {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+  }
+
+  .preset-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    align-items: baseline;
+  }
+
+  .preset-meta strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .preset-actions {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+
+  .preset-empty {
+    margin: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
   }
 
   .foot-row {

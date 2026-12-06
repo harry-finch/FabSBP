@@ -15,6 +15,7 @@ import {
   type JobPreviewDto,
   type RecoveryPlanDto,
   type RuntimeEtaSnapshotDto,
+  type WorkOriginPresetDto,
 } from './daemonClient.svelte';
 import type {
   JobSetupOverrideDto,
@@ -172,6 +173,7 @@ class MockMachine {
   recoveryPlan = $state.raw<RecoveryPlanDto | null>(null);
   recoveryRefusalReason = $state<string | null>(null);
   recoveryJournalFile = $state<string | null>(null);
+  workOriginPresets = $state<WorkOriginPresetDto[]>([]);
   etaSnapshot = $state.raw<RuntimeEtaSnapshotDto | null>(null);
   blocksBuffered = $state(0);
   blocksConfirmed = $state(0);
@@ -880,6 +882,9 @@ class MockMachine {
     this.recoveryPlan = snap.recovery_plan;
     this.recoveryRefusalReason = snap.recovery_refusal_reason ?? null;
     this.recoveryJournalFile = snap.recovery_journal_file ?? null;
+    if (snap.work_origin_presets) {
+      this.workOriginPresets = snap.work_origin_presets;
+    }
 
     if (preview) {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
@@ -1487,6 +1492,90 @@ class MockMachine {
         surface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
       ui.toast(t('zero.z0ManualToast', { surface: surfaceLabel }));
     }
+  }
+
+  async saveWorkOriginPreset(name: string, note?: string) {
+    const clean = name.trim();
+    if (!clean) {
+      ui.toast('Saisissez un nom de repère XY avant d’enregistrer.');
+      return;
+    }
+    if (!this.xyHomed || !this.xOriginTrusted || !this.yOriginTrusted) {
+      ui.toast('Référencement XY (IN2/IN3) et X0/Y0 requis avant de mémoriser un repère.');
+      return;
+    }
+    const sourceFile = this.loadedJob?.name ?? null;
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({
+          kind: 'save_work_origin_preset',
+          name: clean,
+          source_file: sourceFile,
+          note: note?.trim() || null,
+        });
+        ui.toast(`Repère XY « ${clean} » mémorisé (X=${this.originOffsetX.toFixed(1)}, Y=${this.originOffsetY.toFixed(1)} mm).`);
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    const id = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'repere-xy';
+    const preset: WorkOriginPresetDto = {
+      id,
+      name: clean,
+      source_file: sourceFile,
+      machine_x_mm: this.originOffsetX,
+      machine_y_mm: this.originOffsetY,
+      preferred_z_surface: this.zRefTrusted ? this.establishedZSurface : null,
+      saved_at_epoch_ms: Date.now(),
+      note: note?.trim() || null,
+    };
+    this.workOriginPresets = [preset, ...this.workOriginPresets.filter((p) => p.id !== id)];
+    ui.toast(`Repère XY « ${clean} » mémorisé (X=${preset.machine_x_mm.toFixed(1)}, Y=${preset.machine_y_mm.toFixed(1)} mm).`);
+  }
+
+  async applyWorkOriginPreset(id: string) {
+    if (this.situation === 'running' || this.situation === 'paused') {
+      ui.toast('Restauration de repère interdite pendant un job actif ou en pause.');
+      return;
+    }
+    if (!this.xyHomed) {
+      ui.toast('Référencement absolu XY (IN2/IN3) requis avant de restaurer un repère mémorisé.');
+      return;
+    }
+    const preset = this.workOriginPresets.find((p) => p.id === id);
+    if (!preset) return;
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({ kind: 'apply_work_origin_preset', id });
+        ui.toast(`Origine XY « ${preset.name} » restaurée (Z0 inchangé).`);
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    const curMachineX = this.machineX;
+    const curMachineY = this.machineY;
+    this.originOffsetX = preset.machine_x_mm;
+    this.originOffsetY = preset.machine_y_mm;
+    this.workX = curMachineX - this.originOffsetX;
+    this.workY = curMachineY - this.originOffsetY;
+    this.xOriginTrusted = true;
+    this.yOriginTrusted = true;
+    // Strictly never alters Z0 (`R-029`).
+    ui.toast(`Origine XY « ${preset.name} » restaurée (Z0 inchangé).`);
+  }
+
+  async deleteWorkOriginPreset(id: string) {
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({ kind: 'delete_work_origin_preset', id });
+      } catch (err) {
+        ui.toast(String(err));
+      }
+      return;
+    }
+    this.workOriginPresets = this.workOriginPresets.filter((p) => p.id !== id);
   }
 
   setZSurface(surface: ZSurface) {

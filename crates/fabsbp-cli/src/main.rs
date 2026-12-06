@@ -18,10 +18,11 @@ use fabsbp_protocol::live_non_motion::{
     run_spindle_non_motion_rpm_test, run_v2xx_non_motion_test, V2xxNonMotionConfig,
 };
 use fabsbp_protocol::live_readonly::{
-    list_shopbot_usb_devices, probe_spindle_read_only, probe_v2xx_read_only,
-    V2xxReadOnlyProbeConfig,
+    list_shopbot_usb_devices, probe_spindle_read_only, probe_spindle_scan_registers,
+    probe_v2xx_read_only, V2xxReadOnlyProbeConfig,
 };
 use fabsbp_protocol::pcap::replay_capture_file;
+use fabsbp_protocol::spindle_modbus::{ModbusReadOutcome, CANDIDATE_VFD_MONITOR_REGISTERS};
 use fabsbp_sbp::{compile_sbp, estimate_plan_timeline, format_duration_hms, TimingAssumptions};
 use tracing_subscriber::EnvFilter;
 
@@ -135,6 +136,18 @@ enum ProbeCommand {
         /// Interroge aussi `SpindleControl` (Modbus RTU `FC 0x03`, reg `0x0023`) si relié au Mac.
         #[arg(long)]
         include_spindle: bool,
+        /// Sortie structurée au format JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scanne en lecture seule (`LEVEL 2`, `FC 0x03` uniquement) les registres de télémétrie Modbus du variateur VFD (`COM7`, phase 0 `M15`).
+    SpindleScan {
+        /// Déverrouille explicitement l'autorité `LEVEL 2 — READ-ONLY LIVE` (clé broche OFF, zéro écriture).
+        #[arg(long)]
+        live_read_only: bool,
+        /// Plage hexadécimale optionnelle `START..=END` (ex. `0x0020..=0x002F`) ; sinon utilise la liste candidate VFD.
+        #[arg(long)]
+        range: Option<String>,
         /// Sortie structurée au format JSON.
         #[arg(long)]
         json: bool,
@@ -843,6 +856,104 @@ fn print_constrained_motion_report(
     }
 }
 
+fn parse_register_range(spec: &str) -> Result<Vec<u16>, String> {
+    let parse_u16 = |s: &str| -> Result<u16, String> {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u16::from_str_radix(hex, 16)
+                .map_err(|e| format!("registre hex invalide '{trimmed}': {e}"))
+        } else {
+            trimmed
+                .parse::<u16>()
+                .map_err(|e| format!("registre invalide '{trimmed}': {e}"))
+        }
+    };
+    let (start_s, end_s) = spec
+        .split_once("..=")
+        .or_else(|| spec.split_once(".."))
+        .ok_or_else(|| format!("format de plage attendu START..=END (reçu '{spec}')"))?;
+    let start = parse_u16(start_s)?;
+    let end = parse_u16(end_s)?;
+    if end < start {
+        return Err(format!("plage inversée : 0x{start:04X} > 0x{end:04X}"));
+    }
+    if usize::from(end - start) >= 64 {
+        return Err("plage limitée à 64 registres maximum par balayage lecture seule".to_owned());
+    }
+    Ok((start..=end).collect())
+}
+
+fn run_probe_spindle_scan(live_read_only: bool, range: Option<&str>, json: bool) -> ExitCode {
+    let authority = if live_read_only {
+        HardwareAuthorityLevel::Level2ReadOnlyLive
+    } else {
+        HardwareAuthorityLevel::Level0OfflineOnly
+    };
+    let registers = match range {
+        Some(spec) => match parse_register_range(spec) {
+            Ok(regs) => regs,
+            Err(err) => {
+                eprintln!("Plage invalide : {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => CANDIDATE_VFD_MONITOR_REGISTERS.to_vec(),
+    };
+    match probe_spindle_scan_registers(authority, &registers) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("spindle scan JSON")
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "Balayage Modbus RTU lecture seule (LEVEL 2, FC 0x03) — {} (esclave 0x{:02X})",
+                report
+                    .device
+                    .serial_number
+                    .as_deref()
+                    .unwrap_or("<inconnu>"),
+                report.slave_address
+            );
+            for entry in &report.entries {
+                match (&entry.outcome, &entry.error) {
+                    (Some(ModbusReadOutcome::Value(val)), _) => {
+                        println!(
+                            "  reg 0x{:04X} : VALEUR = {:5} (0x{:04X})",
+                            entry.register, val, val
+                        );
+                    }
+                    (Some(ModbusReadOutcome::Exception(code)), _) => {
+                        println!(
+                            "  reg 0x{:04X} : exception Modbus 0x{:02X} (non supporté)",
+                            entry.register, code
+                        );
+                    }
+                    (None, Some(err)) => {
+                        println!("  reg 0x{:04X} : sans réponse ({err})", entry.register);
+                    }
+                    (None, None) => {}
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Balayage SpindleControl interrompu : {err}");
+            if !live_read_only {
+                eprintln!(
+                    "Astuce : ajoutez --live-read-only uniquement après vérification de docs/protocol/TEST_PROTOCOL_M15.md (Phase 0)."
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn dispatch_probe_command(action: ProbeCommand) -> ExitCode {
     match action {
         ProbeCommand::List { json } => run_probe_list(json),
@@ -853,6 +964,11 @@ fn dispatch_probe_command(action: ProbeCommand) -> ExitCode {
             include_spindle,
             json,
         } => run_probe_read_only(live_read_only, polls, interval_ms, include_spindle, json),
+        ProbeCommand::SpindleScan {
+            live_read_only,
+            range,
+            json,
+        } => run_probe_spindle_scan(live_read_only, range.as_deref(), json),
         ProbeCommand::NonMotion {
             live_non_motion,
             soak_polls,

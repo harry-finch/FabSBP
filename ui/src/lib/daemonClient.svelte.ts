@@ -138,6 +138,17 @@ export interface EngineTelemetryDto {
   eta: RuntimeEtaSnapshotDto | null;
 }
 
+export interface WorkOriginPresetDto {
+  id: string;
+  name: string;
+  source_file: string | null;
+  machine_x_mm: number;
+  machine_y_mm: number;
+  preferred_z_surface: 'stock_top' | 'spoilboard' | null;
+  saved_at_epoch_ms: number;
+  note: string | null;
+}
+
 export interface DaemonSnapshotDto {
   protocol_version: number;
   daemon_pid: number;
@@ -200,6 +211,7 @@ export interface DaemonSnapshotDto {
   recovery_plan: RecoveryPlanDto | null;
   recovery_refusal_reason?: string | null;
   recovery_journal_file?: string | null;
+  work_origin_presets?: WorkOriginPresetDto[];
 }
 
 export interface WorkshopFixtureInfo {

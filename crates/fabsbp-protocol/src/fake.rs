@@ -266,6 +266,14 @@ impl V2xxByteTransport for FakeV2xxController {
 pub struct FakeSpindleModbus {
     pub slave_addr: u8,
     pub rpm_setpoint: u16,
+    /// Simulated optional monitoring registers (`reg_addr -> u16`) for `M15` offline verification.
+    pub extra_holding_registers: std::collections::BTreeMap<u16, u16>,
+    /// Simulates the hardware spindle key interlock (`true` = key armed ON, `false` = key OFF).
+    pub spindle_key_armed: bool,
+    /// Simulated motor output current (`A`) when running.
+    pub running_current_amps: f64,
+    /// Simulated active VFD fault code (`0` = healthy).
+    pub fault_code: u16,
 }
 
 impl Default for FakeSpindleModbus {
@@ -273,12 +281,42 @@ impl Default for FakeSpindleModbus {
         Self {
             slave_addr: SPINDLE_MODBUS_SLAVE,
             rpm_setpoint: 12_000,
+            extra_holding_registers: std::collections::BTreeMap::new(),
+            spindle_key_armed: true,
+            running_current_amps: 2.4,
+            fault_code: 0,
         }
     }
 }
 
 impl FakeSpindleModbus {
-    /// Processes a Modbus RTU request (`FC 0x03` reg `0x0023` or `FC 0x10` reg `0x0280`).
+    /// Synthesizes measured VFD telemetry for offline `M15` start-guard verification.
+    #[must_use]
+    pub fn sample_telemetry(
+        &self,
+        out1_commanded: bool,
+    ) -> crate::spindle_modbus::SpindleVfdTelemetry {
+        let actually_spinning = out1_commanded && self.spindle_key_armed && self.fault_code == 0;
+        let actual_rpm = if actually_spinning {
+            self.rpm_setpoint
+        } else {
+            0
+        };
+        let current = if actually_spinning {
+            self.running_current_amps
+        } else {
+            0.0
+        };
+        crate::spindle_modbus::SpindleVfdTelemetry {
+            setpoint_rpm_readback: Some(self.rpm_setpoint),
+            actual_rpm_measured: Some(actual_rpm),
+            output_current_amps: Some(current),
+            motor_load_pct: Some((current / 8.0 * 100.0).min(100.0)),
+            vfd_fault_code: Some(self.fault_code),
+        }
+    }
+
+    /// Processes a Modbus RTU request (`FC 0x03` holding reads or `FC 0x10` reg `0x0280`).
     pub fn exchange(&mut self, req: &[u8]) -> Result<Vec<u8>, ProtocolError> {
         verify_modbus_crc(req)?;
         if req[0] != self.slave_addr {
@@ -287,10 +325,17 @@ impl FakeSpindleModbus {
         match req[1] {
             0x03 if req.len() == 8 => {
                 let register_addr = u16::from_be_bytes([req[2], req[3]]);
-                if register_addr != SPINDLE_REG_READ_RPM {
-                    return Err(ProtocolError::InvalidModbusResponse);
-                }
-                let [hi, lo] = self.rpm_setpoint.to_be_bytes();
+                let value = if register_addr == SPINDLE_REG_READ_RPM {
+                    self.rpm_setpoint
+                } else if let Some(&v) = self.extra_holding_registers.get(&register_addr) {
+                    v
+                } else {
+                    // Standard Modbus exception 0x02 (Illegal Data Address).
+                    let body = [self.slave_addr, 0x83, 0x02];
+                    let [c_lo, c_hi] = crc16_modbus(&body).to_le_bytes();
+                    return Ok(vec![body[0], body[1], body[2], c_lo, c_hi]);
+                };
+                let [hi, lo] = value.to_be_bytes();
                 let body = [self.slave_addr, 0x03, 0x02, hi, lo];
                 let [c_lo, c_hi] = crc16_modbus(&body).to_le_bytes();
                 Ok(vec![

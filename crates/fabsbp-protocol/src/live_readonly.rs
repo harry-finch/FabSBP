@@ -15,7 +15,8 @@
 //!   of the live read-only session and exits automatically on drop.
 
 use crate::spindle_modbus::{
-    decode_read_rpm_response, encode_read_rpm_request, SPINDLE_MODBUS_SLAVE,
+    decode_read_holding_outcome, decode_read_rpm_response, encode_read_holding_register,
+    encode_read_rpm_request, ModbusReadOutcome, SPINDLE_MODBUS_SLAVE,
 };
 use crate::v2xx::{
     V2xxControlCommand, V2xxStatus50, SHOPBOT_USB_PID, SHOPBOT_USB_VID, V2XX_FIRMWARE_222,
@@ -246,6 +247,82 @@ where
     })
 }
 
+/// Result of a single read-only Modbus `FC 0x03` register query during `M15` Phase 0 scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpindleRegisterProbeEntry {
+    pub register: u16,
+    pub outcome: Option<ModbusReadOutcome>,
+    pub error: Option<String>,
+}
+
+/// Report returned by a strictly read-only `LEVEL 2` Modbus register scan on `SpindleControl` (`COM7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpindleRegisterScanReport {
+    pub device: DiscoveredShopBotUsb,
+    pub sleep_inhibitor_active: bool,
+    pub slave_address: u8,
+    pub entries: Vec<SpindleRegisterProbeEntry>,
+}
+
+/// Runs a strictly read-only `LEVEL 2` Modbus RTU scan (`FC 0x03` ONLY) across candidate
+/// monitoring registers on `SpindleControl` (`COM7`) to empirically identify `RUN`, actual
+/// output frequency/RPM, output current/motor load, and VFD fault registers (`M15` Phase 0).
+///
+/// Structurally impossible to emit any write (`FC 0x06`/`FC 0x10`) or `0xF0` output command.
+pub fn probe_spindle_scan_registers(
+    authority: HardwareAuthorityLevel,
+    registers: &[u16],
+) -> Result<SpindleRegisterScanReport, ProtocolError> {
+    ensure_authority(authority, HardwareAuthorityLevel::Level2ReadOnlyLive)?;
+    let sleep_guard = SleepInhibitor::acquire();
+    let (info, discovered) = find_unique_device(ShopBotUsbRole::SpindleControl)?;
+
+    let mut link = Cp210xReadOnlyLink::open_spindle(&info)?;
+    let mut entries = Vec::with_capacity(registers.len());
+    for &reg in registers {
+        let req = encode_read_holding_register(SPINDLE_MODBUS_SLAVE, reg);
+        let entry = match link.bulk_write(&req) {
+            Ok(()) => match link.bulk_read_modbus_reply(Duration::from_millis(400)) {
+                Ok(frame) => match decode_read_holding_outcome(&frame, SPINDLE_MODBUS_SLAVE) {
+                    Ok(outcome) => SpindleRegisterProbeEntry {
+                        register: reg,
+                        outcome: Some(outcome),
+                        error: None,
+                    },
+                    Err(err) => SpindleRegisterProbeEntry {
+                        register: reg,
+                        outcome: None,
+                        error: Some(err.to_string()),
+                    },
+                },
+                Err(err) => SpindleRegisterProbeEntry {
+                    register: reg,
+                    outcome: None,
+                    error: Some(err.to_string()),
+                },
+            },
+            Err(err) => SpindleRegisterProbeEntry {
+                register: reg,
+                outcome: None,
+                error: Some(err.to_string()),
+            },
+        };
+        entries.push(entry);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    drop(link);
+    let sleep_inhibitor_active = sleep_guard.is_active();
+    drop(sleep_guard);
+
+    Ok(SpindleRegisterScanReport {
+        device: discovered,
+        sleep_inhibitor_active,
+        slave_address: SPINDLE_MODBUS_SLAVE,
+        entries,
+    })
+}
+
 /// Runs a strictly read-only `LEVEL 2` Modbus RTU probe (`FC 0x03`, reg `0x0023`) on `SpindleControl`.
 pub fn probe_spindle_read_only(
     authority: HardwareAuthorityLevel,
@@ -469,6 +546,46 @@ impl Cp210xReadOnlyLink {
         }
         acc.truncate(expected_len);
         Ok(acc)
+    }
+
+    /// Reads either a 5-byte Modbus exception (`0x83`) or a 7-byte `FC 0x03` single-register reply.
+    pub(crate) fn bulk_read_modbus_reply(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let max_pkt = self.ep_in.max_packet_size().max(64);
+        let deadline = Instant::now() + timeout;
+        let mut acc = Vec::with_capacity(8);
+
+        loop {
+            if acc.len() >= 5 && acc[1] == 0x83 {
+                acc.truncate(5);
+                return Ok(acc);
+            }
+            if acc.len() >= 7 {
+                acc.truncate(7);
+                return Ok(acc);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let completion = self
+                .ep_in
+                .transfer_blocking(Buffer::new(max_pkt), remaining);
+            completion
+                .status
+                .map_err(|e| ProtocolError::Io(format!("lecture Modbus BULK IN échouée : {e}")))?;
+            acc.extend_from_slice(&completion.buffer);
+        }
+
+        Err(ProtocolError::InvalidFrameLength {
+            context: "Modbus FC 0x03 read-only reply",
+            expected: 7,
+            actual: acc.len(),
+        })
     }
 }
 
