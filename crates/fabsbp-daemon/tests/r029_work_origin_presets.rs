@@ -381,3 +381,105 @@ fn r029_actions8_and_9_same_name_live_and_sim_coexist_and_legacy_or_other_profil
 
     let _ = std::fs::remove_file(&path_confirm);
 }
+
+#[test]
+fn r029_point5_legacy_sim_gabarit_never_collides_and_legacy_gabarit_migrates_without_duplicate() {
+    use fabsbp_daemon::work_origins::{WorkOriginProvenance, WorkOriginStore};
+
+    let path = temp_file("legacy-migration");
+    std::fs::write(
+        &path,
+        r#"[
+            {
+                "id": "sim-gabarit",
+                "name": "Sim Gabarit",
+                "source_file": null,
+                "machine_x_mm": 111.0,
+                "machine_y_mm": 222.0,
+                "preferred_z_surface": null,
+                "saved_at_epoch_ms": 1700000001000,
+                "note": "Ancien gabarit réel dont le nom commence par Sim"
+            },
+            {
+                "id": "gabarit",
+                "name": "Gabarit",
+                "source_file": null,
+                "machine_x_mm": 50.0,
+                "machine_y_mm": 60.0,
+                "preferred_z_surface": null,
+                "saved_at_epoch_ms": 1700000000000,
+                "note": "Ancien gabarit réel ordinaire"
+            }
+        ]"#,
+    )
+    .unwrap();
+
+    let mut store = WorkOriginStore::open(path.clone());
+    assert_eq!(store.presets().len(), 2);
+
+    // 1. Saving a simulated "Gabarit" MUST NOT overwrite legacy real "Sim Gabarit" (id = "sim-gabarit")
+    //    NOR legacy real "Gabarit" (id = "gabarit")!
+    let sim_saved = store
+        .upsert(
+            "Gabarit",
+            None,
+            333.0,
+            444.0,
+            None,
+            None,
+            WorkOriginProvenance::Simulated,
+            Some("shopbot-prs-atelier".to_owned()),
+            Some(3),
+        )
+        .unwrap();
+    assert_eq!(sim_saved.id, "sim::gabarit");
+    assert_eq!(store.presets().len(), 3);
+    let legacy_sim_name = store
+        .presets()
+        .iter()
+        .find(|p| p.name == "Sim Gabarit")
+        .expect("legacy real preset named 'Sim Gabarit' MUST survive intact");
+    assert_eq!(
+        legacy_sim_name.provenance,
+        WorkOriginProvenance::LegacyUnverified
+    );
+    assert!((legacy_sim_name.machine_x_mm - 111.0).abs() < 1e-6);
+
+    // 2. Re-saving real "Gabarit" on the machine MUST migrate legacy "Gabarit" in place with ZERO duplicate!
+    let live_saved = store
+        .upsert(
+            "Gabarit",
+            None,
+            75.0,
+            85.0,
+            None,
+            None,
+            WorkOriginProvenance::LiveMachine,
+            Some("shopbot-prs-atelier".to_owned()),
+            Some(3),
+        )
+        .unwrap();
+    assert_eq!(live_saved.id, "live::gabarit");
+    assert_eq!(
+        store.presets().len(),
+        3,
+        "legacy 'Gabarit' must migrate cleanly without creating a duplicate"
+    );
+
+    // Reload from disk and verify all 3 distinct entries coexist cleanly.
+    let reloaded = WorkOriginStore::open(path.clone());
+    assert_eq!(reloaded.presets().len(), 3);
+    assert!(reloaded
+        .presets()
+        .iter()
+        .any(|p| p.name == "Sim Gabarit" && (p.machine_x_mm - 111.0).abs() < 1e-6));
+    assert!(reloaded
+        .presets()
+        .iter()
+        .any(|p| p.id == "sim::gabarit" && (p.machine_x_mm - 333.0).abs() < 1e-6));
+    assert!(reloaded
+        .presets()
+        .iter()
+        .any(|p| p.id == "live::gabarit" && (p.machine_x_mm - 75.0).abs() < 1e-6));
+    let _ = std::fs::remove_file(&path);
+}

@@ -692,11 +692,56 @@ test('AUD-003/AUD-008/AUD-009: L7 unlock confirmation, unambiguous active-origin
     await applyLegacy;
     assert.equal(mock.originOffsetX, 55);
     assert.equal(mock.originOffsetY, 66);
+
+    // 6. Points 4 & 5: disconnected unconfirmed_unknown survives syncFromDaemon, and saving
+    //    simulated "Gabarit" never overwrites a legacy real preset with id "sim-gabarit".
+    mock.syncFromDaemon(
+      {
+        live_mode: false,
+        live_outputs_disarm_state: 'unconfirmed_unknown',
+        live_last_error: 'Déconnexion : COUPURE SORTIES NON CONFIRMÉE',
+        controller_state: { connection: 'Disconnected', reported_inputs: {}, reported_outputs: {} },
+        machine_state: { homed_axes: {}, xy_work_origin_trust: 'Unknown', z_reference_trust: 'Unknown' },
+        resolved_requirements: mock.resolvedRequirements,
+        workflow: mock.workflow,
+        execution_state: { lifecycle: 'Idle' },
+      },
+      null,
+    );
+    assert.equal(mock.liveMode, false);
+    assert.equal(mock.liveOutputsDisarmState, 'unconfirmed_unknown');
+
+    mock.liveOutputsDisarmState = 'confirmed_off';
+    mock.xyHomed = true;
+    mock.xOriginTrusted = true;
+    mock.yOriginTrusted = true;
+    mock.originOffsetX = 333;
+    mock.originOffsetY = 444;
+    mock.workOriginPresets = [
+      {
+        id: 'sim-gabarit',
+        name: 'Sim Gabarit',
+        source_file: null,
+        machine_x_mm: 111,
+        machine_y_mm: 222,
+        preferred_z_surface: null,
+        saved_at_epoch_ms: 1,
+        note: null,
+        provenance: 'legacy_unverified',
+        profile_id: null,
+        profile_revision: null,
+      },
+    ];
+    await mock.saveWorkOriginPreset('Gabarit');
+    assert.equal(mock.workOriginPresets.length, 2);
+    assert.ok(mock.workOriginPresets.some((p) => p.id === 'sim-gabarit' && p.machine_x_mm === 111));
+    assert.ok(mock.workOriginPresets.some((p) => p.id === 'sim::gabarit' && p.machine_x_mm === 333));
   } finally {
     mock.finishConfirmation(false);
     mock.liveMode = false;
     mock.liveDryRunUnlocked = false;
     mock.liveSpindleUnlocked = false;
+    mock.liveOutputsDisarmState = 'confirmed_off';
     mock.workOriginPresets = [];
     mock.selectScenario('empty');
   }

@@ -141,13 +141,14 @@ impl WorkOriginStore {
             ));
         }
         let slug = slugify_id(clean_name);
-        // Scope ID by provenance so a simulated preset never overwrites a real-machine homonym (`Action 8`).
+        // Scope canonical ID with `::` (never emitted by `slugify_id`) so legacy IDs like
+        // `"sim-gabarit"` (a real preset named "Sim Gabarit") can NEVER collide with `"sim::gabarit"` (`Point 5`).
         let prov_prefix = match provenance {
             WorkOriginProvenance::LiveMachine => "live",
             WorkOriginProvenance::Simulated => "sim",
             WorkOriginProvenance::LegacyUnverified => "legacy",
         };
-        let id = format!("{prov_prefix}-{slug}");
+        let id = format!("{prov_prefix}::{slug}");
         let saved_at_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -167,8 +168,26 @@ impl WorkOriginStore {
             profile_revision,
         };
         let mut candidate = self.presets.clone();
-        if let Some(existing) = candidate.iter_mut().find(|p| p.id == id) {
-            *existing = preset.clone();
+        // Recognize and cleanly migrate legacy entries in place without ever overwriting across
+        // live vs simulated provenances or creating duplicates (`Point 5`):
+        // - LiveMachine matches LiveMachine or LegacyUnverified of the same normalized name.
+        // - Simulated matches ONLY Simulated of the same normalized name (never touching Live/Legacy).
+        // - LegacyUnverified matches ONLY LegacyUnverified.
+        let matching_idx = candidate.iter().position(|p| {
+            let compatible = match provenance {
+                WorkOriginProvenance::LiveMachine => matches!(
+                    p.provenance,
+                    WorkOriginProvenance::LiveMachine | WorkOriginProvenance::LegacyUnverified
+                ),
+                WorkOriginProvenance::Simulated => p.provenance == WorkOriginProvenance::Simulated,
+                WorkOriginProvenance::LegacyUnverified => {
+                    p.provenance == WorkOriginProvenance::LegacyUnverified
+                }
+            };
+            compatible && (p.id == id || slugify_id(&p.name) == slug)
+        });
+        if let Some(idx) = matching_idx {
+            candidate[idx] = preset.clone();
         } else {
             candidate.push(preset.clone());
         }

@@ -487,6 +487,12 @@ impl LiveManualBridge {
         self.session.telemetry()
     }
 
+    /// Cleanly stops the underlying V2xx worker, joins it, and returns its final telemetry
+    /// (preserving `OutputsDisarmState::UnconfirmedUnknown` if disarm failed on disconnect, `Point 4`).
+    pub fn shutdown_and_telemetry(&mut self) -> LiveV2xxTelemetry {
+        self.session.shutdown()
+    }
+
     /// Returns active live authority (`Level5` by default, `Level6` dry-run, `Level7` spindle/outputs).
     #[must_use]
     pub const fn authority(&self) -> HardwareAuthorityLevel {
@@ -508,6 +514,9 @@ impl LiveManualBridge {
         if !unlocked && self.spindle_outputs_unlocked {
             self.spindle_outputs_unlocked = false;
             self.session.set_spindle_outputs_allowed(false);
+            if self.has_active_job() {
+                self.session.stop_motion();
+            }
             if let Err(err) = self.session.clear_all_outputs() {
                 disarm_err = Some(err.to_string());
             }
@@ -592,9 +601,13 @@ impl LiveManualBridge {
             return Ok(());
         }
 
-        // Re-lock: revoke permission FIRST so no queued activation can fire late (`AUD-003`).
+        // Re-lock: revoke permission FIRST and interrupt any active job so no queued activation
+        // or in-progress spindle program can continue (`AUD-003`, `Point 3`).
         self.spindle_outputs_unlocked = false;
         self.session.set_spindle_outputs_allowed(false);
+        if self.has_active_job() {
+            self.session.stop_motion();
+        }
         match self.session.clear_all_outputs() {
             Ok(()) => {
                 self.record_journal(

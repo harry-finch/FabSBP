@@ -1530,7 +1530,9 @@ fn stream_blocks_interruptible<L: V2xxByteLink>(
     let mut continuation = 0;
 
     for (idx, block) in blocks.iter().enumerate() {
-        let stop = controls.stop_flag.load(Ordering::SeqCst);
+        let l7_revoked =
+            allowed_outputs_mask != 0 && !controls.spindle_outputs_allowed.load(Ordering::SeqCst);
+        let stop = controls.stop_flag.load(Ordering::SeqCst) || l7_revoked;
         if idx > 0 && (stop || controls.pause_flag.load(Ordering::SeqCst)) {
             let end_blk = interrupt_end_block(block, continuation)?;
             let expected = cum_steps[idx - 1];
@@ -1673,18 +1675,19 @@ fn set_spindle_outputs_checked<L: V2xxByteLink>(
     low: u8,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
-    if low == 0 {
-        if let Ok(mut guard) = telemetry.lock() {
-            guard.outputs_disarm_state = OutputsDisarmState::Disarming;
-        }
+    if let Ok(mut guard) = telemetry.lock() {
+        // Before any non-zero `0xF0`, mark state uncertain until a fresh `ST50` confirms (`Point 1`).
+        guard.outputs_disarm_state = if low == 0 {
+            OutputsDisarmState::Disarming
+        } else {
+            OutputsDisarmState::UnconfirmedUnknown
+        };
     }
     let st = match exchange_st50(link, &V2xxControlCommand::SetOutputs { low, high: 0 }) {
         Ok(st) => st,
         Err(err) => {
-            if low == 0 {
-                if let Ok(mut guard) = telemetry.lock() {
-                    guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
-                }
+            if let Ok(mut guard) = telemetry.lock() {
+                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
             }
             return Err(err);
         }
@@ -1710,6 +1713,7 @@ enum SpindleWarmupOutcome {
     Stopped,
 }
 
+#[allow(clippy::too_many_lines)]
 fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
     link: &mut L,
     spindle: &mut S,
@@ -1768,6 +1772,12 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
     if controls.pause_flag.load(Ordering::SeqCst) {
         return Ok(SpindleWarmupOutcome::Paused);
     }
+    // CRITICAL (`Point 3`): re-verify L7 permission AFTER the final `ST50` poll and RIGHT BEFORE `0xF0` ON!
+    if !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+        return Err(ProtocolError::PreFlightSafetyBlocked(
+            "LEVEL 7 reverrouillé juste avant l’activation broche — démarrage annulé".to_owned(),
+        ));
+    }
 
     set_spindle_outputs_checked(link, mask, telemetry)?;
     set_active_op(
@@ -1780,6 +1790,17 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
     let end_at = Instant::now() + Duration::from_secs(u64::from(job.spindle_warmup_s));
     let mut last_poll = Instant::now();
     while Instant::now() < end_at {
+        if !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+            if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
+                return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                    "LEVEL 7 reverrouillé pendant montée broche — coupure sorties non confirmée : {err}"
+                )));
+            }
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "LEVEL 7 reverrouillé pendant la montée en régime broche — programme interrompu"
+                    .to_owned(),
+            ));
+        }
         if controls.stop_flag.load(Ordering::SeqCst) {
             if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
                 return Err(ProtocolError::PreFlightSafetyBlocked(format!(
@@ -2326,6 +2347,11 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
         };
         if controls.stop_flag.load(Ordering::SeqCst) {
             return clean_abort_disarm(link, job, false, controls, telemetry);
+        }
+        if job.allow_spindle_outputs && !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "LEVEL 7 reverrouillé — arrêt immédiat du programme broche".to_owned(),
+            ));
         }
 
         if controls.pause_flag.load(Ordering::SeqCst) {

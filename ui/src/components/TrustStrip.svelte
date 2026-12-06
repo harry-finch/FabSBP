@@ -23,16 +23,16 @@
   const hasJobOverride = $derived(mock.activeJobOverride !== null);
   const compactProfileInPause = $derived(!mock.expertMode && mock.cockpitPhase === 'paused');
 
-  // Libellé et info-bulle strictement honnêtes sur l'état de la broche (`AUD-003`, `AUD-007`).
+  // Libellé et info-bulle strictement honnêtes sur l'état de la broche (`AUD-003`, `AUD-007`, `Point 4`).
   const spindlePill = $derived.by(() => {
+    if (mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
+      return {
+        tone: 'bad' as const,
+        label: t('trust.spindleUnconfirmed'),
+        tip: t('trust.spindleLiveUnconfirmedTip'),
+      };
+    }
     if (mock.liveMode) {
-      if (mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
-        return {
-          tone: 'bad' as const,
-          label: t('trust.spindleUnconfirmed'),
-          tip: t('trust.spindleLiveUnconfirmedTip'),
-        };
-      }
       if (mock.liveOutputsDisarmState === 'disarming') {
         return {
           tone: 'warn' as const,

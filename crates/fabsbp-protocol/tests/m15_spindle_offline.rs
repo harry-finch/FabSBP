@@ -162,6 +162,12 @@ struct WireState {
     fail_next_f9: bool,
     fail_all_f0_zero: bool,
     fail_next_poll: bool,
+    /// When true, applies non-zero `0xF0` to `outputs_low` (controller turns ON!) then drops the 50 B reply (`Point 1`).
+    drop_next_f0_nonzero_reply: bool,
+    /// Delay (ms) before delivering the reply of a non-zero `0xF0` write (`Point 2`).
+    f0_nonzero_reply_delay_ms: u64,
+    /// Optional hook triggered when `PollStatus` runs after `COM7` (`Point 3`).
+    on_poll_hook: Option<Box<dyn FnMut(usize) + Send>>,
     drop_outputs_on_next_f9: bool,
     trigger_in4_on_poll_count: Option<usize>,
     poll_count: usize,
@@ -216,6 +222,13 @@ impl V2xxByteLink for MockV2xxWire {
                 }
                 V2xxControlCommand::PollStatus => {
                     st.poll_count += 1;
+                    let count = st.poll_count;
+                    if let Some(mut hook) = st.on_poll_hook.take() {
+                        drop(st);
+                        hook(count);
+                        st = self.state.lock().unwrap();
+                        st.on_poll_hook = Some(hook);
+                    }
                     if st.fail_next_poll {
                         st.fail_next_poll = false;
                         return Err(ProtocolError::Io("erreur lecture 0xE0 injectée".into()));
@@ -236,8 +249,24 @@ impl V2xxByteLink for MockV2xxWire {
                         ));
                     }
                     st.outputs_low = low;
+                    if low != 0 && st.drop_next_f0_nonzero_reply {
+                        st.drop_next_f0_nonzero_reply = false;
+                        // Controller applied `low`, but reply frame is dropped (`Point 1`)!
+                        return Ok(());
+                    }
+                    let delay_ms = if low != 0 {
+                        st.f0_nonzero_reply_delay_ms
+                    } else {
+                        0
+                    };
                     let frame = st.encode_st50();
-                    st.reply_queue.push_back(frame);
+                    if delay_ms > 0 {
+                        drop(st);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        self.state.lock().unwrap().reply_queue.push_back(frame);
+                    } else {
+                        st.reply_queue.push_back(frame);
+                    }
                 }
                 V2xxControlCommand::SetStreamBlockSize { .. } => {
                     if st.fail_next_f9 {
@@ -1263,4 +1292,226 @@ fn m15_action10_l6_full_trace_never_emits_nonzero_f0_and_disarms_on_abort_and_di
         hist.iter().all(|&b| b == 0),
         "L6 abort & disconnect may ONLY emit defensive 0xF0 00 00, got: {hist:?}"
     );
+}
+
+#[test]
+fn m15_p0_lost_activation_reply_never_claims_confirmed_off_and_attempts_disarm() {
+    // Outcome A: controller applies `0x09` ON, reply drops, disarm `0xF0 00 00` AND next idle poll ALSO fail!
+    let (wire_a, st_a) = MockV2xxWire::new();
+    let sess_a = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_a,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_a.set_spindle_outputs_allowed(true);
+    {
+        let mut s = st_a.lock().unwrap();
+        s.drop_next_f0_nonzero_reply = true;
+        s.fail_all_f0_zero = true;
+    }
+
+    let err = sess_a
+        .set_output_bits(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0,
+            None,
+        )
+        .expect_err("lost reply on activation MUST return an error");
+    assert!(
+        err.to_string().contains("NON CONFIRMÉE") || err.to_string().contains("perdue"),
+        "unexpected err: {err}"
+    );
+    // Now also fail the next idle poll (Codex's exact scenario): worker loses link while outputs are ON!
+    st_a.lock().unwrap().fail_next_poll = true;
+    std::thread::sleep(Duration::from_millis(80));
+    let tel_a = sess_a.disconnect_and_report();
+    assert_eq!(
+        tel_a.outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown,
+        "lost activation reply + failed disarm MUST NEVER claim ConfirmedOff!"
+    );
+    let hist_a = st_a.lock().unwrap().f0_history.clone();
+    assert!(
+        hist_a.contains(&LEVEL7_SPINDLE_OUTPUT_MASK) && hist_a.contains(&0x00),
+        "worker MUST attempt defensive 0xF0 00 00 disarm after lost activation reply, got {hist_a:?}"
+    );
+    assert_eq!(
+        st_a.lock().unwrap().outputs_low,
+        LEVEL7_SPINDLE_OUTPUT_MASK,
+        "fake controller retained energized outputs while link was broken"
+    );
+
+    // Outcome B: controller applies `0x09` ON, reply drops, immediate defensive `0xF0 00 00` SUCCEEDS -> ConfirmedOff!
+    let (wire_b, st_b) = MockV2xxWire::new();
+    let sess_b = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_b,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_b.set_spindle_outputs_allowed(true);
+    st_b.lock().unwrap().drop_next_f0_nonzero_reply = true;
+
+    let err_b = sess_b
+        .set_output_bits(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0,
+            None,
+        )
+        .expect_err("lost activation reply must still surface error even after defensive disarm");
+    assert!(err_b.to_string().contains("OUT=0x00 confirmée"));
+    assert_eq!(st_b.lock().unwrap().outputs_low, 0x00);
+    assert_eq!(
+        sess_b.telemetry().outputs_disarm_state,
+        OutputsDisarmState::ConfirmedOff
+    );
+    sess_b.disconnect();
+}
+
+#[test]
+fn m15_p1_inflight_output_activation_timeout_reports_pending_not_cancelled_and_updates_telemetry() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // Delay the reply of the in-flight `0xF0` write beyond the caller's timeout (`Point 2`).
+    st.lock().unwrap().f0_nonzero_reply_delay_ms = 220;
+    let err = sess
+        .set_output_bits_with_timeout(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            0x10,
+            0,
+            None,
+            Duration::from_millis(80),
+        )
+        .expect_err("in-flight timeout must return error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("déjà transmise") && msg.contains("confirmation en attente"),
+        "in-flight timeout MUST report pending/unknown state, got: {msg}"
+    );
+    assert!(
+        !msg.contains("demande annulée"),
+        "in-flight timeout MUST NEVER claim request was cancelled, got: {msg}"
+    );
+
+    // Wait for the late reply to arrive and confirm telemetry honestly shows the relay is ON!
+    std::thread::sleep(Duration::from_millis(260));
+    let tel = sess.telemetry();
+    assert_eq!(tel.outputs_low, 0x10);
+    assert_eq!(tel.outputs_disarm_state, OutputsDisarmState::Active);
+    sess.disconnect();
+}
+
+#[test]
+fn m15_p1_relock_during_pre_on_poll_prevents_spindle_start_and_zero_steps() {
+    let (wire, st) = MockV2xxWire::new();
+    let (com7_tx, com7_rx) = mpsc::channel::<()>();
+    let mut spindle = MockSpindlePort::new(14_000);
+    spindle.read_delay_ms = 60;
+    spindle.on_read_started = Some(com7_tx);
+
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        spindle,
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // Revoke L7 specifically DURING the final `ST50` PollStatus that happens AFTER `COM7` and
+    // RIGHT BEFORE `0xF0 0x09` (`Point 3`)!
+    let com7_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let com7_done_hook = Arc::clone(&com7_done);
+    let sess_revoked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hook_tx, hook_rx) = mpsc::channel::<()>();
+    let (resume_poll_tx, resume_poll_rx) = mpsc::channel::<()>();
+    st.lock().unwrap().on_poll_hook = Some(Box::new(move |_count| {
+        if com7_done_hook.load(std::sync::atomic::Ordering::SeqCst)
+            && !sess_revoked_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = hook_tx.send(());
+            let _ = resume_poll_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }));
+
+    let job = LiveDryRunJob {
+        run_id: 77,
+        source_file: "relock-pre-on.sbp".to_owned(),
+        plan_sha256: "relock-pre-on".to_owned(),
+        total_plan_events: 3,
+        initial_confirmed_events: 0,
+        planned_duration_s: 1.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: true,
+        allowed_outputs_mask: LEVEL7_SPINDLE_OUTPUT_MASK,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![
+            LiveDryRunStep::SpindleStart {
+                event_index: 0,
+                source_line: 1,
+            },
+            LiveDryRunStep::Linear {
+                event_index: 1,
+                source_line: 2,
+                target_steps: [100, 0, 0],
+                feed_mm_s: 20.0,
+                is_rapid: false,
+            },
+            LiveDryRunStep::SpindleStop {
+                event_index: 2,
+                source_line: 3,
+            },
+        ],
+    };
+
+    sess.start_dry_run_job(HardwareAuthorityLevel::Level7SpindleOutputControl, job)
+        .unwrap();
+    com7_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("COM7 read started");
+    com7_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    hook_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("final pre-ON ST50 poll reached");
+    // Revoke L7 RIGHT INSIDE that last ST50 poll!
+    sess.set_spindle_outputs_allowed(false);
+    let _ = resume_poll_tx.send(());
+
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Faulted,
+        "revoking L7 during pre-ON poll MUST fault and prevent spindle start"
+    );
+    let s = st.lock().unwrap();
+    assert!(
+        s.f0_history.iter().all(|&b| b == 0),
+        "ZERO non-zero 0xF0 allowed after L7 relock during pre-ON poll, got {:?}",
+        s.f0_history
+    );
+    assert_eq!(
+        s.axis_steps,
+        [0, 0, 0],
+        "ZERO cutting steps allowed after L7 relock"
+    );
+    drop(s);
+    sess.disconnect();
 }

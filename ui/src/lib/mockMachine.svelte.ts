@@ -1656,9 +1656,11 @@ class MockMachine {
       }
       return;
     }
-    const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'repere-xy';
-    const provPrefix = this.liveMode ? 'live' : 'sim';
-    const id = `${provPrefix}-${slug}`;
+    const slugify = (s: string) =>
+      s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'repere-xy';
+    const slug = slugify(clean);
+    const provenance: WorkOriginPresetDto['provenance'] = this.liveMode ? 'live_machine' : 'simulated';
+    const id = `${this.liveMode ? 'live' : 'sim'}::${slug}`;
     const preset: WorkOriginPresetDto = {
       id,
       name: clean,
@@ -1668,11 +1670,19 @@ class MockMachine {
       preferred_z_surface: this.zRefTrusted ? this.establishedZSurface : null,
       saved_at_epoch_ms: Date.now(),
       note: note?.trim() || null,
-      provenance: this.liveMode ? 'live_machine' : 'simulated',
+      provenance,
       profile_id: this.activeProfileId,
       profile_revision: this.activeProfileRevision,
     };
-    this.workOriginPresets = [preset, ...this.workOriginPresets.filter((p) => p.id !== id)];
+    this.workOriginPresets = [
+      preset,
+      ...this.workOriginPresets.filter((p) => {
+        const compatible = this.liveMode
+          ? p.provenance === 'live_machine' || p.provenance === 'legacy_unverified'
+          : p.provenance === 'simulated';
+        return !(compatible && (p.id === id || slugify(p.name) === slug));
+      }),
+    ];
     ui.toast(`Repère XY « ${clean} » mémorisé (X=${preset.machine_x_mm.toFixed(1)}, Y=${preset.machine_y_mm.toFixed(1)} mm).`);
   }
 

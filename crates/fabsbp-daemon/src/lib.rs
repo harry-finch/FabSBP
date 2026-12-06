@@ -361,6 +361,9 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     dismissed_recovery_journals: Vec<PathBuf>,
     /// Durable store of named / per-file XY work-origin presets (`R-029`).
     work_origins: WorkOriginStore,
+    /// Sticky latch preserving `UnconfirmedUnknown` after disconnect if final output disarm failed (`Point 4`).
+    latched_outputs_disarm_state: fabsbp_protocol::live_manual::OutputsDisarmState,
+    latched_outputs_disarm_error: Option<String>,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -394,6 +397,9 @@ impl MachineDaemon<OfflineNullTransport> {
             interrupted_recovery: None,
             dismissed_recovery_journals: Vec::new(),
             work_origins: WorkOriginStore::open(default_work_origins_path()),
+            latched_outputs_disarm_state:
+                fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
+            latched_outputs_disarm_error: None,
         }
     }
 }
@@ -416,7 +422,25 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             interrupted_recovery: None,
             dismissed_recovery_journals: Vec::new(),
             work_origins: WorkOriginStore::open(default_work_origins_path()),
+            latched_outputs_disarm_state:
+                fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
+            latched_outputs_disarm_error: None,
         }
+    }
+
+    /// Attaches a pre-built [`LiveManualBridge`] (used for end-to-end daemon tests on fake transports).
+    pub fn attach_live_bridge(&mut self, bridge: LiveManualBridge) {
+        if bridge.telemetry().outputs_disarm_state
+            == fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff
+        {
+            self.latched_outputs_disarm_state =
+                fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff;
+            self.latched_outputs_disarm_error = None;
+        }
+        if let Ok(mut reg) = self.live_stop_registry.lock() {
+            *reg = Some(bridge.stop_handle());
+        }
+        self.live = Some(bridge);
     }
 
     /// Overrides the journals directory used by offline simulation & `M14` recovery inspection (for isolated tests).
@@ -582,12 +606,11 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_mode: false,
             live_dry_run_unlocked: false,
             live_spindle_unlocked: false,
-            live_outputs_disarm_state:
-                fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
+            live_outputs_disarm_state: self.latched_outputs_disarm_state,
             live_inhibited_outputs: 0,
             position_provenance: fabsbp_protocol::live_manual::PositionProvenance::Simulated,
             live_moving: false,
-            live_last_error: None,
+            live_last_error: self.latched_outputs_disarm_error.clone(),
             live_active_operation: None,
             live_plate_reminder: false,
             live_homing_repeatability_mm: None,
@@ -711,10 +734,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 }
                 if self.live.is_none() {
                     let bridge = LiveManualBridge::connect()?;
-                    if let Ok(mut reg) = self.live_stop_registry.lock() {
-                        *reg = Some(bridge.stop_handle());
-                    }
-                    self.live = Some(bridge);
+                    self.attach_live_bridge(bridge);
                 }
                 self.refresh_interrupted_recovery();
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
@@ -723,8 +743,25 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 if let Ok(mut reg) = self.live_stop_registry.lock() {
                     *reg = None;
                 }
-                if let Some(live) = self.live.take() {
+                if let Some(mut live) = self.live.take() {
                     live.stop_motion();
+                    let final_tel = live.shutdown_and_telemetry();
+                    if final_tel.outputs_disarm_state
+                        == fabsbp_protocol::live_manual::OutputsDisarmState::UnconfirmedUnknown
+                    {
+                        self.latched_outputs_disarm_state =
+                            fabsbp_protocol::live_manual::OutputsDisarmState::UnconfirmedUnknown;
+                        self.latched_outputs_disarm_error = Some(final_tel.last_error.unwrap_or_else(
+                            || {
+                                "Déconnexion : COUPURE SORTIES NON CONFIRMÉE — vérifiez physiquement la broche et le bouton E-Stop"
+                                    .to_owned()
+                            },
+                        ));
+                    } else {
+                        self.latched_outputs_disarm_state =
+                            fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff;
+                        self.latched_outputs_disarm_error = None;
+                    }
                     drop(live);
                 }
                 self.refresh_interrupted_recovery();

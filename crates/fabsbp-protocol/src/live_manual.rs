@@ -32,7 +32,7 @@ use crate::{ensure_authority, ControllerTransport, ProtocolError};
 use fabsbp_core::{HardwareAuthorityLevel, Point3Mm};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -406,6 +406,10 @@ impl Drop for OpFinishGuard<'_> {
     }
 }
 
+const OUTPUT_CMD_QUEUED: u8 = 0;
+const OUTPUT_CMD_CANCELLED_BEFORE_TX: u8 = 1;
+const OUTPUT_CMD_IN_FLIGHT: u8 = 2;
+
 enum WorkerCommand {
     MoveSegments {
         op_id: u64,
@@ -438,7 +442,7 @@ enum WorkerCommand {
         outputs_high: u8,
         expected_stop_epoch: Option<u64>,
         deadline: Instant,
-        cancelled: Arc<AtomicBool>,
+        tx_state: Arc<AtomicU8>,
         reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
     },
     /// Atomically sets ONLY the requested output bit(s) on top of fresh live `ST50[49]` (`Action 3`).
@@ -448,7 +452,7 @@ enum WorkerCommand {
         set_mask_high: u8,
         expected_stop_epoch: Option<u64>,
         deadline: Instant,
-        cancelled: Arc<AtomicBool>,
+        tx_state: Arc<AtomicU8>,
         reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
     },
     /// Clears only the masked output bits without ever enabling a new bit (`AUD-002`).
@@ -1331,7 +1335,7 @@ impl LiveV2xxManualSession {
                 ));
             }
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let tx_state = Arc::new(AtomicU8::new(OUTPUT_CMD_QUEUED));
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
@@ -1341,22 +1345,41 @@ impl LiveV2xxManualSession {
                 outputs_high,
                 expected_stop_epoch,
                 deadline,
-                cancelled: Arc::clone(&cancelled),
+                tx_state: Arc::clone(&tx_state),
                 reply: reply_tx,
             })
             .map_err(|_| ProtocolError::Disconnected)?;
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(RecvTimeoutError::Timeout) => {
-                // Immediately cancel so an expired activation can NEVER fire late (`Action 2`).
-                cancelled.store(true, Ordering::SeqCst);
-                Err(ProtocolError::Io(
-                    "délai dépassé en attente de confirmation sorties ST50[49] (demande annulée)"
-                        .to_owned(),
-                ))
+                // Distinguish queued-and-cancelled from already-transmitted in-flight (`Point 2`).
+                if tx_state
+                    .compare_exchange(
+                        OUTPUT_CMD_QUEUED,
+                        OUTPUT_CMD_CANCELLED_BEFORE_TX,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    Err(ProtocolError::Io(
+                        "délai dépassé avant transmission sorties ST50[49] (demande annulée)"
+                            .to_owned(),
+                    ))
+                } else {
+                    Err(ProtocolError::Io(
+                        "commande de sortie déjà transmise au contrôleur : confirmation en attente (état des sorties inconnu jusqu’à relecture ST50)"
+                            .to_owned(),
+                    ))
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                cancelled.store(true, Ordering::SeqCst);
+                let _ = tx_state.compare_exchange(
+                    OUTPUT_CMD_QUEUED,
+                    OUTPUT_CMD_CANCELLED_BEFORE_TX,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
                 Err(ProtocolError::Disconnected)
             }
         }
@@ -1403,7 +1426,7 @@ impl LiveV2xxManualSession {
                 "activation de sortie annulée : Stop reçu pendant la préparation".to_owned(),
             ));
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let tx_state = Arc::new(AtomicU8::new(OUTPUT_CMD_QUEUED));
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
@@ -1413,22 +1436,41 @@ impl LiveV2xxManualSession {
                 set_mask_high,
                 expected_stop_epoch,
                 deadline,
-                cancelled: Arc::clone(&cancelled),
+                tx_state: Arc::clone(&tx_state),
                 reply: reply_tx,
             })
             .map_err(|_| ProtocolError::Disconnected)?;
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(RecvTimeoutError::Timeout) => {
-                // Immediately cancel so an expired activation can NEVER fire late (`Action 2`).
-                cancelled.store(true, Ordering::SeqCst);
-                Err(ProtocolError::Io(
-                    "délai dépassé en attente d'activation de sortie ST50[49] (demande annulée)"
-                        .to_owned(),
-                ))
+                // Distinguish queued-and-cancelled from already-transmitted in-flight (`Point 2`).
+                if tx_state
+                    .compare_exchange(
+                        OUTPUT_CMD_QUEUED,
+                        OUTPUT_CMD_CANCELLED_BEFORE_TX,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    Err(ProtocolError::Io(
+                        "délai dépassé avant transmission d'activation de sortie ST50[49] (demande annulée)"
+                            .to_owned(),
+                    ))
+                } else {
+                    Err(ProtocolError::Io(
+                        "commande de sortie déjà transmise au contrôleur : confirmation en attente (état des sorties inconnu jusqu’à relecture ST50)"
+                            .to_owned(),
+                    ))
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                cancelled.store(true, Ordering::SeqCst);
+                let _ = tx_state.compare_exchange(
+                    OUTPUT_CMD_QUEUED,
+                    OUTPUT_CMD_CANCELLED_BEFORE_TX,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
                 Err(ProtocolError::Disconnected)
             }
         }
@@ -1497,6 +1539,19 @@ impl LiveV2xxManualSession {
     /// Cleanly stops any active move, shuts down the USB worker (`IFC_ENABLE = 0`), and joins.
     pub fn disconnect(mut self) {
         self.shutdown_internal();
+    }
+
+    /// Shuts down the USB worker, joins it, and returns the final telemetry (preserving
+    /// `OutputsDisarmState::UnconfirmedUnknown` if output disarm could not be confirmed).
+    pub fn disconnect_and_report(mut self) -> LiveV2xxTelemetry {
+        self.shutdown_internal();
+        self.telemetry()
+    }
+
+    /// Shuts down the USB worker in place and returns the final telemetry (`Point 4`).
+    pub fn shutdown(&mut self) -> LiveV2xxTelemetry {
+        self.shutdown_internal();
+        self.telemetry()
     }
 
     fn shutdown_internal(&mut self) {
@@ -1885,18 +1940,35 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
             }
         }
 
-        let poll_timeout = if telemetry.lock().is_ok_and(|g| g.outputs_low != 0) {
+        let poll_timeout = if telemetry.lock().is_ok_and(|g| {
+            g.outputs_low != 0 || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
+        }) {
             Duration::from_millis(25)
         } else {
             IDLE_POLL_INTERVAL
         };
         match rx.recv_timeout(poll_timeout) {
             Ok(WorkerCommand::Disconnect) | Err(RecvTimeoutError::Disconnected) => {
-                // Guaranteed safe output disarm (`0xF0 00 00`) before closing USB (`M15`).
-                let _ = exchange_st50(
-                    &mut link,
-                    &V2xxControlCommand::SetOutputs { low: 0, high: 0 },
-                );
+                // Guaranteed safe output disarm (`0xF0 00 00`) before closing USB (`M15`, `Point 4`).
+                // Preserve `UnconfirmedUnknown` if outputs were active or uncertain and disarm fails.
+                let may_have_outputs = telemetry.lock().is_ok_and(|g| {
+                    g.outputs_low != 0 || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
+                });
+                if let Err(err) = disarm_outputs_on_link(&mut link, telemetry) {
+                    if may_have_outputs {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                        }
+                        record_error(
+                            telemetry,
+                            format!(
+                                "Déconnexion : COUPURE SORTIES NON CONFIRMÉE ({err}) — vérifiez physiquement la broche et le bouton E-Stop"
+                            ),
+                        );
+                    } else if let Ok(mut guard) = telemetry.lock() {
+                        guard.outputs_disarm_state = OutputsDisarmState::ConfirmedOff;
+                    }
+                }
                 break;
             }
             Ok(WorkerCommand::MoveSegments { op_id, segments }) => {
@@ -2003,16 +2075,18 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                 outputs_high,
                 expected_stop_epoch,
                 deadline,
-                cancelled,
+                tx_state,
                 reply,
             }) => {
                 let cur_low = telemetry.lock().map_or(0, |g| g.outputs_low);
                 let enables_new_bits = (outputs_low & !cur_low) != 0 || outputs_high != 0;
                 if enables_new_bits {
                     // Drop expired/cancelled activations silently before touching USB (`Action 2`).
-                    if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    if tx_state.load(Ordering::SeqCst) != OUTPUT_CMD_QUEUED
+                        || Instant::now() >= deadline
+                    {
                         let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
-                            "activation de sortie expirée avant exécution".to_owned(),
+                            "activation de sortie expirée avant transmission".to_owned(),
                         )));
                         continue;
                     }
@@ -2041,6 +2115,30 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                         )));
                         continue;
                     }
+                    // Atomically claim IN_FLIGHT right at the USB write boundary (`Point 2`).
+                    if tx_state
+                        .compare_exchange(
+                            OUTPUT_CMD_QUEUED,
+                            OUTPUT_CMD_IN_FLIGHT,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_err()
+                    {
+                        let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                            "activation de sortie annulée avant transmission".to_owned(),
+                        )));
+                        continue;
+                    }
+                }
+                // Before transmitting any non-zero `0xF0`, mark output state uncertain until a fresh
+                // `ST50` confirms the actual hardware state (`Point 1`).
+                if let Ok(mut guard) = telemetry.lock() {
+                    if outputs_low != 0 || outputs_high != 0 {
+                        guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                    } else {
+                        guard.outputs_disarm_state = OutputsDisarmState::Disarming;
+                    }
                 }
                 match exchange_st50(
                     &mut link,
@@ -2068,13 +2166,24 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                         }
                     }
                     Err(err) => {
-                        if outputs_low == 0 {
-                            if let Ok(mut guard) = telemetry.lock() {
-                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
-                            }
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
                         }
-                        record_error(telemetry, err.to_string());
-                        let _ = reply.send(Err(err));
+                        let msg = if outputs_low != 0 || outputs_high != 0 {
+                            // Activation may have taken effect on the controller; attempt disarm immediately (`Point 1`).
+                            match disarm_outputs_on_link(&mut link, telemetry) {
+                                Ok(_) => format!(
+                                    "réponse d'activation sorties perdue ({err}) ; coupure défensive OUT=0x00 confirmée"
+                                ),
+                                Err(disarm_err) => format!(
+                                    "réponse d'activation sorties perdue ({err}) ; COUPURE SORTIES NON CONFIRMÉE ({disarm_err})"
+                                ),
+                            }
+                        } else {
+                            err.to_string()
+                        };
+                        record_error(telemetry, msg.clone());
+                        let _ = reply.send(Err(ProtocolError::Io(msg)));
                     }
                 }
             }
@@ -2084,13 +2193,15 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                 set_mask_high,
                 expected_stop_epoch,
                 deadline,
-                cancelled,
+                tx_state,
                 reply,
             }) => {
                 // Reject expired, cancelled, post-Stop, or unauthorized activations BEFORE touching USB (`Actions 1-3`).
-                if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                if tx_state.load(Ordering::SeqCst) != OUTPUT_CMD_QUEUED
+                    || Instant::now() >= deadline
+                {
                     let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
-                        "activation de sortie expirée avant exécution".to_owned(),
+                        "activation de sortie expirée avant transmission".to_owned(),
                     )));
                     continue;
                 }
@@ -2139,18 +2250,31 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                     )));
                     continue;
                 }
-                // Re-check Stop/cancellation right at the write boundary (`Action 1`).
-                if cancelled.load(Ordering::SeqCst)
-                    || Instant::now() >= deadline
+                // Re-check Stop/deadline/L7 and atomically claim IN_FLIGHT right at the write boundary (`Action 1`, `Point 2`).
+                if Instant::now() >= deadline
                     || expected_stop_epoch.is_some_and(|e| stop_epoch.load(Ordering::SeqCst) != e)
                     || !spindle_outputs_allowed.load(Ordering::SeqCst)
+                    || tx_state
+                        .compare_exchange(
+                            OUTPUT_CMD_QUEUED,
+                            OUTPUT_CMD_IN_FLIGHT,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_err()
                 {
                     let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
-                        "activation de sortie annulée juste avant écriture".to_owned(),
+                        "activation de sortie annulée juste avant transmission".to_owned(),
                     )));
                     continue;
                 }
                 let target_low = st_now.outputs_low | set_mask_low;
+                // Mark output state uncertain BEFORE writing `0xF0` so a lost reply NEVER leaves `ConfirmedOff` (`Point 1`).
+                if let Ok(mut guard) = telemetry.lock() {
+                    if target_low != 0 || set_mask_high != 0 {
+                        guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                    }
+                }
                 match exchange_st50(
                     &mut link,
                     &V2xxControlCommand::SetOutputs {
@@ -2174,8 +2298,24 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                         }
                     }
                     Err(err) => {
-                        record_error(telemetry, err.to_string());
-                        let _ = reply.send(Err(err));
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                        }
+                        let msg = if target_low != 0 || set_mask_high != 0 {
+                            // Activation may have been applied by V2xx; attempt disarm immediately (`Point 1`).
+                            match disarm_outputs_on_link(&mut link, telemetry) {
+                                Ok(_) => format!(
+                                    "réponse d'activation sortie perdue ({err}) ; coupure défensive OUT=0x00 confirmée"
+                                ),
+                                Err(disarm_err) => format!(
+                                    "réponse d'activation sortie perdue ({err}) ; COUPURE SORTIES NON CONFIRMÉE ({disarm_err})"
+                                ),
+                            }
+                        } else {
+                            err.to_string()
+                        };
+                        record_error(telemetry, msg.clone());
+                        let _ = reply.send(Err(ProtocolError::Io(msg)));
                     }
                 }
             }
@@ -2350,9 +2490,12 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                         }
                     }
                     Err(err) => {
-                        let had_outputs = telemetry.lock().is_ok_and(|g| g.outputs_low != 0);
-                        let msg = if had_outputs {
-                            // Always attempt `0xF0 00 00` disarm on idle read error while outputs were active (`Action 5`).
+                        let may_have_outputs = telemetry.lock().is_ok_and(|g| {
+                            g.outputs_low != 0
+                                || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
+                        });
+                        let msg = if may_have_outputs {
+                            // Always attempt `0xF0 00 00` disarm on idle read error whenever outputs were active or uncertain (`Action 5`, `Point 1`).
                             match disarm_outputs_on_link(&mut link, telemetry) {
                                 Ok(_) => format!(
                                     "perte sondage 0xE0 : {err} ; coupure sorties OUT=0x00 confirmée"

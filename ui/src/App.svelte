@@ -77,7 +77,7 @@
         message: mock.activeAlarmMessage ?? t('panels.alarmMsg'),
       });
     }
-    if (mock.liveMode && mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
+    if (mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
       list.push({
         code: 'OUTPUTS_UNCONFIRMED',
         severity: 'error',
@@ -156,15 +156,17 @@
 
   <!-- Barre d'outils d'atelier (scénarios masqués en mode machine réelle) -->
   <div class="sim-bar">
-    {#if mock.liveMode}
+    {#if mock.liveOutputsDisarmState === 'unconfirmed_unknown'}
+      <span class="sim-badge live level7">
+        ALERTE SORTIES · Coupure OUT=0x00 non confirmée par ST50 !
+      </span>
+    {:else if mock.liveMode}
       <span
         class="sim-badge live"
         class:level6={mock.liveDryRunUnlocked && !mock.liveSpindleUnlocked}
         class:level7={mock.liveSpindleUnlocked}
       >
-        {#if mock.liveOutputsDisarmState === 'unconfirmed_unknown'}
-          ALERTE SORTIES · Coupure OUT=0x00 non confirmée par ST50 !
-        {:else if mock.liveSpindleUnlocked}
+        {#if mock.liveSpindleUnlocked}
           LEVEL 7 · Broche & Sorties (M15 · {mock.spindleRunning
             ? `OUT1=1${mock.spindleRpmConfirmed ? ` · COM7 ${mock.spindleRpmConfirmed} tr/min` : ''} · rotation non mesurée`
             : 'OUT1=0 · arrêt non mesuré'})
