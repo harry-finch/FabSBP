@@ -105,3 +105,687 @@ fn m15_start_guard_detects_spindle_key_off_vfd_fault_and_rpm_mismatch() {
         SpindleStartGuardDecision::BlockMotion { .. }
     ));
 }
+
+#[test]
+fn m15_live_spindle_write_denies_level6_and_out_of_range_before_usb() {
+    let err_auth = fabsbp_protocol::live_spindle::set_and_verify_spindle_rpm(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        12_000,
+        6_000,
+        18_000,
+    )
+    .expect_err("LEVEL 6 must never write COM7 RPM");
+    assert!(matches!(err_auth, ProtocolError::AuthorityDenied { .. }));
+
+    let err_range = fabsbp_protocol::live_spindle::set_and_verify_spindle_rpm(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        25_000,
+        6_000,
+        18_000,
+    )
+    .expect_err("out-of-range RPM must fail before opening USB");
+    assert!(matches!(
+        err_range,
+        ProtocolError::PreFlightSafetyBlocked(_)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Real worker + `execute_dry_run_job` integration harness over fake V2xx wire
+// (`AUD-001`, `AUD-002`, `AUD-003`, `AUD-005`)
+// ---------------------------------------------------------------------------
+
+use fabsbp_protocol::live_dry_run::{
+    LiveDryRunJob, LiveDryRunStep, LiveJobEvent, LiveJobPhase, LEVEL7_SPINDLE_OUTPUT_MASK,
+};
+use fabsbp_protocol::live_manual::{LiveV2xxManualSession, OutputsDisarmState};
+use fabsbp_protocol::live_readonly::{DiscoveredShopBotUsb, ShopBotUsbRole, V2xxByteLink};
+use fabsbp_protocol::live_spindle::SpindleRpmPort;
+use fabsbp_protocol::motion_planner::{AxisDynamics, ContourConfig};
+use fabsbp_protocol::v2xx::{
+    decode_step_stream, input_bits, output_bits, verify_motion_block, V2xxControlCommand,
+    V2XX_FIRMWARE_222,
+};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct WireState {
+    outputs_low: u8,
+    inputs_low: u8,
+    axis_steps: [i32; 3],
+    stream_buf: Vec<u8>,
+    reply_queue: VecDeque<Vec<u8>>,
+    f0_history: Vec<u8>,
+    fail_next_f9: bool,
+    fail_all_f0_zero: bool,
+    trigger_in4_on_poll_count: Option<usize>,
+    poll_count: usize,
+}
+
+impl WireState {
+    fn encode_st50(&self) -> Vec<u8> {
+        let mut buf = vec![0_u8; 50];
+        buf[0] = V2XX_FIRMWARE_222;
+        buf[1] = self.inputs_low;
+        buf[18..22].copy_from_slice(&self.axis_steps[0].to_be_bytes());
+        buf[22..26].copy_from_slice(&self.axis_steps[1].to_be_bytes());
+        buf[26..30].copy_from_slice(&self.axis_steps[2].to_be_bytes());
+        buf[49] = self.outputs_low;
+        buf
+    }
+
+    fn encode_ack6(&self) -> Vec<u8> {
+        vec![0x00, 0x07, self.inputs_low, 0x00, 0x00, 0x00]
+    }
+}
+
+struct MockV2xxWire {
+    state: Arc<Mutex<WireState>>,
+}
+
+impl MockV2xxWire {
+    fn new() -> (Self, Arc<Mutex<WireState>>) {
+        let state = Arc::new(Mutex::new(WireState {
+            inputs_low: input_bits::IN1_Z_PLATE, // IN1=1 (plate not touching)
+            ..WireState::default()
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl V2xxByteLink for MockV2xxWire {
+    fn bulk_write(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        let mut st = self.state.lock().unwrap();
+        if bytes.len() == 6 {
+            match V2xxControlCommand::decode(bytes)? {
+                V2xxControlCommand::ReadIdentity64 => {
+                    let mut id = vec![b' '; 64];
+                    let txt = b"ShopBot V2xx Mock";
+                    id[..txt.len()].copy_from_slice(txt);
+                    st.reply_queue.push_back(id);
+                }
+                V2xxControlCommand::PollStatus => {
+                    st.poll_count += 1;
+                    if let Some(n) = st.trigger_in4_on_poll_count {
+                        if st.poll_count >= n {
+                            st.inputs_low |= input_bits::IN4_STOP;
+                        }
+                    }
+                    let frame = st.encode_st50();
+                    st.reply_queue.push_back(frame);
+                }
+                V2xxControlCommand::SetOutputs { low, .. } => {
+                    st.f0_history.push(low);
+                    if low == 0 && st.fail_all_f0_zero {
+                        return Err(ProtocolError::Io(
+                            "panne USB injectée sur 0xF0 00 00".into(),
+                        ));
+                    }
+                    st.outputs_low = low;
+                    let frame = st.encode_st50();
+                    st.reply_queue.push_back(frame);
+                }
+                V2xxControlCommand::SetStreamBlockSize { .. } => {
+                    if st.fail_next_f9 {
+                        st.fail_next_f9 = false;
+                        return Err(ProtocolError::PreFlightSafetyBlocked(
+                            "défaut injecté sur 0xF9 après activation broche".into(),
+                        ));
+                    }
+                    st.stream_buf.clear();
+                    let frame = st.encode_st50();
+                    st.reply_queue.push_back(frame);
+                }
+                V2xxControlCommand::Raw6(_) | V2xxControlCommand::WriteAxisPositions(_) => {
+                    let frame = st.encode_st50();
+                    st.reply_queue.push_back(frame);
+                }
+            }
+            return Ok(());
+        }
+        if bytes.len() == 192 {
+            let payload = verify_motion_block(bytes)?;
+            st.stream_buf.extend_from_slice(payload);
+            let ack = st.encode_ack6();
+            st.reply_queue.push_back(ack);
+            if payload.contains(&0x78) {
+                if let Ok(decoded) = decode_step_stream(&st.stream_buf) {
+                    for ax in 0..3 {
+                        st.axis_steps[ax] += decoded.delta_steps[ax];
+                    }
+                }
+                st.stream_buf.clear();
+                let complete = st.encode_st50();
+                st.reply_queue.push_back(complete);
+            }
+            return Ok(());
+        }
+        Err(ProtocolError::Io(format!(
+            "trame inattendue {} B",
+            bytes.len()
+        )))
+    }
+
+    fn bulk_read_exact(
+        &mut self,
+        expected_len: usize,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let mut st = self.state.lock().unwrap();
+        let next = st
+            .reply_queue
+            .pop_front()
+            .ok_or_else(|| ProtocolError::Io(format!("aucune réponse prête ({expected_len} B)")))?;
+        assert_eq!(next.len(), expected_len, "mismatch reply len");
+        Ok(next)
+    }
+
+    fn vendor_out(&mut self, _request: u8, _value: u16, _data: &[u8]) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+}
+
+struct MockSpindlePort {
+    rpm: u16,
+}
+
+impl SpindleRpmPort for MockSpindlePort {
+    fn set_and_verify_rpm(
+        &mut self,
+        authority: HardwareAuthorityLevel,
+        target_rpm: u16,
+        min_rpm: u16,
+        max_rpm: u16,
+    ) -> Result<u16, ProtocolError> {
+        fabsbp_protocol::ensure_authority(
+            authority,
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+        )?;
+        self.rpm = target_rpm;
+        fabsbp_protocol::live_spindle::verify_spindle_start_guard_from_readback(
+            target_rpm, min_rpm, max_rpm, None, None,
+        )
+    }
+
+    fn read_and_verify_rpm(
+        &mut self,
+        _authority: HardwareAuthorityLevel,
+        min_rpm: u16,
+        max_rpm: u16,
+    ) -> Result<u16, ProtocolError> {
+        fabsbp_protocol::live_spindle::verify_spindle_start_guard_from_readback(
+            self.rpm, min_rpm, max_rpm, None, None,
+        )
+    }
+}
+
+fn mock_device() -> DiscoveredShopBotUsb {
+    DiscoveredShopBotUsb {
+        role: ShopBotUsbRole::V2xxController,
+        vendor_id: 0x10C4,
+        product_id: 0xEA60,
+        serial_number: Some("SB-MOCK".to_owned()),
+        product: Some("Mock V2xx".to_owned()),
+        manufacturer: None,
+        bus_id: "0".to_owned(),
+        device_address: 1,
+    }
+}
+
+fn wait_for_phase(session: &LiveV2xxManualSession, target: &[LiveJobPhase]) -> LiveJobPhase {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let phase = session.telemetry().job_phase;
+        if target.contains(&phase) {
+            return phase;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    session.telemetry().job_phase
+}
+
+fn sample_spindle_job(allow_spindle: bool) -> LiveDryRunJob {
+    let steps = if allow_spindle {
+        vec![
+            LiveDryRunStep::SpindleSetSpeed {
+                event_index: 0,
+                source_line: 1,
+                rpm: 14_000,
+            },
+            LiveDryRunStep::SpindleStart {
+                event_index: 1,
+                source_line: 2,
+            },
+            LiveDryRunStep::Linear {
+                event_index: 2,
+                source_line: 3,
+                target_steps: [100, 0, 0],
+                feed_mm_s: 20.0,
+                is_rapid: false,
+            },
+            LiveDryRunStep::SpindleStop {
+                event_index: 3,
+                source_line: 4,
+            },
+        ]
+    } else {
+        vec![
+            LiveDryRunStep::InhibitedOutput {
+                event_index: 0,
+                source_line: 1,
+                label: "TR,14000".to_owned(),
+            },
+            LiveDryRunStep::InhibitedOutput {
+                event_index: 1,
+                source_line: 2,
+                label: "C6".to_owned(),
+            },
+            LiveDryRunStep::Linear {
+                event_index: 2,
+                source_line: 3,
+                target_steps: [100, 0, 0],
+                feed_mm_s: 20.0,
+                is_rapid: false,
+            },
+            LiveDryRunStep::InhibitedOutput {
+                event_index: 3,
+                source_line: 4,
+                label: "C7".to_owned(),
+            },
+        ]
+    };
+    LiveDryRunJob {
+        run_id: 1,
+        source_file: "trophee-mini.sbp".to_owned(),
+        plan_sha256: "abc".to_owned(),
+        total_plan_events: 4,
+        initial_confirmed_events: 0,
+        planned_duration_s: 1.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: allow_spindle,
+        allowed_outputs_mask: if allow_spindle {
+            LEVEL7_SPINDLE_OUTPUT_MASK
+        } else {
+            0
+        },
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m15_aud001_worker_runs_l6_and_l7_spindle_job_and_disarms_on_fault() {
+    // 1. LEVEL 6 dry-run: zero 0xF0 commands emitted, completes cleanly.
+    let (wire_l6, st_l6) = MockV2xxWire::new();
+    let sess_l6 = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        wire_l6,
+        MockSpindlePort { rpm: 12_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess_l6
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            sample_spindle_job(false),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess_l6, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed
+    );
+    assert!(st_l6.lock().unwrap().f0_history.is_empty());
+    assert_eq!(sess_l6.telemetry().axis_steps, [100, 0, 0]);
+    sess_l6.disconnect();
+
+    // 2. LEVEL 7 nominal (TR + C6 + Linear + C7): MUST pass prepare_stream_192 with OUT=0x09 and finish with OUT=0x00!
+    let (wire_l7, st_l7) = MockV2xxWire::new();
+    let sess_l7 = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_l7,
+        MockSpindlePort { rpm: 12_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess_l7.set_spindle_outputs_allowed(true);
+    sess_l7
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            sample_spindle_job(true),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess_l7, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed,
+        "L7 job must succeed after spindle start (err={:?})",
+        sess_l7.telemetry().last_error
+    );
+    let tel7 = sess_l7.telemetry();
+    assert_eq!(tel7.axis_steps, [100, 0, 0]);
+    assert_eq!(tel7.spindle_rpm_confirmed, Some(14_000));
+    assert_eq!(tel7.outputs_low, 0);
+    assert_eq!(tel7.outputs_disarm_state, OutputsDisarmState::ConfirmedOff);
+    assert_eq!(st_l7.lock().unwrap().f0_history, vec![0x09, 0x00, 0x00]);
+    sess_l7.disconnect();
+
+    // 3. Fault right after OUT1|OUT4 activation: worker MUST automatically send `0xF0 00 00`!
+    let (wire_fault, st_fault) = MockV2xxWire::new();
+    st_fault.lock().unwrap().fail_next_f9 = true;
+    let sess_fault = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_fault,
+        MockSpindlePort { rpm: 12_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess_fault.set_spindle_outputs_allowed(true);
+    sess_fault
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            sample_spindle_job(true),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(
+            &sess_fault,
+            &[LiveJobPhase::Completed, LiveJobPhase::Faulted]
+        ),
+        LiveJobPhase::Faulted
+    );
+    assert_eq!(st_fault.lock().unwrap().outputs_low, 0);
+    assert_eq!(st_fault.lock().unwrap().f0_history, vec![0x09, 0x00]);
+    assert_eq!(
+        sess_fault.telemetry().outputs_disarm_state,
+        OutputsDisarmState::ConfirmedOff
+    );
+    sess_fault.disconnect();
+
+    // 4. Fault AND disarm fails -> telemetry MUST expose `OutputsDisarmState::UnconfirmedUnknown`!
+    let (wire_unc, st_unc) = MockV2xxWire::new();
+    {
+        let mut g = st_unc.lock().unwrap();
+        g.fail_next_f9 = true;
+        g.fail_all_f0_zero = true;
+    }
+    let sess_unc = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_unc,
+        MockSpindlePort { rpm: 12_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess_unc.set_spindle_outputs_allowed(true);
+    sess_unc
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            sample_spindle_job(true),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess_unc, &[LiveJobPhase::Faulted]),
+        LiveJobPhase::Faulted
+    );
+    assert_eq!(
+        sess_unc.telemetry().outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown
+    );
+    assert!(sess_unc
+        .telemetry()
+        .last_error
+        .as_deref()
+        .is_some_and(|m| m.contains("COUPURE SORTIES NON CONFIRMÉE")));
+    sess_unc.disconnect();
+}
+
+#[test]
+fn m15_aud002_idle_stop_disarms_spindle_partial_clear_preserves_dust_and_dwell_detects_in4() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort { rpm: 14_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // 1. Activate spindle (OUT1|OUT4 = 0x09) + dust (OUT5 = 0x10) = 0x19.
+    let mask_spindle = output_bits::OUT1_SPINDLE | output_bits::OUT4_AUX;
+    let mask_dust = 1_u8 << 4; // OUT5
+    assert_eq!(
+        sess.set_outputs(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            mask_spindle | mask_dust,
+            0
+        )
+        .unwrap(),
+        0x19
+    );
+
+    // 2. Partial clear of spindle ONLY (`clear_output_bits`) succeeds AND preserves OUT5 dust!
+    assert_eq!(sess.clear_output_bits(mask_spindle, 0).unwrap(), mask_dust);
+    assert_eq!(st.lock().unwrap().outputs_low, mask_dust);
+
+    // 3. Re-enable spindle, then fire general Stop while IDLE -> MUST cut ALL outputs to 0x00!
+    assert_eq!(
+        sess.set_outputs(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            mask_spindle | mask_dust,
+            0
+        )
+        .unwrap(),
+        0x19
+    );
+    sess.stop_handle().trigger_stop();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && st.lock().unwrap().outputs_low != 0 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        st.lock().unwrap().outputs_low,
+        0,
+        "general Stop at idle MUST cut manual spindle + outputs"
+    );
+    assert_eq!(
+        sess.telemetry().outputs_disarm_state,
+        OutputsDisarmState::ConfirmedOff
+    );
+
+    // 4. IN4 triggered during a 2-second Dwell MUST abort quickly instead of sleeping through!
+    {
+        let mut g = st.lock().unwrap();
+        g.trigger_in4_on_poll_count = Some(g.poll_count + 2);
+    }
+    let dwell_job = LiveDryRunJob {
+        run_id: 2,
+        source_file: "dwell.sbp".to_owned(),
+        plan_sha256: "dwell".to_owned(),
+        total_plan_events: 1,
+        initial_confirmed_events: 0,
+        planned_duration_s: 2.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![LiveDryRunStep::Dwell {
+            event_index: 0,
+            source_line: 1,
+            duration_s: 3.0,
+        }],
+    };
+    let t0 = Instant::now();
+    sess.start_dry_run_job(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        dwell_job,
+    )
+    .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Faulted, LiveJobPhase::Completed]),
+        LiveJobPhase::Faulted
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(1500),
+        "IN4 during dwell must abort promptly, took {:?}",
+        t0.elapsed()
+    );
+    sess.disconnect();
+}
+
+#[test]
+fn m15_aud003_relock_blocks_late_activation_and_reports_unconfirmed_disarm() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort { rpm: 14_000 },
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+    assert_eq!(
+        sess.set_outputs(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0
+        )
+        .unwrap(),
+        LEVEL7_SPINDLE_OUTPUT_MASK
+    );
+
+    // Revoke L7 -> any subsequent activation is refused immediately.
+    sess.set_spindle_outputs_allowed(false);
+    assert!(sess
+        .set_outputs(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK | (1 << 4),
+            0
+        )
+        .is_err());
+
+    // Simulate failed `0xF0 00 00` during re-lock -> MUST return Err AND mark `UnconfirmedUnknown`!
+    st.lock().unwrap().fail_all_f0_zero = true;
+    assert!(sess.clear_all_outputs().is_err());
+    assert_eq!(
+        sess.telemetry().outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown
+    );
+    sess.disconnect();
+}
+
+#[test]
+fn m15_aud005_reentry_moves_never_advance_sbp_event_confirmed_on_interruption() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        wire,
+        MockSpindlePort { rpm: 12_000 },
+        mock_device(),
+    )
+    .unwrap();
+
+    // Recovery job starting from event 9: 3 ReentryMoves, then real SBP event_index 9.
+    // Inject a fault on the 4th stream (i.e. right AFTER all 3 ReentryMoves completed, BEFORE event 9 runs!).
+    let job = LiveDryRunJob {
+        run_id: 42,
+        source_file: "reprise.sbp".to_owned(),
+        plan_sha256: "reprise".to_owned(),
+        total_plan_events: 12,
+        initial_confirmed_events: 9,
+        planned_duration_s: 1.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![
+            LiveDryRunStep::ReentryMove {
+                stage: "retract_safe_z".to_owned(),
+                target_steps: [0, 0, 500],
+                feed_mm_s: 15.0,
+            },
+            LiveDryRunStep::ReentryMove {
+                stage: "position_xy_at_safe_z".to_owned(),
+                target_steps: [200, 100, 500],
+                feed_mm_s: 25.0,
+            },
+            LiveDryRunStep::ReentryMove {
+                stage: "plunge_to_entry_z".to_owned(),
+                target_steps: [200, 100, 100],
+                feed_mm_s: 12.0,
+            },
+            // Programmed Dwell followed by first remaining SBP move (event_index 9).
+            // Trigger IN4 during the dwell right after re-entry completes.
+            LiveDryRunStep::Dwell {
+                event_index: 9,
+                source_line: 10,
+                duration_s: 2.0,
+            },
+        ],
+    };
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let token = sess
+        .reserve_dry_run_job(HardwareAuthorityLevel::Level6AutomatedNonCuttingJob)
+        .unwrap();
+    // Arm IN4 after the 3 re-entry moves' polls so it fires during the dwell before event 9 finishes.
+    {
+        let mut g = st.lock().unwrap();
+        g.trigger_in4_on_poll_count = Some(g.poll_count + 5);
+    }
+    sess.launch_reserved_dry_run_job(token, job, Some(ev_tx))
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Faulted, LiveJobPhase::Completed]),
+        LiveJobPhase::Faulted
+    );
+
+    let events: Vec<LiveJobEvent> = ev_rx.try_iter().collect();
+    let reentry_stages: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            LiveJobEvent::RecoveryReentryStepCompleted { stage, .. } => Some(stage.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reentry_stages,
+        vec![
+            "retract_safe_z",
+            "position_xy_at_safe_z",
+            "plunge_to_entry_z"
+        ]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, LiveJobEvent::EventConfirmed { .. })),
+        "preparatory ReentryMoves MUST NEVER emit EventConfirmed! got: {events:?}"
+    );
+    assert_eq!(sess.telemetry().job_confirmed_events, 9);
+    sess.disconnect();
+}

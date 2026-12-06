@@ -657,7 +657,17 @@ fn expand_geometry(
                 });
                 pending_hard_stop = true;
             }
-            LiveDryRunStep::InhibitedOutput { .. } => {
+            LiveDryRunStep::ReentryMove { target_steps, .. } => {
+                if let Some(last) = raw_elems.last_mut() {
+                    last.hard_stop_after = true;
+                }
+                cur = steps_to_mm(*target_steps);
+                pending_hard_stop = true;
+            }
+            LiveDryRunStep::InhibitedOutput { .. }
+            | LiveDryRunStep::SpindleSetSpeed { .. }
+            | LiveDryRunStep::SpindleStart { .. }
+            | LiveDryRunStep::SpindleStop { .. } => {
                 if let Some(last) = raw_elems.last_mut() {
                     last.hard_stop_after = true;
                 }
@@ -1228,7 +1238,13 @@ pub fn plan_dry_run_preview(
                     .segments,
                 );
             }
-            LiveDryRunStep::InhibitedOutput { .. } => {}
+            LiveDryRunStep::ReentryMove { target_steps, .. } => {
+                pos = target_steps;
+            }
+            LiveDryRunStep::InhibitedOutput { .. }
+            | LiveDryRunStep::SpindleSetSpeed { .. }
+            | LiveDryRunStep::SpindleStart { .. }
+            | LiveDryRunStep::SpindleStop { .. } => {}
         }
         rest = &rest[1..];
     }
@@ -1534,7 +1550,8 @@ pub fn reference_primitives_from_steps(
                 target_steps,
                 is_rapid: true,
                 ..
-            } => {
+            }
+            | LiveDryRunStep::ReentryMove { target_steps, .. } => {
                 cur = steps_to_mm(*target_steps);
             }
             LiveDryRunStep::Arc {
@@ -1577,7 +1594,10 @@ pub fn reference_primitives_from_steps(
             }
             LiveDryRunStep::Dwell { .. }
             | LiveDryRunStep::OperatorPause { .. }
-            | LiveDryRunStep::InhibitedOutput { .. } => {}
+            | LiveDryRunStep::InhibitedOutput { .. }
+            | LiveDryRunStep::SpindleSetSpeed { .. }
+            | LiveDryRunStep::SpindleStart { .. }
+            | LiveDryRunStep::SpindleStop { .. } => {}
         }
     }
     prims

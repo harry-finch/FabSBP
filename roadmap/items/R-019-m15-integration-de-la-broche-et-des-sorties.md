@@ -2,7 +2,7 @@
 id: R-019
 titre: "M15 — Intégration de la broche et des sorties"
 resume: "Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée."
-statut: specifiee
+statut: a-tester
 jalon: M15
 cree: 2026-11-29
 maj: 2026-12-06

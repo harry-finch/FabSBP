@@ -1,16 +1,34 @@
-//! Durable storage for named / per-file XY work-origin presets (`R-029`).
+//! Durable storage for named / per-file XY work-origin presets (`R-029`, `AUD-009`).
 //!
 //! Safety invariants:
 //! - Presets store ONLY absolute **machine** XY coordinates (`machine_x_mm`, `machine_y_mm`),
 //!   captured strictly while `X` and `Y` are homed (`Trusted`) and `X0`/`Y0` are trusted.
+//! - Each preset records its exact provenance (`live_machine`, `simulated`, or `legacy_unverified`
+//!   for older JSON entries) and active machine profile identity (`profile_id`, `profile_revision`).
+//! - In-memory state is published STRICTLY AFTER atomic disk persistence succeeds; an unreadable
+//!   or corrupt JSON file is surfaced explicitly (`load_error`) and never silently overwritten.
 //! - Restoration is ALWAYS explicit (never silent on `.sbp` load), requires `XY` homed,
 //!   and NEVER modifies or trusts `Z0` while `z_has_switch = false`.
 
 use crate::DaemonError;
 use fabsbp_core::ZReferenceSurface;
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Origin provenance of a saved XY work-origin preset (`AUD-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkOriginProvenance {
+    /// Captured from a real homed ShopBot V2xx controller (`ST50`).
+    LiveMachine,
+    /// Captured in offline simulation mode (`LEVEL 0`).
+    Simulated,
+    /// Legacy preset loaded from an older file without provenance metadata ("provenance à confirmer").
+    #[default]
+    LegacyUnverified,
+}
 
 /// One saved absolute-machine XY work origin (per `.sbp` file or reusable fixture/jig).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +44,15 @@ pub struct WorkOriginPreset {
     pub saved_at_epoch_ms: u64,
     #[serde(default)]
     pub note: Option<String>,
+    /// Honest capture provenance (`live_machine`, `simulated`, or `legacy_unverified`, `AUD-009`).
+    #[serde(default)]
+    pub provenance: WorkOriginProvenance,
+    /// Active machine profile ID at capture time, when recorded (`AUD-009`).
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Active machine profile revision at capture time, when recorded (`AUD-009`).
+    #[serde(default)]
+    pub profile_revision: Option<u32>,
 }
 
 /// Default persistent JSON path (`~/.fabsbp/work-origins.json`).
@@ -42,14 +69,29 @@ pub fn default_work_origins_path() -> PathBuf {
 pub struct WorkOriginStore {
     path: PathBuf,
     presets: Vec<WorkOriginPreset>,
+    load_error: Option<String>,
 }
 
 impl WorkOriginStore {
-    /// Opens or initializes a preset store at `path` (missing file starts empty).
+    /// Opens or initializes a preset store at `path`.
+    ///
+    /// - Missing file (`NotFound`) starts cleanly empty with `load_error = None`.
+    /// - Unreadable or corrupt JSON preserves `load_error = Some(...)` so the UI surfaces it
+    ///   and refuses to silently overwrite the damaged file (`AUD-009`).
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
-        let presets = load_presets_from_disk(&path).unwrap_or_default();
-        Self { path, presets }
+        match load_presets_from_disk(&path) {
+            Ok(presets) => Self {
+                path,
+                presets,
+                load_error: None,
+            },
+            Err(err) => Self {
+                path,
+                presets: Vec::new(),
+                load_error: Some(err),
+            },
+        }
     }
 
     #[must_use]
@@ -58,12 +100,18 @@ impl WorkOriginStore {
     }
 
     #[must_use]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    #[must_use]
     pub fn get(&self, id: &str) -> Option<&WorkOriginPreset> {
         self.presets.iter().find(|p| p.id == id)
     }
 
-    /// Saves or updates a preset by normalized ID, persisting atomically to disk.
-    #[allow(clippy::similar_names)]
+    /// Saves or updates a preset by normalized ID, persisting atomically to disk BEFORE
+    /// mutating in-memory state (`AUD-009`).
+    #[allow(clippy::similar_names, clippy::too_many_arguments)]
     pub fn upsert(
         &mut self,
         name: &str,
@@ -72,7 +120,15 @@ impl WorkOriginStore {
         machine_y_mm: f64,
         preferred_z_surface: Option<ZReferenceSurface>,
         note: Option<String>,
+        provenance: WorkOriginProvenance,
+        profile_id: Option<String>,
+        profile_revision: Option<u32>,
     ) -> Result<WorkOriginPreset, DaemonError> {
+        if let Some(ref err) = self.load_error {
+            return Err(DaemonError::Ipc(format!(
+                "enregistrement refusé pour protéger le fichier existant illisible : {err}"
+            )));
+        }
         let clean_name = name.trim();
         if clean_name.is_empty() {
             return Err(DaemonError::Ipc(
@@ -99,59 +155,82 @@ impl WorkOriginStore {
             preferred_z_surface,
             saved_at_epoch_ms,
             note: note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            provenance,
+            profile_id,
+            profile_revision,
         };
-        if let Some(existing) = self.presets.iter_mut().find(|p| p.id == id) {
+        let mut candidate = self.presets.clone();
+        if let Some(existing) = candidate.iter_mut().find(|p| p.id == id) {
             *existing = preset.clone();
         } else {
-            self.presets.push(preset.clone());
+            candidate.push(preset.clone());
         }
-        self.presets
-            .sort_by(|a, b| b.saved_at_epoch_ms.cmp(&a.saved_at_epoch_ms));
-        self.persist()?;
+        candidate.sort_by(|a, b| b.saved_at_epoch_ms.cmp(&a.saved_at_epoch_ms));
+        // Persist BEFORE publishing to in-memory `self.presets` (`AUD-009`).
+        persist_presets(&self.path, &candidate)?;
+        self.presets = candidate;
         Ok(preset)
     }
 
-    /// Deletes a preset by ID and persists to disk.
+    /// Deletes a preset by ID, persisting atomically to disk BEFORE mutating memory (`AUD-009`).
     pub fn delete(&mut self, id: &str) -> Result<bool, DaemonError> {
-        let before = self.presets.len();
-        self.presets.retain(|p| p.id != id);
-        let removed = self.presets.len() != before;
+        if let Some(ref err) = self.load_error {
+            return Err(DaemonError::Ipc(format!(
+                "suppression refusée pour protéger le fichier existant illisible : {err}"
+            )));
+        }
+        let mut candidate = self.presets.clone();
+        let before = candidate.len();
+        candidate.retain(|p| p.id != id);
+        let removed = candidate.len() != before;
         if removed {
-            self.persist()?;
+            persist_presets(&self.path, &candidate)?;
+            self.presets = candidate;
         }
         Ok(removed)
     }
-
-    fn persist(&self) -> Result<(), DaemonError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                DaemonError::Ipc(format!(
-                    "création dossier repères XY {} échouée : {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-        let json = serde_json::to_string_pretty(&self.presets)
-            .map_err(|e| DaemonError::Ipc(format!("sérialisation repères XY échouée : {e}")))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json).map_err(|e| {
-            DaemonError::Ipc(format!(
-                "écriture repères XY {} échouée : {e}",
-                tmp_path.display()
-            ))
-        })?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            DaemonError::Ipc(format!(
-                "remplacement atomique {} échoué : {e}",
-                self.path.display()
-            ))
-        })
-    }
 }
 
-fn load_presets_from_disk(path: &Path) -> Option<Vec<WorkOriginPreset>> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Vec<WorkOriginPreset>>(&raw).ok()
+fn persist_presets(path: &Path, presets: &[WorkOriginPreset]) -> Result<(), DaemonError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            DaemonError::Ipc(format!(
+                "création dossier repères XY {} échouée : {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let json = serde_json::to_string_pretty(presets)
+        .map_err(|e| DaemonError::Ipc(format!("sérialisation repères XY échouée : {e}")))?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json).map_err(|e| {
+        DaemonError::Ipc(format!(
+            "écriture repères XY {} échouée : {e}",
+            tmp_path.display()
+        ))
+    })?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        DaemonError::Ipc(format!(
+            "remplacement atomique {} échoué : {e}",
+            path.display()
+        ))
+    })
+}
+
+fn load_presets_from_disk(path: &Path) -> Result<Vec<WorkOriginPreset>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "fichier repères XY illisible ({}) : {err}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str::<Vec<WorkOriginPreset>>(&raw)
+        .map_err(|err| format!("fichier repères XY corrompu ({}) : {err}", path.display()))
 }
 
 fn slugify_id(name: &str) -> String {

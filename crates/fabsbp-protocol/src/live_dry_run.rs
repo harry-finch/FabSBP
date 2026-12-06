@@ -12,11 +12,13 @@
 
 use crate::live_manual::{
     await_completion_and_idle, encode_ramped_linear_steps, exchange_st50, execute_move_segments,
-    pack_stream_192, prepare_stream_192, push_interpolated_segment_steps, set_active_op,
-    LiveV2xxTelemetry, ManualMoveSegment, PositionProvenance, MANUAL_MAX_SPEED_XY_MM_S,
-    MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
+    execute_move_segments_with_outputs, pack_stream_192, prepare_stream_192,
+    push_interpolated_segment_steps, set_active_op, LiveV2xxTelemetry, ManualMoveSegment,
+    OutputsDisarmState, PositionProvenance, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S,
+    MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
-use crate::live_readonly::{Cp210xReadOnlyLink, IO_TIMEOUT};
+use crate::live_readonly::{V2xxByteLink, IO_TIMEOUT};
+use crate::live_spindle::SpindleRpmPort;
 use crate::motion_planner::{
     encode_cut_segments, plan_motion_steps, uses_historical_encoder, AxisDynamics, ContourConfig,
 };
@@ -24,11 +26,11 @@ use crate::stepgen::{
     mm_to_steps, steps_to_mm, STEPS_PER_MM_XY, STEPS_PER_MM_Z, V2XX_CUT_BLOCK_LEN,
 };
 use crate::v2xx::{
-    decode_step_stream, frame_motion_block, input_bits, verify_motion_block, V2xxControlCommand,
-    V2xxMotionAck6,
+    decode_step_stream, frame_motion_block, input_bits, output_bits, verify_motion_block,
+    V2xxControlCommand, V2xxMotionAck6,
 };
 use crate::ProtocolError;
-use fabsbp_core::Point3Mm;
+use fabsbp_core::{HardwareAuthorityLevel, Point3Mm};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
@@ -37,6 +39,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Qualified low-byte digital output mask allowed during `LEVEL 7` (`M15`) spindle execution:
+/// strictly `OUT1` (HSD spindle) + `OUT4` (auxiliary interlock), confirmed in M2 captures `06`/`08`.
+pub const LEVEL7_SPINDLE_OUTPUT_MASK: u8 = output_bits::OUT1_SPINDLE | output_bits::OUT4_AUX;
+
 /// Durable lifecycle & physical-confirmation event pushed directly by the V2xx worker thread
 /// to the daemon's journal writer (`INT-AUDIT-02.1`, strictly decoupled from UI polling).
 ///
@@ -44,16 +50,48 @@ use std::time::{Duration, Instant};
 /// step boundary — NEVER from `ACK6` ring-buffer projection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveJobEvent {
-    Started { run_id: u64 },
-    EventConfirmed { run_id: u64, completed_count: usize },
-    PauseConfirmed { run_id: u64 },
-    ManualJogDuringPause { run_id: u64, delta_mm: Point3Mm },
-    ReentryPrepared { run_id: u64 },
-    Resumed { run_id: u64 },
-    Completed { run_id: u64, total_events: usize },
-    Aborted { run_id: u64, detail: Option<String> },
-    ControllerLost { run_id: u64, detail: String },
-    Faulted { run_id: u64, detail: String },
+    Started {
+        run_id: u64,
+    },
+    EventConfirmed {
+        run_id: u64,
+        completed_count: usize,
+    },
+    /// Completed one preparatory recovery re-entry stage (`SafeZ`, `XY`, `Z`) WITHOUT advancing
+    /// the `.sbp` event cursor (`AUD-005`).
+    RecoveryReentryStepCompleted {
+        run_id: u64,
+        stage: String,
+    },
+    PauseConfirmed {
+        run_id: u64,
+    },
+    ManualJogDuringPause {
+        run_id: u64,
+        delta_mm: Point3Mm,
+    },
+    ReentryPrepared {
+        run_id: u64,
+    },
+    Resumed {
+        run_id: u64,
+    },
+    Completed {
+        run_id: u64,
+        total_events: usize,
+    },
+    Aborted {
+        run_id: u64,
+        detail: Option<String>,
+    },
+    ControllerLost {
+        run_id: u64,
+        detail: String,
+    },
+    Faulted {
+        run_id: u64,
+        detail: String,
+    },
 }
 
 /// Operator action queued while a `LEVEL 6` dry-run job is in confirmed pause (`M14`).
@@ -147,15 +185,41 @@ pub enum LiveDryRunStep {
         source_line: usize,
         label: String,
     },
+    /// `LEVEL 7` (`M15`) Modbus RTU spindle RPM setpoint write + mandatory `0x0023` readback.
+    SpindleSetSpeed {
+        event_index: usize,
+        source_line: usize,
+        rpm: u16,
+    },
+    /// `LEVEL 7` (`M15`) spindle start (`OUT1` + `OUT4` verified in `ST50[49]`) + warmup dwell.
+    SpindleStart {
+        event_index: usize,
+        source_line: usize,
+    },
+    /// `LEVEL 7` (`M15`) spindle stop (`OUT1`/`OUT4` cleared to `0x00` and verified in `ST50[49]`).
+    SpindleStop {
+        event_index: usize,
+        source_line: usize,
+    },
+    /// Preparatory guided-recovery re-entry move (`SafeZ`, `XY`, or `Z`) that NEVER advances
+    /// the `.sbp` event confirmation cursor (`AUD-005`).
+    ReentryMove {
+        stage: String,
+        target_steps: [i32; 3],
+        feed_mm_s: f64,
+    },
 }
 
-/// Complete `LEVEL 6` dry-run job payload dispatched to the live V2xx worker thread.
+/// Complete `LEVEL 6` (or `LEVEL 7` when `allow_spindle_outputs == true`) job payload dispatched to the live V2xx worker thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveDryRunJob {
     pub run_id: u64,
     pub source_file: String,
     pub plan_sha256: String,
     pub total_plan_events: usize,
+    /// Number of `.sbp` events already physically confirmed prior to this run (`0` for fresh runs;
+    /// `recovery.resume_from_event_index` for guided recovery runs, `AUD-005`).
+    pub initial_confirmed_events: usize,
     pub planned_duration_s: f64,
     pub safe_z_machine_steps: i32,
     /// Effective profile XY velocity ceiling (`mm/s`), strictly enforced AFTER feed override (`AUD-108`).
@@ -166,7 +230,32 @@ pub struct LiveDryRunJob {
     pub contour_config: ContourConfig,
     /// Active per-axis velocity/acceleration dynamics resolved from machine profile (`R-035`).
     pub axis_dynamics: AxisDynamics,
+    /// Explicitly `false` in `LEVEL 6` (`OUT == 0x00` enforced); `true` ONLY when `LEVEL 7` (`M15`) is explicitly unlocked.
+    pub allow_spindle_outputs: bool,
+    /// Qualified output bitmask permitted during motion (`0x00` in `LEVEL 6`; `OUT1|OUT4` in `LEVEL 7`, `AUD-001`).
+    pub allowed_outputs_mask: u8,
+    /// Spindle spin-up dwell in seconds after `OUT1` activation (`M15`).
+    pub spindle_warmup_s: u8,
+    /// Minimum safe spindle RPM from active `MachineProfile`.
+    pub min_spindle_rpm: u16,
+    /// Maximum safe spindle RPM from active `MachineProfile`.
+    pub max_spindle_rpm: u16,
     pub steps: Vec<LiveDryRunStep>,
+}
+
+impl LiveDryRunJob {
+    /// Returns the strictly enforced output bitmask allowed during motion streams (`AUD-001`).
+    ///
+    /// Structurally guarantees `0x00` for any `LEVEL 6` dry-run job, and caps `LEVEL 7` strictly
+    /// to qualified `LEVEL7_SPINDLE_OUTPUT_MASK`.
+    #[must_use]
+    pub const fn effective_allowed_outputs_mask(&self) -> u8 {
+        if self.allow_spindle_outputs {
+            self.allowed_outputs_mask & LEVEL7_SPINDLE_OUTPUT_MASK
+        } else {
+            0
+        }
+    }
 }
 
 /// Returns `true` when `job` requires the unified contour/dynamics motion planner (`R-034`, `R-035`)
@@ -811,9 +900,37 @@ pub fn encode_dry_run_steps_offline(
                 cur = end_steps;
                 step_idx += 1;
             }
+            LiveDryRunStep::ReentryMove {
+                target_steps,
+                feed_mm_s,
+                ..
+            } => {
+                let delta = [
+                    target_steps[0] - cur[0],
+                    target_steps[1] - cur[1],
+                    target_steps[2] - cur[2],
+                ];
+                if delta != [0, 0, 0] {
+                    let blocks = encode_ramped_linear_steps(delta, *feed_mm_s)?;
+                    let blk_evs = vec![0; blocks.len()];
+                    chunks.push(OfflineEncodedChunk {
+                        event_indices: Vec::new(),
+                        source_lines: Vec::new(),
+                        start_steps: cur,
+                        end_steps: *target_steps,
+                        blocks,
+                        block_event_indices: blk_evs,
+                    });
+                }
+                cur = *target_steps;
+                step_idx += 1;
+            }
             LiveDryRunStep::Dwell { .. }
             | LiveDryRunStep::OperatorPause { .. }
-            | LiveDryRunStep::InhibitedOutput { .. } => {
+            | LiveDryRunStep::InhibitedOutput { .. }
+            | LiveDryRunStep::SpindleSetSpeed { .. }
+            | LiveDryRunStep::SpindleStart { .. }
+            | LiveDryRunStep::SpindleStop { .. } => {
                 step_idx += 1;
             }
         }
@@ -822,10 +939,11 @@ pub fn encode_dry_run_steps_offline(
     Ok(chunks)
 }
 
-/// Shared runtime controls for a `LEVEL 6` dry-run `.sbp` job.
+/// Shared runtime controls for a `LEVEL 6` / `LEVEL 7` automated `.sbp` job.
 pub struct DryRunControls<'a> {
     pub stop_flag: &'a Arc<AtomicBool>,
     pub abort_retract_stop_flag: &'a Arc<AtomicBool>,
+    pub spindle_outputs_allowed: &'a Arc<AtomicBool>,
     pub pause_flag: &'a Arc<AtomicBool>,
     pub resume_flag: &'a Arc<AtomicBool>,
     pub feed_override_pct: &'a Arc<AtomicU16>,
@@ -1345,12 +1463,13 @@ fn find_nearest_segment_index(
 fn check_contour_position(
     telemetry: &Mutex<LiveV2xxTelemetry>,
     expected: [i32; 3],
+    allowed_outputs_mask: u8,
 ) -> Result<(), ProtocolError> {
     if telemetry.lock().is_ok_and(|tel| {
         tel.position_provenance == PositionProvenance::ControllerSt50
             && tel.axis_steps == expected
             && !tel.in4_stop
-            && tel.outputs_low == 0
+            && (tel.outputs_low & !allowed_outputs_mask) == 0
     }) {
         return Ok(());
     }
@@ -1382,12 +1501,13 @@ fn interrupt_end_block(next_block: &[u8], continuation: usize) -> Result<Vec<u8>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_blocks_interruptible(
-    link: &mut Cp210xReadOnlyLink,
+fn stream_blocks_interruptible<L: V2xxByteLink>(
+    link: &mut L,
     start_steps: [i32; 3],
     blocks: &[Vec<u8>],
     cum_steps: &[[i32; 3]],
     block_event_indices: Option<&[usize]>,
+    allowed_outputs_mask: u8,
     job_start: Instant,
     paused_total_s: f64,
     controls: &DryRunControls<'_>,
@@ -1397,7 +1517,7 @@ fn stream_blocks_interruptible(
         return Ok(StreamOutcome::Finished);
     }
 
-    let _ = prepare_stream_192(link)?;
+    let _ = prepare_stream_192(link, allowed_outputs_mask)?;
     let total = blocks.len();
     let mut outcome = StreamOutcome::Finished;
     let mut continuation = 0;
@@ -1486,9 +1606,9 @@ fn stream_blocks_interruptible(
     }
 
     let st_complete = await_completion_and_idle(link, telemetry)?;
-    if st_complete.outputs_low != 0 {
+    if (st_complete.outputs_low & !allowed_outputs_mask) != 0 {
         return Err(ProtocolError::PreFlightSafetyBlocked(format!(
-            "alerte sécurité LEVEL 6 : OUT=0x{:02X} non nul pendant l'exécution",
+            "alerte sécurité sorties non autorisées pendant l'exécution : OUT=0x{:02X} (masque autorisé 0x{allowed_outputs_mask:02X})",
             st_complete.outputs_low
         )));
     }
@@ -1502,8 +1622,8 @@ fn stream_blocks_interruptible(
     Ok(outcome)
 }
 
-fn safe_retract_z(
-    link: &mut Cp210xReadOnlyLink,
+fn safe_retract_z<L: V2xxByteLink>(
+    link: &mut L,
     safe_z_steps: i32,
     max_z_mm_s: f64,
     stop_flag: &Arc<AtomicBool>,
@@ -1533,9 +1653,109 @@ enum PauseWaitOutcome {
     In4Fault,
 }
 
+fn set_spindle_outputs_checked<L: V2xxByteLink>(
+    link: &mut L,
+    low: u8,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<(), ProtocolError> {
+    if low == 0 {
+        if let Ok(mut guard) = telemetry.lock() {
+            guard.outputs_disarm_state = OutputsDisarmState::Disarming;
+        }
+    }
+    let st = match exchange_st50(link, &V2xxControlCommand::SetOutputs { low, high: 0 }) {
+        Ok(st) => st,
+        Err(err) => {
+            if low == 0 {
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                }
+            }
+            return Err(err);
+        }
+    };
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.apply_st50(&st);
+        if low == 0 && st.outputs_low != 0 {
+            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+        }
+    }
+    if st.outputs_low != low {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "miroir sorties ST50[49] incohérent : commandé 0x{low:02X}, relu 0x{:02X}",
+            st.outputs_low
+        )));
+    }
+    Ok(())
+}
+
+fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
+    link: &mut L,
+    spindle: &mut S,
+    job: &LiveDryRunJob,
+    controls: &DryRunControls<'_>,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<bool, ProtocolError> {
+    let mask = job.effective_allowed_outputs_mask();
+    if !job.allow_spindle_outputs || mask == 0 {
+        return Err(ProtocolError::AuthorityDenied {
+            active: HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            required: HardwareAuthorityLevel::Level7SpindleOutputControl,
+        });
+    }
+    if !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+        return Err(ProtocolError::PreFlightSafetyBlocked(
+            "LEVEL 7 reverrouillé — démarrage broche refusé".to_owned(),
+        ));
+    }
+    let confirmed_rpm = spindle.read_and_verify_rpm(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        job.min_spindle_rpm,
+        job.max_spindle_rpm,
+    )?;
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.spindle_rpm_confirmed = Some(confirmed_rpm);
+    }
+    set_spindle_outputs_checked(link, mask, telemetry)?;
+    set_active_op(
+        telemetry,
+        Some(&format!(
+            "Montée en régime broche ({confirmed_rpm} tr/min, {} s)...",
+            job.spindle_warmup_s
+        )),
+    );
+    let end_at = Instant::now() + Duration::from_secs(u64::from(job.spindle_warmup_s));
+    while Instant::now() < end_at {
+        if controls.stop_flag.load(Ordering::SeqCst) {
+            if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
+                return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                    "Stop pendant montée broche — coupure sorties non confirmée : {err}"
+                )));
+            }
+            return Ok(false);
+        }
+        let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+        if let Ok(mut guard) = telemetry.lock() {
+            guard.apply_st50(&st);
+        }
+        if st.in4_stop_triggered() {
+            controls.stop_flag.store(true, Ordering::SeqCst);
+            if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
+                return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                    "IN4 Stop pendant montée broche — coupure sorties non confirmée : {err}"
+                )));
+            }
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_lines)]
-fn wait_while_paused(
-    link: &mut Cp210xReadOnlyLink,
+fn wait_while_paused<L: V2xxByteLink, S: SpindleRpmPort>(
+    link: &mut L,
+    spindle: &mut S,
     job: &LiveDryRunJob,
     paused_steps: [i32; 3],
     pause_label: Option<&str>,
@@ -1543,6 +1763,14 @@ fn wait_while_paused(
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<PauseWaitOutcome, ProtocolError> {
     let run_id = job.run_id;
+    let was_spindle_on = job.allow_spindle_outputs
+        && telemetry
+            .lock()
+            .is_ok_and(|g| (g.outputs_low & output_bits::OUT1_SPINDLE) != 0);
+    if was_spindle_on {
+        set_active_op(telemetry, Some("Pause — coupure broche (OUT = 0x00)..."));
+        set_spindle_outputs_checked(link, 0, telemetry)?;
+    }
     // Retract Z cleanly to SafeZ just like SB3 (`05-pause-reprise-abandon.pcapng`).
     // Pass `controls.stop_flag` so pressing Stop during pause retract interrupts immediately (`AUD-006`).
     set_active_op(telemetry, Some("Pause — dégagement Z sécurité..."));
@@ -1765,15 +1993,42 @@ fn wait_while_paused(
             cruise_speed_mm_s: xy_reentry_speed,
         });
     }
-    let dz = paused_steps[2] - cur[2];
-    if dz != 0 {
-        reentry.push(ManualMoveSegment {
-            delta_steps: [0, 0, dz],
-            cruise_speed_mm_s: z_reentry_speed,
-        });
-    }
     if !reentry.is_empty() {
         execute_move_segments(link, &reentry, controls.stop_flag, telemetry)?;
+    }
+    if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+        return Ok(PauseWaitOutcome::In4Fault);
+    }
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        return Ok(PauseWaitOutcome::Aborted);
+    }
+    if was_spindle_on && !start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
+        return if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+            Ok(PauseWaitOutcome::In4Fault)
+        } else {
+            Ok(PauseWaitOutcome::Aborted)
+        };
+    }
+    let cur_z = telemetry
+        .lock()
+        .map_or(paused_steps[2], |g| g.axis_steps[2]);
+    let dz = paused_steps[2] - cur_z;
+    if dz != 0 {
+        let z_plunge_mask = if was_spindle_on {
+            job.effective_allowed_outputs_mask()
+        } else {
+            0
+        };
+        execute_move_segments_with_outputs(
+            link,
+            &[ManualMoveSegment {
+                delta_steps: [0, 0, dz],
+                cruise_speed_mm_s: z_reentry_speed,
+            }],
+            z_plunge_mask,
+            controls.stop_flag,
+            telemetry,
+        )?;
     }
     if telemetry.lock().is_ok_and(|g| g.in4_stop) {
         Ok(PauseWaitOutcome::In4Fault)
@@ -1785,14 +2040,15 @@ fn wait_while_paused(
 }
 
 #[allow(clippy::unnecessary_wraps)]
-fn clean_abort_disarm(
-    link: &mut Cp210xReadOnlyLink,
+fn clean_abort_disarm<L: V2xxByteLink>(
+    link: &mut L,
     job: &LiveDryRunJob,
     in4_fault: bool,
     controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
     let run_id = job.run_id;
+    let output_cut_err = set_spindle_outputs_checked(link, 0, telemetry).err();
     let outcome = run_abort_disarm_sequence(
         link,
         in4_fault,
@@ -1817,26 +2073,48 @@ fn clean_abort_disarm(
         |lnk| exchange_st50(lnk, &V2xxControlCommand::PollStatus),
     );
 
+    let confirmed_outputs_off = outcome
+        .final_status
+        .as_ref()
+        .is_some_and(|st| st.outputs_low == 0);
+    let mut final_errors: Vec<String> = Vec::new();
+    if let Some(ref err) = output_cut_err {
+        if !confirmed_outputs_off {
+            final_errors.push(format!("coupure sorties non confirmée : {err}"));
+        }
+    }
+    if let Some(ref detail) = outcome.error_detail {
+        final_errors.push(detail.clone());
+    }
+    let final_error_detail = if final_errors.is_empty() {
+        None
+    } else {
+        Some(final_errors.join(" ; "))
+    };
+    let final_phase = if confirmed_outputs_off && final_error_detail.is_none() {
+        outcome.phase
+    } else {
+        LiveJobPhase::Faulted
+    };
+
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.active_operation = None;
-        guard.job_phase = outcome.phase;
+        guard.job_phase = final_phase;
         if let Some(ref st) = outcome.final_status {
-            guard.outputs_low = st.outputs_low;
-            guard.inputs_low = st.inputs_low;
-            guard.inputs_high = st.inputs_high;
-            guard.in4_stop = st.in4_stop_triggered();
-            guard.axis_steps = st.axis_steps;
-            guard.last_st50_axis_steps = st.axis_steps;
-            guard.position_mm = steps_to_mm(st.axis_steps);
-            guard.position_provenance = PositionProvenance::ControllerSt50;
+            guard.apply_st50(st);
+            if st.outputs_low != 0 {
+                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+            }
+        } else {
+            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
         }
-        if let Some(ref detail) = outcome.error_detail {
+        if let Some(ref detail) = final_error_detail {
             guard.last_error = Some(detail.clone());
         }
     }
 
-    match outcome.phase {
+    match final_phase {
         LiveJobPhase::Aborted => emit_job_event(
             controls,
             LiveJobEvent::Aborted {
@@ -1848,7 +2126,7 @@ fn clean_abort_disarm(
             controls,
             LiveJobEvent::Faulted {
                 run_id,
-                detail: outcome.error_detail.unwrap_or_else(|| {
+                detail: final_error_detail.unwrap_or_else(|| {
                     "abandon incomplet (erreur dégagement/désarmement)".to_owned()
                 }),
             },
@@ -1857,14 +2135,16 @@ fn clean_abort_disarm(
     Ok(())
 }
 
-/// Executes a full compiled `.sbp` plan in `LEVEL 6` dry-run mode (`OUT == 0x00`).
+/// Executes a full compiled `.sbp` plan in `LEVEL 6` dry-run (`OUT == 0x00`) or `LEVEL 7` (`M15`) mode.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn execute_dry_run_job(
-    link: &mut Cp210xReadOnlyLink,
+pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
+    link: &mut L,
+    spindle: &mut S,
     job: &LiveDryRunJob,
     controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
+    let allowed_mask = job.effective_allowed_outputs_mask();
     // Do NOT clear `stop_flag` here (`AUD-005`): flags are reset atomically at admission
     // before enqueue, so a Stop issued between admission and worker pickup is never lost.
     if controls.stop_flag.load(Ordering::SeqCst) {
@@ -1887,7 +2167,7 @@ pub(crate) fn execute_dry_run_job(
     let st_pre = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
     if st_pre.outputs_low != 0 {
         return Err(ProtocolError::PreFlightSafetyBlocked(format!(
-            "sorties non nulles avant démarrage LEVEL 6 : OUT=0x{:02X}",
+            "sorties non nulles avant démarrage du job : OUT=0x{:02X}",
             st_pre.outputs_low
         )));
     }
@@ -1906,15 +2186,19 @@ pub(crate) fn execute_dry_run_job(
         guard.job_run_id = Some(job.run_id);
         guard.job_plan_sha256 = Some(job.plan_sha256.clone());
         guard.job_phase = LiveJobPhase::Running;
-        guard.job_projected_events = 0;
-        guard.job_confirmed_events = 0;
+        guard.job_projected_events = job.initial_confirmed_events;
+        guard.job_confirmed_events = job.initial_confirmed_events;
         guard.job_total_events = job.total_plan_events;
         guard.job_planned_duration_s = job.planned_duration_s;
         guard.job_elapsed_active_s = 0.0;
         guard.job_paused_s = 0.0;
         guard.inhibited_outputs_count = 0;
         guard.last_error = None;
-        guard.active_operation = Some(format!("À vide (L6) : {}", job.source_file));
+        guard.active_operation = Some(if job.allow_spindle_outputs {
+            format!("Broche active (L7) : {}", job.source_file)
+        } else {
+            format!("À vide (L6) : {}", job.source_file)
+        });
     }
     emit_job_event(controls, LiveJobEvent::Started { run_id: job.run_id });
 
@@ -1927,7 +2211,7 @@ pub(crate) fn execute_dry_run_job(
         if controls.pause_flag.load(Ordering::SeqCst) {
             let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
             let p0 = Instant::now();
-            let pause_res = wait_while_paused(link, job, cur, None, controls, telemetry)?;
+            let pause_res = wait_while_paused(link, spindle, job, cur, None, controls, telemetry)?;
             paused_total_s += p0.elapsed().as_secs_f64();
             match pause_res {
                 PauseWaitOutcome::Resumed => continue,
@@ -1990,6 +2274,7 @@ pub(crate) fn execute_dry_run_job(
                         &encoded.blocks,
                         &cumulative,
                         Some(&block_events),
+                        allowed_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -1997,7 +2282,7 @@ pub(crate) fn execute_dry_run_job(
                     )? {
                         StreamOutcome::Finished => {
                             if let Some(end) = cumulative.last() {
-                                check_contour_position(telemetry, *end)?;
+                                check_contour_position(telemetry, *end, allowed_mask)?;
                             }
                             break;
                         }
@@ -2012,9 +2297,10 @@ pub(crate) fn execute_dry_run_job(
                             expected,
                         } => {
                             let hold = Instant::now();
-                            check_contour_position(telemetry, expected)?;
-                            match wait_while_paused(link, job, expected, None, controls, telemetry)?
-                            {
+                            check_contour_position(telemetry, expected, allowed_mask)?;
+                            match wait_while_paused(
+                                link, spindle, job, expected, None, controls, telemetry,
+                            )? {
                                 PauseWaitOutcome::Aborted => {
                                     return clean_abort_disarm(
                                         link, job, false, controls, telemetry,
@@ -2025,7 +2311,7 @@ pub(crate) fn execute_dry_run_job(
                                 }
                                 PauseWaitOutcome::Resumed => {}
                             }
-                            check_contour_position(telemetry, expected)?;
+                            check_contour_position(telemetry, expected, allowed_mask)?;
                             next_segment += encoded.next_segment(consumed_bytes);
                             let requested = controls
                                 .feed_override_pct
@@ -2095,25 +2381,135 @@ pub(crate) fn execute_dry_run_job(
                 );
                 step_idx += 1;
             }
-            LiveDryRunStep::Dwell {
-                event_index,
-                duration_s,
-                ..
+            LiveDryRunStep::SpindleSetSpeed {
+                event_index, rpm, ..
             } => {
+                if !job.allow_spindle_outputs {
+                    return Err(ProtocolError::AuthorityDenied {
+                        active: HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+                        required: HardwareAuthorityLevel::Level7SpindleOutputControl,
+                    });
+                }
+                if !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+                    return Err(ProtocolError::PreFlightSafetyBlocked(
+                        "LEVEL 7 reverrouillé — consigne broche COM7 refusée".to_owned(),
+                    ));
+                }
                 set_active_op(
                     telemetry,
-                    Some(&format!("Pause programmée ({duration_s:.1} s)...")),
+                    Some(&format!("Consigne broche COM7 : {rpm} tr/min...")),
                 );
-                let end_at = Instant::now() + Duration::from_secs_f64(duration_s.max(0.0));
-                while Instant::now() < end_at {
-                    if controls.stop_flag.load(Ordering::SeqCst) {
-                        return clean_abort_disarm(link, job, false, controls, telemetry);
+                let confirmed_rpm = spindle.set_and_verify_rpm(
+                    HardwareAuthorityLevel::Level7SpindleOutputControl,
+                    *rpm,
+                    job.min_spindle_rpm,
+                    job.max_spindle_rpm,
+                )?;
+                let confirmed = *event_index + 1;
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.spindle_rpm_confirmed = Some(confirmed_rpm);
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
+                step_idx += 1;
+            }
+            LiveDryRunStep::SpindleStart { event_index, .. } => {
+                if !start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
+                    let in4 = telemetry.lock().is_ok_and(|g| g.in4_stop);
+                    return clean_abort_disarm(link, job, in4, controls, telemetry);
+                }
+                let confirmed = *event_index + 1;
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
+                step_idx += 1;
+            }
+            LiveDryRunStep::SpindleStop { event_index, .. } => {
+                set_active_op(telemetry, Some("Arrêt broche (OUT = 0x00)..."));
+                set_spindle_outputs_checked(link, 0, telemetry)?;
+                let confirmed = *event_index + 1;
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
+                step_idx += 1;
+            }
+            LiveDryRunStep::ReentryMove {
+                stage,
+                target_steps,
+                feed_mm_s,
+            } => {
+                let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                let delta = [
+                    target_steps[0] - cur[0],
+                    target_steps[1] - cur[1],
+                    target_steps[2] - cur[2],
+                ];
+                if delta == [0, 0, 0] {
+                    emit_job_event(
+                        controls,
+                        LiveJobEvent::RecoveryReentryStepCompleted {
+                            run_id: job.run_id,
+                            stage: stage.clone(),
+                        },
+                    );
+                    step_idx += 1;
+                    continue;
+                }
+                set_active_op(telemetry, Some(&format!("Ré-entrée reprise : {stage}...")));
+                let blocks = encode_ramped_linear_steps(delta, *feed_mm_s)?;
+                let cum_steps = compute_cumulative_block_steps(cur, &blocks);
+                match stream_blocks_interruptible(
+                    link,
+                    cur,
+                    &blocks,
+                    &cum_steps,
+                    None,
+                    0,
+                    job_start,
+                    paused_total_s,
+                    controls,
+                    telemetry,
+                )? {
+                    StreamOutcome::Finished => {
+                        // NEVER advances `job_confirmed_events` or emits `EventConfirmed` (`AUD-005`)!
+                        emit_job_event(
+                            controls,
+                            LiveJobEvent::RecoveryReentryStepCompleted {
+                                run_id: job.run_id,
+                                stage: stage.clone(),
+                            },
+                        );
+                        step_idx += 1;
                     }
-                    if controls.pause_flag.load(Ordering::SeqCst) {
-                        let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                    StreamOutcome::Paused { .. } => {
+                        let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
                         let p0 = Instant::now();
-                        let pause_res =
-                            wait_while_paused(link, job, cur, None, controls, telemetry)?;
+                        let pause_res = wait_while_paused(
+                            link, spindle, job, paused_at, None, controls, telemetry,
+                        )?;
                         paused_total_s += p0.elapsed().as_secs_f64();
                         match pause_res {
                             PauseWaitOutcome::Resumed => {}
@@ -2125,7 +2521,61 @@ pub(crate) fn execute_dry_run_job(
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    StreamOutcome::Aborted => {
+                        return clean_abort_disarm(link, job, false, controls, telemetry);
+                    }
+                    StreamOutcome::In4Fault => {
+                        return clean_abort_disarm(link, job, true, controls, telemetry);
+                    }
+                }
+            }
+            LiveDryRunStep::Dwell {
+                event_index,
+                duration_s,
+                ..
+            } => {
+                set_active_op(
+                    telemetry,
+                    Some(&format!("Pause programmée ({duration_s:.1} s)...")),
+                );
+                let end_at = Instant::now() + Duration::from_secs_f64(duration_s.max(0.0));
+                let mut last_poll = Instant::now()
+                    .checked_sub(Duration::from_millis(100))
+                    .unwrap_or_else(Instant::now);
+                while Instant::now() < end_at {
+                    if controls.stop_flag.load(Ordering::SeqCst) {
+                        return clean_abort_disarm(link, job, false, controls, telemetry);
+                    }
+                    if controls.pause_flag.load(Ordering::SeqCst) {
+                        let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                        let p0 = Instant::now();
+                        let pause_res =
+                            wait_while_paused(link, spindle, job, cur, None, controls, telemetry)?;
+                        paused_total_s += p0.elapsed().as_secs_f64();
+                        match pause_res {
+                            PauseWaitOutcome::Resumed => {}
+                            PauseWaitOutcome::Aborted => {
+                                return clean_abort_disarm(link, job, false, controls, telemetry);
+                            }
+                            PauseWaitOutcome::In4Fault => {
+                                return clean_abort_disarm(link, job, true, controls, telemetry);
+                            }
+                        }
+                    }
+                    // Poll hardware `IN4` Stop at ~10 Hz during timed dwells (`AUD-002`).
+                    if last_poll.elapsed() >= Duration::from_millis(100) {
+                        let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                            guard.poll_count = guard.poll_count.saturating_add(1);
+                        }
+                        if st.in4_stop_triggered() {
+                            controls.stop_flag.store(true, Ordering::SeqCst);
+                            return clean_abort_disarm(link, job, true, controls, telemetry);
+                        }
+                        last_poll = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(25));
                 }
                 let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
@@ -2158,7 +2608,7 @@ pub(crate) fn execute_dry_run_job(
                 };
                 let p0 = Instant::now();
                 let pause_res =
-                    wait_while_paused(link, job, cur, Some(&label), controls, telemetry)?;
+                    wait_while_paused(link, spindle, job, cur, Some(&label), controls, telemetry)?;
                 paused_total_s += p0.elapsed().as_secs_f64();
                 match pause_res {
                     PauseWaitOutcome::Resumed => {}
@@ -2232,6 +2682,7 @@ pub(crate) fn execute_dry_run_job(
                         &blocks,
                         &cum_steps,
                         None,
+                        allowed_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2260,8 +2711,9 @@ pub(crate) fn execute_dry_run_job(
                         StreamOutcome::Paused { .. } => {
                             let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
                             let p0 = Instant::now();
-                            let pause_res =
-                                wait_while_paused(link, job, paused_at, None, controls, telemetry)?;
+                            let pause_res = wait_while_paused(
+                                link, spindle, job, paused_at, None, controls, telemetry,
+                            )?;
                             paused_total_s += p0.elapsed().as_secs_f64();
                             match pause_res {
                                 PauseWaitOutcome::Resumed => {}
@@ -2337,6 +2789,7 @@ pub(crate) fn execute_dry_run_job(
                         &encoded.blocks,
                         &encoded.block_cum_steps,
                         Some(&encoded.block_event_indices),
+                        allowed_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2366,8 +2819,9 @@ pub(crate) fn execute_dry_run_job(
                             let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
                             let resume_offset = find_nearest_segment_index(cur, &chain, paused_at);
                             let p0 = Instant::now();
-                            let pause_res =
-                                wait_while_paused(link, job, paused_at, None, controls, telemetry)?;
+                            let pause_res = wait_while_paused(
+                                link, spindle, job, paused_at, None, controls, telemetry,
+                            )?;
                             paused_total_s += p0.elapsed().as_secs_f64();
                             match pause_res {
                                 PauseWaitOutcome::Resumed => {}
@@ -2444,6 +2898,7 @@ pub(crate) fn execute_dry_run_job(
                         &blocks,
                         &cum_steps,
                         None,
+                        allowed_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2473,8 +2928,9 @@ pub(crate) fn execute_dry_run_job(
                         StreamOutcome::Paused { .. } => {
                             let paused_at = telemetry.lock().map_or(arc_start, |g| g.axis_steps);
                             let p0 = Instant::now();
-                            let pause_res =
-                                wait_while_paused(link, job, paused_at, None, controls, telemetry)?;
+                            let pause_res = wait_while_paused(
+                                link, spindle, job, paused_at, None, controls, telemetry,
+                            )?;
                             paused_total_s += p0.elapsed().as_secs_f64();
                             match pause_res {
                                 PauseWaitOutcome::Resumed => {}
@@ -2508,7 +2964,10 @@ pub(crate) fn execute_dry_run_job(
         }
     }
 
-    // Final idle confirmation (`0xE0`), strictly verifying `OUT == 0x00` and no IN4 stop (`AUD-006`).
+    // Guarantee all outputs are cleared at job completion (`M15`), then verify `OUT == 0x00` in `ST50`.
+    if job.allow_spindle_outputs {
+        set_spindle_outputs_checked(link, 0, telemetry)?;
+    }
     let st_end = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
     if st_end.outputs_low != 0 {
         return Err(ProtocolError::PreFlightSafetyBlocked(format!(

@@ -17,8 +17,9 @@ use crate::live_dry_run::{
 };
 use crate::live_readonly::{
     find_unique_device, sanitize_ascii, Cp210xReadOnlyLink, DiscoveredShopBotUsb, ShopBotUsbRole,
-    SleepInhibitor, IO_TIMEOUT,
+    SleepInhibitor, V2xxByteLink, IO_TIMEOUT,
 };
+use crate::live_spindle::{LiveUsbSpindlePort, SpindleRpmPort};
 use crate::stepgen::{
     compute_timer_reload, steps_to_mm, STEPS_PER_MM_XY, STEPS_PER_MM_Z, V2XX_CUT_BLOCK_LEN,
     V2XX_PROBE_BLOCK_LEN,
@@ -79,6 +80,21 @@ pub enum PositionProvenance {
     ControllerSt50,
 }
 
+/// Honest confirmation status of digital outputs / spindle disarm (`AUD-001`, `AUD-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputsDisarmState {
+    /// `ST50[49] == 0x00` confirmed by controller readback.
+    #[default]
+    ConfirmedOff,
+    /// One or more digital outputs (`ST50[49] != 0x00`) are commanded active.
+    Active,
+    /// Disarm (`0xF0 00 00`) has been requested and awaits `ST50` confirmation.
+    Disarming,
+    /// Disarm failed, timed out, or communication was lost before `ST50[49] == 0x00` confirmation.
+    UnconfirmedUnknown,
+}
+
 /// Live telemetry snapshot continuously maintained by the background V2xx worker thread.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +110,9 @@ pub struct LiveV2xxTelemetry {
     pub inputs_low: u8,
     pub inputs_high: u8,
     pub outputs_low: u8,
+    /// Explicit disarm confirmation truth for digital outputs (`AUD-001`, `AUD-003`).
+    #[serde(default)]
+    pub outputs_disarm_state: OutputsDisarmState,
     pub in1_z_plate: bool,
     pub in2_x_prox: bool,
     pub in3_y_prox: bool,
@@ -127,6 +146,8 @@ pub struct LiveV2xxTelemetry {
     pub job_elapsed_active_s: f64,
     pub job_paused_s: f64,
     pub feed_override_pct: u16,
+    /// Confirmed spindle RPM read back from `COM7` Modbus (`0x0023`, NEVER fabricated).
+    pub spindle_rpm_confirmed: Option<u16>,
     pub blocks_buffered_total: u64,
     pub blocks_confirmed_total: u64,
     pub inhibited_outputs_count: u64,
@@ -136,7 +157,7 @@ pub struct LiveV2xxTelemetry {
 }
 
 impl LiveV2xxTelemetry {
-    fn apply_st50(&mut self, st: &V2xxStatus50) {
+    pub(crate) fn apply_st50(&mut self, st: &V2xxStatus50) {
         self.firmware_version = st.firmware_version;
         self.axis_steps = st.axis_steps;
         self.last_st50_axis_steps = st.axis_steps;
@@ -145,6 +166,11 @@ impl LiveV2xxTelemetry {
         self.inputs_low = st.inputs_low;
         self.inputs_high = st.inputs_high;
         self.outputs_low = st.outputs_low;
+        self.outputs_disarm_state = if st.outputs_low == 0 {
+            OutputsDisarmState::ConfirmedOff
+        } else {
+            OutputsDisarmState::Active
+        };
         self.in1_z_plate = st.in1_z_plate_high();
         self.in2_x_prox = st.in2_x_prox_triggered();
         self.in3_y_prox = st.in3_y_prox_triggered();
@@ -406,9 +432,23 @@ enum WorkerCommand {
         z_steps: i32,
         reply: mpsc::SyncSender<Result<i32, ProtocolError>>,
     },
+    SetOutputs {
+        authority: HardwareAuthorityLevel,
+        outputs_low: u8,
+        outputs_high: u8,
+        reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
+    },
+    /// Clears only the masked output bits without ever enabling a new bit (`AUD-002`).
+    ClearOutputBits {
+        mask_low: u8,
+        mask_high: u8,
+        reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
+    },
+    /// Priority disarm request emitted by general Stop when idle (`AUD-002`).
+    DisarmAllOutputs,
     RunDryRunJob {
         op_id: u64,
-        job: LiveDryRunJob,
+        job: Box<LiveDryRunJob>,
         event_tx: Option<mpsc::Sender<LiveJobEvent>>,
     },
     Disconnect,
@@ -448,6 +488,7 @@ impl Drop for ReservedJobToken<'_> {
 pub struct LiveStopHandle {
     stop_flag: Arc<AtomicBool>,
     abort_retract_stop_flag: Arc<AtomicBool>,
+    disarm_outputs_flag: Arc<AtomicBool>,
     arbitration: Arc<Mutex<WorkerArbitration>>,
     jog_lease: Arc<Mutex<JogLeaseState>>,
 }
@@ -464,17 +505,20 @@ impl LiveStopHandle {
         Self {
             stop_flag,
             abort_retract_stop_flag,
+            disarm_outputs_flag: Arc::new(AtomicBool::new(false)),
             arbitration,
             jog_lease,
         }
     }
 
-    /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping).
+    /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping),
+    /// AND flags priority output disarm so a manual spindle at idle is cut immediately (`AUD-002`).
     pub fn trigger_stop(&self) {
         let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
         if already_stopping {
             self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
         }
+        self.disarm_outputs_flag.store(true, Ordering::SeqCst);
         if let Ok(mut arb) = self.arbitration.lock() {
             arb.cancel_active();
         }
@@ -484,12 +528,16 @@ impl LiveStopHandle {
     }
 }
 
-/// Persistent handle to a live V2xx controller running at `LEVEL 5` (or `LEVEL 6` dry-run).
+/// Persistent handle to a live V2xx controller running at `LEVEL 5` (or `LEVEL 6` / `LEVEL 7`).
 pub struct LiveV2xxManualSession {
     tx: Sender<WorkerCommand>,
     stop_flag: Arc<AtomicBool>,
     /// Dedicated second-Stop flag allowing an operator to interrupt an abort's `SafeZ` retract (`INT-AUDIT-02.2`).
     abort_retract_stop_flag: Arc<AtomicBool>,
+    /// Priority output disarm trigger picked up by the worker even when idle (`AUD-002`).
+    disarm_outputs_flag: Arc<AtomicBool>,
+    /// Live runtime gate preventing any late queued output activation after L7 re-lock (`AUD-003`).
+    spindle_outputs_allowed: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     resume_flag: Arc<AtomicBool>,
     pause_actions: Arc<Mutex<VecDeque<PauseAction>>>,
@@ -504,13 +552,50 @@ impl LiveV2xxManualSession {
     /// Connects to the unique `V2xxController` over `nusb` CP210x userspace USB (`LEVEL 5`).
     ///
     /// Fails closed BEFORE opening USB if `authority < Level5ManualMotion`.
-    #[allow(clippy::too_many_lines)]
     pub fn connect(authority: HardwareAuthorityLevel) -> Result<Self, ProtocolError> {
         ensure_authority(authority, HardwareAuthorityLevel::Level5ManualMotion)?;
 
         let sleep_guard = SleepInhibitor::acquire();
         let (info, discovered) = find_unique_device(ShopBotUsbRole::V2xxController)?;
-        let mut link = Cp210xReadOnlyLink::open_v2xx(&info)?;
+        let link = Cp210xReadOnlyLink::open_v2xx(&info)?;
+        Self::connect_internal(authority, link, LiveUsbSpindlePort, discovered, sleep_guard)
+    }
+
+    /// Connects a real worker loop against an injected [`V2xxByteLink`] and [`SpindleRpmPort`],
+    /// enabling full end-to-end L5/L6/L7 worker integration tests without USB hardware.
+    pub fn connect_with_link<L, S>(
+        authority: HardwareAuthorityLevel,
+        link: L,
+        spindle_port: S,
+        discovered: DiscoveredShopBotUsb,
+    ) -> Result<Self, ProtocolError>
+    where
+        L: V2xxByteLink + 'static,
+        S: SpindleRpmPort + 'static,
+    {
+        ensure_authority(authority, HardwareAuthorityLevel::Level5ManualMotion)?;
+        Self::connect_internal(
+            authority,
+            link,
+            spindle_port,
+            discovered,
+            SleepInhibitor::inactive(),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn connect_internal<L, S>(
+        authority: HardwareAuthorityLevel,
+        mut link: L,
+        spindle_port: S,
+        discovered: DiscoveredShopBotUsb,
+        sleep_guard: SleepInhibitor,
+    ) -> Result<Self, ProtocolError>
+    where
+        L: V2xxByteLink + 'static,
+        S: SpindleRpmPort + 'static,
+    {
+        ensure_authority(authority, HardwareAuthorityLevel::Level5ManualMotion)?;
 
         // Pre-flight identity & ST50 safety validation before exposing the live session.
         let id_cmd = V2xxControlCommand::ReadIdentity64.encode();
@@ -544,6 +629,7 @@ impl LiveV2xxManualSession {
             inputs_low: st_initial.inputs_low,
             inputs_high: st_initial.inputs_high,
             outputs_low: st_initial.outputs_low,
+            outputs_disarm_state: OutputsDisarmState::ConfirmedOff,
             in1_z_plate: st_initial.in1_z_plate_high(),
             in2_x_prox: st_initial.in2_x_prox_triggered(),
             in3_y_prox: st_initial.in3_y_prox_triggered(),
@@ -570,6 +656,7 @@ impl LiveV2xxManualSession {
             job_elapsed_active_s: 0.0,
             job_paused_s: 0.0,
             feed_override_pct: 100,
+            spindle_rpm_confirmed: None,
             blocks_buffered_total: 0,
             blocks_confirmed_total: 0,
             inhibited_outputs_count: 0,
@@ -581,6 +668,8 @@ impl LiveV2xxManualSession {
         let telemetry = Arc::new(Mutex::new(initial_telemetry));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let abort_retract_stop_flag = Arc::new(AtomicBool::new(false));
+        let disarm_outputs_flag = Arc::new(AtomicBool::new(false));
+        let spindle_outputs_allowed = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let resume_flag = Arc::new(AtomicBool::new(false));
         let pause_actions = Arc::new(Mutex::new(VecDeque::new()));
@@ -592,6 +681,8 @@ impl LiveV2xxManualSession {
         let worker_tel = Arc::clone(&telemetry);
         let worker_stop = Arc::clone(&stop_flag);
         let worker_abort_retract_stop = Arc::clone(&abort_retract_stop_flag);
+        let worker_disarm_outputs = Arc::clone(&disarm_outputs_flag);
+        let worker_spindle_allowed = Arc::clone(&spindle_outputs_allowed);
         let worker_pause = Arc::clone(&pause_flag);
         let worker_resume = Arc::clone(&resume_flag);
         let worker_pause_actions = Arc::clone(&pause_actions);
@@ -603,10 +694,13 @@ impl LiveV2xxManualSession {
             .spawn(move || {
                 run_worker_loop(
                     link,
+                    spindle_port,
                     sleep_guard,
                     &rx,
                     &worker_stop,
                     &worker_abort_retract_stop,
+                    &worker_disarm_outputs,
+                    &worker_spindle_allowed,
                     &worker_pause,
                     &worker_resume,
                     &worker_pause_actions,
@@ -622,6 +716,8 @@ impl LiveV2xxManualSession {
             tx,
             stop_flag,
             abort_retract_stop_flag,
+            disarm_outputs_flag,
+            spindle_outputs_allowed,
             pause_flag,
             resume_flag,
             pause_actions,
@@ -664,14 +760,17 @@ impl LiveV2xxManualSession {
         LiveStopHandle {
             stop_flag: Arc::clone(&self.stop_flag),
             abort_retract_stop_flag: Arc::clone(&self.abort_retract_stop_flag),
+            disarm_outputs_flag: Arc::clone(&self.disarm_outputs_flag),
             arbitration: Arc::clone(&self.arbitration),
             jog_lease: Arc::clone(&self.jog_lease),
         }
     }
 
-    /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`).
+    /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`),
+    /// AND requests immediate digital output disarm (`0xF0 00 00`) even when idle (`AUD-002`).
     ///
-    /// - 1st Stop: triggers controlled abort (with `SafeZ` retract) and cancels any admitted op.
+    /// - 1st Stop: triggers controlled abort (with `SafeZ` retract), cancels any admitted op,
+    ///   and cuts active outputs (including a manually started spindle at idle).
     /// - 2nd Stop (while `stop_flag` is already set): also sets `abort_retract_stop_flag` so an
     ///   ongoing abort `SafeZ` retract halts immediately (`INT-AUDIT-02.2`).
     pub fn stop_motion(&self) {
@@ -679,11 +778,38 @@ impl LiveV2xxManualSession {
         if already_stopping {
             self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
         }
+        self.disarm_outputs_flag.store(true, Ordering::SeqCst);
         if let Ok(mut arb) = self.arbitration.lock() {
             arb.cancel_active();
         }
         if let Ok(mut lease) = self.jog_lease.lock() {
             lease.revoke(None);
+        }
+        let _ = self.tx.send(WorkerCommand::DisarmAllOutputs);
+    }
+
+    /// Stops held manual jogging on window blur WITHOUT disarming outputs or interrupting a job.
+    pub fn stop_jog_only(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut arb) = self.arbitration.lock() {
+            arb.cancel_active();
+        }
+        if let Ok(mut lease) = self.jog_lease.lock() {
+            lease.revoke(None);
+        }
+    }
+
+    /// Atomically updates the runtime `LEVEL 7` output permission gate checked by the worker
+    /// immediately before any non-zero `0xF0` write (`AUD-003`).
+    pub fn set_spindle_outputs_allowed(&self, allowed: bool) {
+        self.spindle_outputs_allowed
+            .store(allowed, Ordering::SeqCst);
+    }
+
+    /// Marks the telemetry output disarm state explicitly (e.g. `Disarming` / `UnconfirmedUnknown`).
+    pub fn set_outputs_disarm_state(&self, state: OutputsDisarmState) {
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.outputs_disarm_state = state;
         }
     }
 
@@ -1001,7 +1127,7 @@ impl LiveV2xxManualSession {
             .tx
             .send(WorkerCommand::RunDryRunJob {
                 op_id,
-                job,
+                job: Box::new(job),
                 event_tx,
             })
             .is_err()
@@ -1128,6 +1254,99 @@ impl LiveV2xxManualSession {
         }
         queue.push_back(PauseAction::PrepareReentry);
         Ok(())
+    }
+
+    /// Sets digital outputs (`0xF0`) on the live V2xx controller (`M15` / `LEVEL 7`).
+    ///
+    /// - Clearing outputs (`0x00, 0x00`) is ALWAYS permitted at any authority level for safety.
+    /// - Activating any new output bit requires `HardwareAuthorityLevel::Level7SpindleOutputControl`
+    ///   AND `spindle_outputs_allowed == true` (`AUD-003`).
+    pub fn set_outputs(
+        &self,
+        authority: HardwareAuthorityLevel,
+        outputs_low: u8,
+        outputs_high: u8,
+    ) -> Result<u8, ProtocolError> {
+        let cur_low = self.telemetry().outputs_low;
+        let enables_new_bits = (outputs_low & !cur_low) != 0 || outputs_high != 0;
+        if enables_new_bits {
+            ensure_authority(
+                authority,
+                HardwareAuthorityLevel::Level7SpindleOutputControl,
+            )?;
+            if !self.spindle_outputs_allowed.load(Ordering::SeqCst) {
+                return Err(ProtocolError::PreFlightSafetyBlocked(
+                    "LEVEL 7 verrouillé — activation de sortie refusée".to_owned(),
+                ));
+            }
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerCommand::SetOutputs {
+                authority,
+                outputs_low,
+                outputs_high,
+                reply: reply_tx,
+            })
+            .map_err(|_| ProtocolError::Disconnected)?;
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(ProtocolError::Io(
+                "délai dépassé (3 s) en attente de confirmation sorties ST50[49]".to_owned(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(ProtocolError::Disconnected),
+        }
+    }
+
+    /// Atomically clears ONLY the specified output bits without ever turning any bit ON (`AUD-002`).
+    ///
+    /// Always permitted at any authority level, even when another output (e.g. dust extraction)
+    /// remains active.
+    pub fn clear_output_bits(&self, mask_low: u8, mask_high: u8) -> Result<u8, ProtocolError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerCommand::ClearOutputBits {
+                mask_low,
+                mask_high,
+                reply: reply_tx,
+            })
+            .map_err(|_| ProtocolError::Disconnected)?;
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(ProtocolError::Io(
+                "délai dépassé (3 s) en attente de coupure partielle sorties ST50[49]".to_owned(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(ProtocolError::Disconnected),
+        }
+    }
+
+    /// Immediately clears all digital outputs (`0xF0 00 00`) on the live V2xx controller and
+    /// verifies `ST50[49] == 0x00` (`AUD-003`).
+    pub fn clear_all_outputs(&self) -> Result<(), ProtocolError> {
+        self.set_outputs_disarm_state(OutputsDisarmState::Disarming);
+        match self.set_outputs(HardwareAuthorityLevel::Level5ManualMotion, 0, 0) {
+            Ok(0) => {
+                self.set_outputs_disarm_state(OutputsDisarmState::ConfirmedOff);
+                Ok(())
+            }
+            Ok(actual) => {
+                self.set_outputs_disarm_state(OutputsDisarmState::UnconfirmedUnknown);
+                Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                    "coupure sorties non confirmée : ST50[49] = 0x{actual:02X}"
+                )))
+            }
+            Err(err) => {
+                self.set_outputs_disarm_state(OutputsDisarmState::UnconfirmedUnknown);
+                Err(err)
+            }
+        }
+    }
+
+    /// Records the last Modbus-confirmed spindle RPM (`COM7` reg `0x0023`) in live telemetry.
+    pub fn set_confirmed_spindle_rpm(&self, rpm: Option<u16>) {
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.spindle_rpm_confirmed = rpm;
+        }
     }
 
     /// Updates live feed override percentage (`25..=150 %`, cutting segments only, lock-free).
@@ -1452,8 +1671,8 @@ pub(crate) fn build_immediate_end_block() -> Result<Vec<u8>, ProtocolError> {
     frame_motion_block(&[0x78], V2XX_CUT_BLOCK_LEN)
 }
 
-pub(crate) fn exchange_st50(
-    link: &mut Cp210xReadOnlyLink,
+pub(crate) fn exchange_st50<L: V2xxByteLink>(
+    link: &mut L,
     cmd: &V2xxControlCommand,
 ) -> Result<V2xxStatus50, ProtocolError> {
     let encoded = cmd.encode();
@@ -1462,13 +1681,49 @@ pub(crate) fn exchange_st50(
     V2xxStatus50::decode(&raw)
 }
 
+fn disarm_outputs_on_link<L: V2xxByteLink>(
+    link: &mut L,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<V2xxStatus50, ProtocolError> {
+    if let Ok(mut guard) = telemetry.lock() {
+        guard.outputs_disarm_state = OutputsDisarmState::Disarming;
+    }
+    match exchange_st50(link, &V2xxControlCommand::SetOutputs { low: 0, high: 0 }) {
+        Ok(st) => {
+            if let Ok(mut guard) = telemetry.lock() {
+                guard.apply_st50(&st);
+                if st.outputs_low != 0 {
+                    guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                }
+            }
+            if st.outputs_low == 0 {
+                Ok(st)
+            } else {
+                Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                    "coupure sorties non confirmée : ST50[49] = 0x{:02X}",
+                    st.outputs_low
+                )))
+            }
+        }
+        Err(err) => {
+            if let Ok(mut guard) = telemetry.lock() {
+                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+            }
+            Err(err)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn run_worker_loop(
-    mut link: Cp210xReadOnlyLink,
+fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
+    mut link: L,
+    mut spindle_port: S,
     sleep_guard: SleepInhibitor,
     rx: &mpsc::Receiver<WorkerCommand>,
     stop_flag: &Arc<AtomicBool>,
     abort_retract_stop_flag: &Arc<AtomicBool>,
+    disarm_outputs_flag: &Arc<AtomicBool>,
+    spindle_outputs_allowed: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
     resume_flag: &Arc<AtomicBool>,
     pause_actions: &Arc<Mutex<VecDeque<PauseAction>>>,
@@ -1483,8 +1738,30 @@ fn run_worker_loop(
     };
 
     loop {
-        match rx.recv_timeout(IDLE_POLL_INTERVAL) {
-            Ok(WorkerCommand::Disconnect) | Err(RecvTimeoutError::Disconnected) => break,
+        // Priority idle disarm triggered by general Stop (`LiveStopHandle::trigger_stop`, `AUD-002`).
+        if disarm_outputs_flag.swap(false, Ordering::SeqCst) {
+            if let Err(err) = disarm_outputs_on_link(&mut link, telemetry) {
+                record_error(
+                    telemetry,
+                    format!("Stop : coupure sorties non confirmée ({err})"),
+                );
+            }
+        }
+
+        let poll_timeout = if telemetry.lock().is_ok_and(|g| g.outputs_low != 0) {
+            Duration::from_millis(25)
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        match rx.recv_timeout(poll_timeout) {
+            Ok(WorkerCommand::Disconnect) | Err(RecvTimeoutError::Disconnected) => {
+                // Guaranteed safe output disarm (`0xF0 00 00`) before closing USB (`M15`).
+                let _ = exchange_st50(
+                    &mut link,
+                    &V2xxControlCommand::SetOutputs { low: 0, high: 0 },
+                );
+                break;
+            }
             Ok(WorkerCommand::MoveSegments { op_id, segments }) => {
                 let _guard = OpFinishGuard {
                     arb: arbitration,
@@ -1583,6 +1860,138 @@ fn run_worker_loop(
                     }
                 }
             }
+            Ok(WorkerCommand::SetOutputs {
+                authority,
+                outputs_low,
+                outputs_high,
+                reply,
+            }) => {
+                let cur_low = telemetry.lock().map_or(0, |g| g.outputs_low);
+                let enables_new_bits = (outputs_low & !cur_low) != 0 || outputs_high != 0;
+                if enables_new_bits {
+                    if ensure_authority(
+                        authority,
+                        HardwareAuthorityLevel::Level7SpindleOutputControl,
+                    )
+                    .is_err()
+                    {
+                        let _ = reply.send(Err(ProtocolError::AuthorityDenied {
+                            active: authority,
+                            required: HardwareAuthorityLevel::Level7SpindleOutputControl,
+                        }));
+                        continue;
+                    }
+                    if !spindle_outputs_allowed.load(Ordering::SeqCst) {
+                        let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                            "LEVEL 7 reverrouillé — activation tardive de sortie refusée"
+                                .to_owned(),
+                        )));
+                        continue;
+                    }
+                }
+                match exchange_st50(
+                    &mut link,
+                    &V2xxControlCommand::SetOutputs {
+                        low: outputs_low,
+                        high: outputs_high,
+                    },
+                ) {
+                    Ok(st) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                            if outputs_low == 0 && st.outputs_low != 0 {
+                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                            }
+                        }
+                        if st.outputs_low == outputs_low {
+                            let _ = reply.send(Ok(st.outputs_low));
+                        } else {
+                            let err = ProtocolError::PreFlightSafetyBlocked(format!(
+                                "miroir sorties ST50[49] incohérent : commandé 0x{outputs_low:02X}, relu 0x{:02X}",
+                                st.outputs_low
+                            ));
+                            record_error(telemetry, err.to_string());
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                    Err(err) => {
+                        if outputs_low == 0 {
+                            if let Ok(mut guard) = telemetry.lock() {
+                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                            }
+                        }
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Ok(WorkerCommand::ClearOutputBits {
+                mask_low,
+                mask_high,
+                reply,
+            }) => {
+                // Read fresh controller output state before clearing strictly the masked bits (`AUD-002`).
+                let current_low = match exchange_st50(&mut link, &V2xxControlCommand::PollStatus) {
+                    Ok(st) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                        }
+                        st.outputs_low
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                        }
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                };
+                let target_low = current_low & !mask_low;
+                let _ = mask_high;
+                match exchange_st50(
+                    &mut link,
+                    &V2xxControlCommand::SetOutputs {
+                        low: target_low,
+                        high: 0,
+                    },
+                ) {
+                    Ok(st) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                            if (st.outputs_low & mask_low) != 0 {
+                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                            }
+                        }
+                        if st.outputs_low == target_low {
+                            let _ = reply.send(Ok(st.outputs_low));
+                        } else {
+                            let err = ProtocolError::PreFlightSafetyBlocked(format!(
+                                "coupure partielle sorties ST50[49] incohérente : attendu 0x{target_low:02X}, relu 0x{:02X}",
+                                st.outputs_low
+                            ));
+                            record_error(telemetry, err.to_string());
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                        }
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Ok(WorkerCommand::DisarmAllOutputs) => {
+                disarm_outputs_flag.store(false, Ordering::SeqCst);
+                if let Err(err) = disarm_outputs_on_link(&mut link, telemetry) {
+                    record_error(
+                        telemetry,
+                        format!("Stop : coupure sorties non confirmée ({err})"),
+                    );
+                }
+            }
             Ok(WorkerCommand::RunDryRunJob {
                 op_id,
                 job,
@@ -1593,6 +2002,7 @@ fn run_worker_loop(
                     op_id,
                 };
                 if is_cancelled(op_id) {
+                    let _ = disarm_outputs_on_link(&mut link, telemetry);
                     if let Ok(mut guard) = telemetry.lock() {
                         guard.job_run_id = Some(op_id);
                         guard.job_phase = LiveJobPhase::Aborted;
@@ -1610,15 +2020,29 @@ fn run_worker_loop(
                 let controls = DryRunControls {
                     stop_flag,
                     abort_retract_stop_flag,
+                    spindle_outputs_allowed,
                     pause_flag,
                     resume_flag,
                     feed_override_pct,
                     pause_actions,
                     event_tx: event_tx.as_ref(),
                 };
-                if let Err(err) = execute_dry_run_job(&mut link, &job, &controls, telemetry) {
+                if let Err(err) =
+                    execute_dry_run_job(&mut link, &mut spindle_port, &job, &controls, telemetry)
+                {
                     let usb_lost =
                         matches!(err, ProtocolError::Io(_) | ProtocolError::Disconnected);
+                    // Guaranteed safe disarm attempt on EVERY fault exit (`AUD-001`).
+                    let disarm_note = match disarm_outputs_on_link(&mut link, telemetry) {
+                        Ok(_) => None,
+                        Err(disarm_err) => Some(format!(
+                            "COUPURE SORTIES NON CONFIRMÉE ({disarm_err}) — vérifiez physiquement la broche et le bouton E-Stop"
+                        )),
+                    };
+                    let full_detail = match disarm_note {
+                        Some(note) => format!("{err} ; {note}"),
+                        None => err.to_string(),
+                    };
                     if let Ok(mut guard) = telemetry.lock() {
                         guard.job_run_id = Some(op_id);
                         guard.job_phase = LiveJobPhase::Faulted;
@@ -1635,17 +2059,17 @@ fn run_worker_loop(
                         let ev = if usb_lost {
                             LiveJobEvent::ControllerLost {
                                 run_id: op_id,
-                                detail: err.to_string(),
+                                detail: full_detail.clone(),
                             }
                         } else {
                             LiveJobEvent::Faulted {
                                 run_id: op_id,
-                                detail: err.to_string(),
+                                detail: full_detail.clone(),
                             }
                         };
                         let _ = tx.send(ev);
                     }
-                    record_error(telemetry, err.to_string());
+                    record_error(telemetry, full_detail);
                     if usb_lost {
                         break;
                     }
@@ -1654,23 +2078,31 @@ fn run_worker_loop(
             Err(RecvTimeoutError::Timeout) => {
                 match exchange_st50(&mut link, &V2xxControlCommand::PollStatus) {
                     Ok(st) => {
+                        let should_disarm = (st.in4_stop_triggered() && st.outputs_low != 0)
+                            || disarm_outputs_flag.swap(false, Ordering::SeqCst);
                         if let Ok(mut guard) = telemetry.lock() {
                             guard.apply_st50(&st);
                             guard.moving = false;
                             guard.continuous_axis = None;
                             guard.poll_count = guard.poll_count.saturating_add(1);
-                            if st.outputs_low != 0 {
-                                guard.last_error = Some(format!(
-                                    "alerte sécurité : sorties non nulles OUT=0x{:02X}",
-                                    st.outputs_low
-                                ));
+                        }
+                        if should_disarm {
+                            if let Err(err) = disarm_outputs_on_link(&mut link, telemetry) {
+                                record_error(
+                                    telemetry,
+                                    format!("coupure sorties sur arrêt non confirmée ({err})"),
+                                );
                             }
                         }
                     }
                     Err(err) => {
+                        let had_outputs = telemetry.lock().is_ok_and(|g| g.outputs_low != 0);
                         record_error(telemetry, format!("perte sondage 0xE0 : {err}"));
                         if let Ok(mut guard) = telemetry.lock() {
                             guard.connected = false;
+                            if had_outputs {
+                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                            }
                         }
                         break;
                     }
@@ -1697,16 +2129,17 @@ fn record_error(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, msg: String) {
     }
 }
 
-pub(crate) fn prepare_stream_192(
-    link: &mut Cp210xReadOnlyLink,
+pub(crate) fn prepare_stream_192<L: V2xxByteLink>(
+    link: &mut L,
+    allowed_outputs_mask: u8,
 ) -> Result<V2xxStatus50, ProtocolError> {
     let st_f9 = exchange_st50(
         link,
         &V2xxControlCommand::SetStreamBlockSize { payload_len: 191 },
     )?;
-    if st_f9.outputs_low != 0 {
+    if (st_f9.outputs_low & !allowed_outputs_mask) != 0 {
         return Err(ProtocolError::PreFlightSafetyBlocked(format!(
-            "sorties non nulles après 0xF9 : OUT=0x{:02X}",
+            "sorties non autorisées après 0xF9 : OUT=0x{:02X} (masque autorisé 0x{allowed_outputs_mask:02X})",
             st_f9.outputs_low
         )));
     }
@@ -1720,8 +2153,8 @@ pub(crate) fn prepare_stream_192(
     Ok(st_f9)
 }
 
-pub(crate) fn await_completion_and_idle(
-    link: &mut Cp210xReadOnlyLink,
+pub(crate) fn await_completion_and_idle<L: V2xxByteLink>(
+    link: &mut L,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<V2xxStatus50, ProtocolError> {
     let raw = link.bulk_read_exact(50, COMPLETION_ST50_TIMEOUT)?;
@@ -1735,9 +2168,19 @@ pub(crate) fn await_completion_and_idle(
     Ok(st_complete)
 }
 
-pub(crate) fn execute_move_segments(
-    link: &mut Cp210xReadOnlyLink,
+pub(crate) fn execute_move_segments<L: V2xxByteLink>(
+    link: &mut L,
     segments: &[ManualMoveSegment],
+    stop_flag: &Arc<AtomicBool>,
+    telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
+) -> Result<(), ProtocolError> {
+    execute_move_segments_with_outputs(link, segments, 0, stop_flag, telemetry)
+}
+
+pub(crate) fn execute_move_segments_with_outputs<L: V2xxByteLink>(
+    link: &mut L,
+    segments: &[ManualMoveSegment],
+    allowed_outputs_mask: u8,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
@@ -1759,7 +2202,7 @@ pub(crate) fn execute_move_segments(
             continue;
         }
 
-        let _ = prepare_stream_192(link)?;
+        let _ = prepare_stream_192(link, allowed_outputs_mask)?;
         let total = blocks.len();
         let mut aborted_mid_stream = false;
 
@@ -1825,8 +2268,8 @@ pub(crate) fn execute_move_segments(
     clippy::too_many_arguments,
     clippy::too_many_lines
 )]
-fn execute_continuous_jog(
-    link: &mut Cp210xReadOnlyLink,
+fn execute_continuous_jog<L: V2xxByteLink>(
+    link: &mut L,
     axis: ConstrainedAxis,
     dir: i8,
     speed_mm_s: f64,
@@ -1863,7 +2306,7 @@ fn execute_continuous_jog(
         guard.last_error = None;
     }
 
-    let _ = prepare_stream_192(link)?;
+    let _ = prepare_stream_192(link, 0)?;
 
     let mut steps_emitted = 0_u32;
     let mut block_index = 0_u32;
@@ -1998,8 +2441,8 @@ pub(crate) fn set_active_op(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, label: Op
     }
 }
 
-fn prepare_stream_with_len(
-    link: &mut Cp210xReadOnlyLink,
+fn prepare_stream_with_len<L: V2xxByteLink>(
+    link: &mut L,
     block_len: usize,
 ) -> Result<V2xxStatus50, ProtocolError> {
     let payload_len = u16::try_from(block_len.saturating_sub(1)).map_err(|_| {
@@ -2039,8 +2482,8 @@ fn build_trigger_end_block(block_len: usize) -> Result<Vec<u8>, ProtocolError> {
     frame_motion_block(&payload, block_len)
 }
 
-fn write_hardware_axis_steps(
-    link: &mut Cp210xReadOnlyLink,
+fn write_hardware_axis_steps<L: V2xxByteLink>(
+    link: &mut L,
     steps: [i32; 3],
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<V2xxStatus50, ProtocolError> {
@@ -2083,8 +2526,8 @@ struct SeekInputSpec {
     clippy::cast_sign_loss,
     clippy::too_many_lines
 )]
-fn execute_seek_until_input(
-    link: &mut Cp210xReadOnlyLink,
+fn execute_seek_until_input<L: V2xxByteLink>(
+    link: &mut L,
     spec: &SeekInputSpec,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
@@ -2277,8 +2720,8 @@ fn execute_seek_until_input(
     clippy::too_many_lines,
     clippy::similar_names
 )]
-fn execute_home_xy(
-    link: &mut Cp210xReadOnlyLink,
+fn execute_home_xy<L: V2xxByteLink>(
+    link: &mut L,
     cfg: HomeXyConfig,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
@@ -2471,8 +2914,8 @@ fn execute_home_xy(
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-fn execute_probe_z(
-    link: &mut Cp210xReadOnlyLink,
+fn execute_probe_z<L: V2xxByteLink>(
+    link: &mut L,
     op_id: u64,
     cfg: ProbeZConfig,
     stop_flag: &Arc<AtomicBool>,

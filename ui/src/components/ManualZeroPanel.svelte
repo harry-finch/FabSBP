@@ -28,6 +28,21 @@
     !disabled && mock.situation !== 'paused' && mock.xyHomed,
   );
 
+  function isPresetActive(preset: { machine_x_mm: number; machine_y_mm: number }): boolean {
+    return (
+      mock.xOriginTrusted &&
+      mock.yOriginTrusted &&
+      Math.abs(mock.originOffsetX - preset.machine_x_mm) < 0.05 &&
+      Math.abs(mock.originOffsetY - preset.machine_y_mm) < 0.05
+    );
+  }
+
+  function provenanceLabel(prov?: 'live_machine' | 'simulated' | 'legacy_unverified'): string {
+    if (prov === 'live_machine') return 'Machine';
+    if (prov === 'simulated') return 'Simulation';
+    return 'Provenance à confirmer';
+  }
+
   async function saveCurrentPreset() {
     const label = presetName.trim() || mock.loadedJob?.name || 'Gabarit atelier';
     await mock.saveWorkOriginPreset(label);
@@ -103,18 +118,22 @@
     id="work-origin-presets"
     label={`Repères XY mémorisés (${mock.workOriginPresets.length})`}
   >
+    {#if mock.workOriginStoreError}
+      <div class="op-err" role="alert">{mock.workOriginStoreError}</div>
+    {/if}
+
     <div class="preset-save-row">
       <input
         class="preset-input"
         type="text"
         placeholder={mock.loadedJob?.name ?? 'Nom du gabarit / butée'}
         bind:value={presetName}
-        disabled={!canSavePreset}
+        disabled={!canSavePreset || mock.workOriginStoreError !== null}
       />
       <button
         class="btn sm"
         type="button"
-        disabled={!canSavePreset}
+        disabled={!canSavePreset || mock.workOriginStoreError !== null}
         onclick={() => void saveCurrentPreset()}
         use:tip={canSavePreset
           ? 'Mémoriser X0/Y0 actuel en coordonnées machine absolues (Z0 non enregistré)'
@@ -129,39 +148,53 @@
         {#each mock.workOriginPresets as preset (preset.id)}
           {@const matchesFile =
             mock.loadedJob !== null && preset.source_file === mock.loadedJob.name}
-          <div class="preset-item" class:matches={matchesFile}>
+          {@const activeNow = isPresetActive(preset)}
+          {@const blockedSimOnLive = mock.liveMode && preset.provenance === 'simulated'}
+          {@const otherProfile =
+            preset.profile_id !== undefined &&
+            preset.profile_id !== null &&
+            preset.profile_id !== mock.activeProfileId}
+          <div class="preset-item" class:matches={matchesFile} class:active-preset={activeNow}>
             <div class="preset-meta">
-              <strong>{preset.name}</strong>
+              <strong>
+                {preset.name}
+                {#if activeNow}
+                  <span class="prov-tag ok">Actif</span>
+                {/if}
+              </strong>
               <span class="tabular">
                 X {preset.machine_x_mm.toFixed(1)} · Y {preset.machine_y_mm.toFixed(1)} mm
               </span>
+            </div>
+            <div class="preset-tags">
+              <span
+                class="prov-tag"
+                class:warn={blockedSimOnLive || preset.provenance === 'legacy_unverified' || !preset.provenance}
+              >
+                {provenanceLabel(preset.provenance)}
+              </span>
+              {#if otherProfile}
+                <span class="prov-tag warn">Profil : {preset.profile_id}</span>
+              {/if}
             </div>
             <div class="preset-actions">
               <button
                 class="btn sm"
                 type="button"
-                disabled={!canApplyPreset}
+                disabled={!canApplyPreset || blockedSimOnLive}
                 onclick={() => void mock.applyWorkOriginPreset(preset.id)}
-                use:tip={canApplyPreset
-                  ? 'Restaurer uniquement X0/Y0 (Z0 reste inchangé et à poser)'
-                  : 'Effectuez d’abord le référencement XY (IN2/IN3)'}
+                use:tip={blockedSimOnLive
+                  ? 'Repère enregistré en simulation : non restaurable sur la machine réelle'
+                  : canApplyPreset
+                    ? 'Restaurer uniquement X0/Y0 sans déplacer la machine (Z0 reste inchangé)'
+                    : 'Effectuez d’abord le référencement XY (IN2/IN3)'}
               >
                 Restaurer XY
               </button>
               <button
                 class="btn quiet icon"
                 type="button"
-                disabled={disabled || !mock.xOriginTrusted || !mock.yOriginTrusted}
-                onclick={() =>
-                  mock.goToCoordinates('work', 0, 0, mock.loadedJob?.safeZMm ?? 25, true)}
-                use:tip={'Vérifier (0, 0) travail en SafeZ'}
-                aria-label={'Vérifier (0, 0) en SafeZ'}
-              >
-                <Navigation size={12} />
-              </button>
-              <button
-                class="btn quiet icon"
-                type="button"
+                disabled={mock.workOriginStoreError !== null}
                 onclick={() => void mock.deleteWorkOriginPreset(preset.id)}
                 use:tip={'Supprimer ce repère'}
                 aria-label={'Supprimer ce repère'}
@@ -172,9 +205,25 @@
           </div>
         {/each}
       </div>
-    {:else}
+    {:else if !mock.workOriginStoreError}
       <p class="preset-empty">Aucun repère XY mémorisé. Z0 reste toujours posé séparément.</p>
     {/if}
+
+    <!-- Bouton unique et univoque de vérification de l'origine ACTIVE en SafeZ (exige Z0 valide, `AUD-008`). -->
+    <button
+      class="btn sm full verify-active-btn"
+      type="button"
+      disabled={!mock.canVerifyActiveOrigin}
+      onclick={() => mock.verifyActiveOriginAtSafeZ()}
+      use:tip={!mock.zRefTrusted
+        ? 'Posez et validez d’abord Z0 avant de vérifier en SafeZ'
+        : !mock.xyHomed || !mock.xOriginTrusted || !mock.yOriginTrusted
+          ? 'Référencement XY et origine X0/Y0 requis avant de vérifier'
+          : `Déplacer vers l’origine active X=${mock.originOffsetX.toFixed(1)}, Y=${mock.originOffsetY.toFixed(1)} mm en SafeZ`}
+    >
+      <Navigation size={12} />
+      Vérifier l’origine active ({mock.originOffsetX.toFixed(1)}, {mock.originOffsetY.toFixed(1)} mm · SafeZ)
+    </button>
   </Disclosure>
 
   <!-- 2. Référence Z0 : choix surface Brut / Plateau + Z0 manuel / Palper Z -->
@@ -337,6 +386,45 @@
     margin: 0;
     font-size: var(--fs-xs);
     color: var(--text-muted);
+  }
+
+  .preset-item.active-preset {
+    border-color: var(--success-border);
+  }
+
+  .preset-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .prov-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--neutral-tint);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .prov-tag.ok {
+    margin-left: 4px;
+    border-color: var(--success-border);
+    background: var(--success-tint);
+    color: var(--success);
+  }
+
+  .prov-tag.warn {
+    border-color: var(--warning-border);
+    background: var(--warning-tint);
+    color: var(--warning);
+  }
+
+  .verify-active-btn {
+    margin-top: 4px;
   }
 
   .foot-row {

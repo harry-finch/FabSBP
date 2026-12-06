@@ -14,7 +14,7 @@ use fabsbp_core::{
     Axis, HardwareAuthorityLevel, MachineState, Point3Mm, TrustLevel, ZReferenceSurface,
 };
 use fabsbp_daemon::live_bridge::{
-    build_live_dry_run_recovery_job, evaluate_latest_interrupted_journal,
+    build_live_dry_run_recovery_job, evaluate_latest_interrupted_journal, JournalProvenanceFilter,
 };
 use fabsbp_daemon::{
     DaemonRequest, DaemonRequestEnvelope, DaemonResponse, MachineDaemon, IPC_PROTOCOL_VERSION,
@@ -57,15 +57,18 @@ fn req(id: u64, payload: DaemonRequest) -> DaemonRequestEnvelope {
     }
 }
 
-fn write_interrupted_live_journal(
+#[allow(clippy::too_many_arguments)]
+fn write_interrupted_journal_with_authority(
     journals_dir: &Path,
+    prefix: &str,
     plan: &fabsbp_sbp::ExecutionPlan,
     profile: &MachineProfile,
     contour: ContourConfig,
+    authority: HardwareAuthorityLevel,
     confirmed_up_to_idx: usize,
     extra_records: &[JournalRecordKind],
 ) -> PathBuf {
-    let path = allocate_unique_journal_path(journals_dir, "live-m13");
+    let path = allocate_unique_journal_path(journals_dir, prefix);
     let identity = JobIdentity {
         job_id: plan.source_file.clone(),
         source_sha256: plan.source_sha256.clone(),
@@ -77,7 +80,7 @@ fn write_interrupted_live_journal(
         contour_mode: Some(contour.mode.journal_tag()),
         contour_tolerance_um: contour.mode.tolerance_um(),
         arc_chord_tolerance_um: contour.chord_tolerance_um(),
-        authority_at_start: HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        authority_at_start: authority,
     };
     let mut journal = AppendJournal::create_exclusive(&path, &identity, 1_000).unwrap();
     for (i, ev) in plan.events.iter().enumerate().take(confirmed_up_to_idx + 1) {
@@ -93,6 +96,26 @@ fn write_interrupted_live_journal(
         journal.append(2_000 + i as u64, rec.clone(), true).unwrap();
     }
     path
+}
+
+fn write_interrupted_live_journal(
+    journals_dir: &Path,
+    plan: &fabsbp_sbp::ExecutionPlan,
+    profile: &MachineProfile,
+    contour: ContourConfig,
+    confirmed_up_to_idx: usize,
+    extra_records: &[JournalRecordKind],
+) -> PathBuf {
+    write_interrupted_journal_with_authority(
+        journals_dir,
+        "live-m13",
+        plan,
+        profile,
+        contour,
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        confirmed_up_to_idx,
+        extra_records,
+    )
 }
 
 #[test]
@@ -151,6 +174,7 @@ J3, 10, 50, 25
         &trusted_ms,
         FailureClass::UiCrashOnly,
         &[],
+        JournalProvenanceFilter::LiveHardwareOnly,
     )
     .expect("must detect interrupted journal");
     assert!(assessment.refusal_reason.is_none());
@@ -181,50 +205,62 @@ J3, 10, 50, 25
     )
     .expect("build recovery job");
 
-    // First 3 steps MUST be: 1) SafeZ retract, 2) XY at SafeZ to (50,10)+origin=(150,110), 3) controlled Z descent to -2+30=28.
+    // First 3 steps MUST be dedicated preparatory `ReentryMove` steps (NEVER carrying a `.sbp`
+    // event_index, `AUD-005`): 1) SafeZ retract, 2) XY at SafeZ, 3) controlled Z descent.
     assert!(recovery_job.steps.len() >= 6);
-    let LiveDryRunStep::Linear {
+    assert_eq!(
+        recovery_job.initial_confirmed_events,
+        recovery.resume_from_event_index
+    );
+    let LiveDryRunStep::ReentryMove {
+        ref stage,
         target_steps: s0,
-        is_rapid: r0,
         ..
     } = recovery_job.steps[0]
     else {
-        panic!("expected SafeZ retract step");
+        panic!("expected SafeZ ReentryMove step");
     };
-    assert!(r0);
+    assert_eq!(stage, "retract_safe_z");
     assert_eq!(s0[0], 0);
     assert_eq!(s0[1], 0);
     assert!(s0[2] > 0);
 
-    let LiveDryRunStep::Linear {
+    let LiveDryRunStep::ReentryMove {
+        ref stage,
         target_steps: s1,
-        is_rapid: r1,
         ..
     } = recovery_job.steps[1]
     else {
-        panic!("expected XY positioning at SafeZ");
+        panic!("expected XY ReentryMove at SafeZ");
     };
-    assert!(r1);
+    assert_eq!(stage, "position_xy_at_safe_z");
     assert_eq!(s1[2], s0[2]); // Stays at SafeZ during XY move!
 
-    let LiveDryRunStep::Linear {
-        target_steps: s2, ..
+    let LiveDryRunStep::ReentryMove {
+        ref stage,
+        target_steps: s2,
+        ..
     } = recovery_job.steps[2]
     else {
-        panic!("expected controlled Z descent to entry Z");
+        panic!("expected controlled Z descent ReentryMove to entry Z");
     };
+    assert_eq!(stage, "plunge_to_entry_z");
     assert_eq!(s2[0], s1[0]);
     assert_eq!(s2[1], s1[1]);
     assert!(s2[2] < s1[2]);
 
-    // No step may reference an event earlier than `resume_from_event_index` (so C3/C2 are NEVER replayed).
+    // No non-reentry step may reference an event earlier than `resume_from_event_index` (so C3/C2 are NEVER replayed).
     for step in &recovery_job.steps {
         let ev_idx = match step {
+            LiveDryRunStep::ReentryMove { .. } => continue,
             LiveDryRunStep::Linear { event_index, .. }
             | LiveDryRunStep::Arc { event_index, .. }
             | LiveDryRunStep::Dwell { event_index, .. }
             | LiveDryRunStep::OperatorPause { event_index, .. }
-            | LiveDryRunStep::InhibitedOutput { event_index, .. } => *event_index,
+            | LiveDryRunStep::InhibitedOutput { event_index, .. }
+            | LiveDryRunStep::SpindleSetSpeed { event_index, .. }
+            | LiveDryRunStep::SpindleStart { event_index, .. }
+            | LiveDryRunStep::SpindleStop { event_index, .. } => *event_index,
         };
         assert!(
             ev_idx >= recovery.resume_from_event_index,
@@ -278,11 +314,14 @@ M2, 60, 60
 
     let plan = compile_sbp("piece-m14.sbp", original_src).unwrap();
     let profile = load_atelier_profile();
-    let _jpath = write_interrupted_live_journal(
+    // Offline daemon (`SimulationOnly`) matches simulated journals (`AUD-006`).
+    let _jpath = write_interrupted_journal_with_authority(
         &tmp,
+        "sim-m14",
         &plan,
         &profile,
         ContourConfig::default(),
+        HardwareAuthorityLevel::Level0OfflineOnly,
         4,
         &[JournalRecordKind::ControllerLost],
     );
@@ -414,6 +453,7 @@ fn m14_scenario3_pause_intervention_events_persist_to_journal_and_block_fast_res
         &trusted_ms,
         FailureClass::UiCrashOnly,
         &[],
+        JournalProvenanceFilter::LiveHardwareOnly,
     )
     .expect("must find interrupted journal");
     let recovery = assessment.plan.expect("recovery plan");
@@ -435,6 +475,224 @@ fn m14_scenario3_pause_intervention_events_persist_to_journal_and_block_fast_res
     ));
     let ev2 = LiveJobEvent::ReentryPrepared { run_id: 7 };
     assert!(matches!(ev2, LiveJobEvent::ReentryPrepared { run_id: 7 }));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m14_aud004_recovery_rejects_z_overtravel_and_allows_valid_negative_work_z() {
+    let tmp = temp_dir("aud004");
+    let sbp_src = "\
+VD, , , 1
+SA
+MS, 30, 15
+JS, 60, 25
+J3, 10, 10, 24.4
+M3, 10, 10, -5
+M2, 50, 10
+J3, 50, 10, 24.4
+";
+    let plan = compile_sbp("m14-z.sbp", sbp_src).expect("compile");
+    let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+    let profile = load_atelier_profile(); // z_travel_mm = 152.4 mm
+    let contour = ContourConfig::default();
+
+    let cut_idx = plan
+        .events
+        .iter()
+        .position(|e| e.span.line == 6)
+        .expect("line 6");
+    let _jpath = write_interrupted_live_journal(
+        &tmp,
+        &plan,
+        &profile,
+        contour,
+        cut_idx,
+        &[JournalRecordKind::ControllerLost],
+    );
+    let assessment = evaluate_latest_interrupted_journal(
+        &tmp,
+        &plan,
+        &profile,
+        contour,
+        &MachineState::default(),
+        FailureClass::HostUsbDisconnect,
+        &[],
+        JournalProvenanceFilter::LiveHardwareOnly,
+    )
+    .expect("journal detected");
+    let recovery = assessment.plan.expect("recovery plan");
+
+    // 1. Out-of-envelope Z: origin.z = 150.0 + final JZ 24.4 = 174.4 mm > 152.4 mm MUST BE REFUSED!
+    let err = build_live_dry_run_recovery_job(
+        1,
+        &plan,
+        Some(&timeline),
+        &profile,
+        Point3Mm {
+            x: 50.0,
+            y: 50.0,
+            z: 150.0,
+        },
+        Point3Mm {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        contour,
+        &recovery,
+    )
+    .expect_err("must reject 174.4 mm > 152.4 mm Z travel");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("174.40") || msg.contains("175.00"),
+        "expected offending Z coordinate in error, got: {msg}"
+    );
+
+    // 2. Valid negative work Z (`-5 mm`) with `origin.z = 20.0` (machine Z = +15 mm, max Z = 44.4 mm) MUST SUCCEED!
+    let valid_neg = build_live_dry_run_recovery_job(
+        2,
+        &plan,
+        Some(&timeline),
+        &profile,
+        Point3Mm {
+            x: 50.0,
+            y: 50.0,
+            z: 20.0,
+        },
+        Point3Mm {
+            x: 0.0,
+            y: 0.0,
+            z: 10.0,
+        },
+        contour,
+        &recovery,
+    )
+    .expect("valid negative work Z inside machine travel must pass");
+    assert!(!valid_neg.steps.is_empty());
+
+    // 3. Near-limit valid Z (`origin.z = 125.0`, max machine Z = 150.0 mm <= 152.4 mm) MUST SUCCEED!
+    let near_limit = build_live_dry_run_recovery_job(
+        3,
+        &plan,
+        Some(&timeline),
+        &profile,
+        Point3Mm {
+            x: 50.0,
+            y: 50.0,
+            z: 125.0,
+        },
+        Point3Mm {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        contour,
+        &recovery,
+    )
+    .expect("near-limit Z <= 152.4 mm must pass");
+    assert!(!near_limit.steps.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m14_aud006_live_recovery_excludes_simulated_journals_in_both_orders() {
+    let tmp = temp_dir("aud006");
+    let sbp_src = "\
+VD, , , 1
+SA
+MS, 30, 15
+J3, 10, 10, 20
+M3, 10, 10, -2
+M2, 40, 10
+M2, 40, 40
+M2, 10, 40
+";
+    let plan = compile_sbp("m14-prov.sbp", sbp_src).expect("compile");
+    let profile = load_atelier_profile();
+    let contour = ContourConfig::default();
+
+    // Case A: ONLY a simulated (`LEVEL 0`) journal exists -> LiveHardwareOnly MUST return None!
+    let sim_j1 = write_interrupted_journal_with_authority(
+        &tmp,
+        "sim-job",
+        &plan,
+        &profile,
+        contour,
+        HardwareAuthorityLevel::Level0OfflineOnly,
+        5,
+        &[JournalRecordKind::Aborted],
+    );
+    assert!(
+        evaluate_latest_interrupted_journal(
+            &tmp,
+            &plan,
+            &profile,
+            contour,
+            &MachineState::default(),
+            FailureClass::HostUsbDisconnect,
+            &[],
+            JournalProvenanceFilter::LiveHardwareOnly,
+        )
+        .is_none(),
+        "simulator journal MUST NEVER feed live machine recovery"
+    );
+
+    // Case B: Live (`LEVEL 6`) journal at event 3, followed chronologically by a NEWER sim (`LEVEL 0`) journal at event 6.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let live_j = write_interrupted_journal_with_authority(
+        &tmp,
+        "live-job",
+        &plan,
+        &profile,
+        contour,
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        3,
+        &[JournalRecordKind::ControllerLost],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let _sim_newer = write_interrupted_journal_with_authority(
+        &tmp,
+        "sim-job-newer",
+        &plan,
+        &profile,
+        contour,
+        HardwareAuthorityLevel::Level0OfflineOnly,
+        6,
+        &[JournalRecordKind::Aborted],
+    );
+
+    let live_pick = evaluate_latest_interrupted_journal(
+        &tmp,
+        &plan,
+        &profile,
+        contour,
+        &MachineState::default(),
+        FailureClass::HostUsbDisconnect,
+        &[],
+        JournalProvenanceFilter::LiveHardwareOnly,
+    )
+    .expect("must still find the real hardware journal");
+    assert_eq!(live_pick.journal_path, live_j);
+    assert_eq!(live_pick.plan.as_ref().unwrap().resume_from_event_index, 4);
+
+    // Case C: SimulationOnly picks the newer sim journal (NOT the live one) and ignores live journals.
+    let sim_pick = evaluate_latest_interrupted_journal(
+        &tmp,
+        &plan,
+        &profile,
+        contour,
+        &MachineState::default(),
+        FailureClass::HostUsbDisconnect,
+        &[],
+        JournalProvenanceFilter::SimulationOnly,
+    )
+    .expect("must find simulated journal");
+    assert_ne!(sim_pick.journal_path, live_j);
+    assert_ne!(sim_pick.journal_path, sim_j1);
+    assert_eq!(sim_pick.plan.as_ref().unwrap().resume_from_event_index, 7);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

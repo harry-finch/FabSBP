@@ -23,6 +23,54 @@
   const hasJobOverride = $derived(mock.activeJobOverride !== null);
   const compactProfileInPause = $derived(!mock.expertMode && mock.cockpitPhase === 'paused');
 
+  // Libellé et info-bulle strictement honnêtes sur l'état de la broche (`AUD-003`, `AUD-007`).
+  const spindlePill = $derived.by(() => {
+    if (mock.liveMode) {
+      if (mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
+        return {
+          tone: 'bad' as const,
+          label: t('trust.spindleUnconfirmed'),
+          tip: t('trust.spindleLiveUnconfirmedTip'),
+        };
+      }
+      if (mock.liveOutputsDisarmState === 'disarming') {
+        return {
+          tone: 'warn' as const,
+          label: t('trust.spindleDisarming'),
+          tip: t('trust.spindleLiveOffTip'),
+        };
+      }
+      if (mock.liveOut1Active) {
+        return {
+          tone: 'info' as const,
+          label:
+            mock.spindleRpmConfirmed !== null
+              ? t('trust.spindleOut1OnRpm', { rpm: String(mock.spindleRpmConfirmed) })
+              : t('trust.spindleOut1OnNoRpm'),
+          tip: t('trust.spindleLiveOnTip'),
+        };
+      }
+      return {
+        tone: 'neutral' as const,
+        label: t('trust.spindleOut1OffUnmeasured'),
+        tip: t('trust.spindleLiveOffTip'),
+      };
+    }
+    if (mock.spindleRunning) {
+      const rpm = mock.spindleRpmConfirmed ?? mock.livePreview?.spindle_rpm_programmed ?? null;
+      return {
+        tone: 'info' as const,
+        label: rpm !== null ? t('trust.spindleSimOnRpm', { rpm: String(rpm) }) : t('trust.spindleOn'),
+        tip: t('trust.spindleTip'),
+      };
+    }
+    return {
+      tone: 'neutral' as const,
+      label: t('trust.spindleOff'),
+      tip: t('trust.spindleTip'),
+    };
+  });
+
   $effect(() => {
     void panelPrefs.highlightNonce;
     if (panelPrefs.highlightTarget === 'dust' && dustBtnEl) {
@@ -66,9 +114,21 @@
       {/if}
     </span>
 
-    <span class="pill" class:info={mock.spindleRunning} use:tip={t('trust.spindleTip')}>
-      {#if mock.spindleRunning}<Fan size={12} />{:else}<Power size={12} />{/if}
-      <span>{mock.spindleRunning ? t('trust.spindleOn') : t('trust.spindleOff')}</span>
+    <span
+      class="pill"
+      class:info={spindlePill.tone === 'info'}
+      class:warn={spindlePill.tone === 'warn'}
+      class:bad={spindlePill.tone === 'bad'}
+      use:tip={spindlePill.tip}
+    >
+      {#if spindlePill.tone === 'bad' || spindlePill.tone === 'warn'}
+        <AlertTriangle size={12} />
+      {:else if mock.spindleRunning}
+        <Fan size={12} />
+      {:else}
+        <Power size={12} />
+      {/if}
+      <span>{spindlePill.label}</span>
     </span>
   </div>
 
@@ -98,9 +158,9 @@
       type="button"
       disabled={!mock.canToggleManualSpindle}
       aria-pressed={mock.spindleRunning}
-      use:tip={mock.liveMode
+      use:tip={mock.liveMode && !mock.liveSpindleUnlocked
         ? t('trust.spindleLockedLiveTip')
-        : mock.manualSpindleActive
+        : mock.spindleRunning
           ? t('trust.spindleStopTip')
           : t('trust.spindleStartTip')}
       onclick={() => void mock.toggleManualSpindle()}
@@ -108,7 +168,7 @@
       {#if mock.spindleRunning}<Fan size={14} />{:else}<Power size={14} />{/if}
       <span class="dlabel">{t('trust.spindleLabel')}</span>
       <span class="dstate">
-        {mock.liveMode
+        {mock.liveMode && !mock.liveSpindleUnlocked
           ? t('trust.spindleLocked')
           : mock.spindleRunning
             ? t('trust.stateOn')

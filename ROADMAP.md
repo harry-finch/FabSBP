@@ -24,7 +24,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
 7. **[R-029 Origines de travail mémorisées par fichier / gabarit (restaurables après référencement absolu)](roadmap/items/R-029-origines-de-travail-memorisees-par-fichier.md)** · À tester · jalon M12
    Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
-8. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
+8. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · À tester · jalon M15
    Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
 9. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
    Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
@@ -48,6 +48,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 - [ ] [A-032](roadmap/actions/A-032-essayer-les-confirmations-de-palpage-et-de.md) Essayer les confirmations de palpage et de départ en simulation (tester, R-041)
 - [ ] [A-033](roadmap/actions/A-033-executer-la-campagne-m14-de-reprise-en-air.md) Exécuter la campagne M14 de reprise en l’air (5 scénarios) sur la ShopBot (tester, R-018)
 - [ ] [A-034](roadmap/actions/A-034-tester-les-origines-de-travail-memorisees-r-029.md) Essayer la mémorisation et la restauration des repères XY (R-029) (tester, R-029)
+- [ ] [A-035](roadmap/actions/A-035-executer-la-qualification-m15-broche-hsd.md) Exécuter la qualification M15 broche HSD & sorties (LEVEL 7, après validation M14) (tester, R-019)
 
 ## Livré
 

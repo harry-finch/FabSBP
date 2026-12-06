@@ -1,8 +1,8 @@
 # Protocole d’essai atelier — `M14` (`R-018`) : Validation de la reprise sans usinage (`LEVEL 6`)
 
-> **Date** : 2026-12-06  
-> **Jalon** : `M14` / `R-018`  
-> **Autorité matérielle** : `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (**broche strictement OFF**, **clé broche sur OFF**, **aucune fraise montée**, **sorties `0xF0` strictement inhibées : `OUT == 0x00` en permanence**).  
+> **Date** : 2026-12-06
+> **Jalon** : `M14` / `R-018`
+> **Autorité matérielle** : `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (**broche strictement OFF**, **clé broche sur OFF**, **aucune fraise montée**, **sorties `0xF0` strictement inhibées : `OUT == 0x00` en permanence**).
 > **Prérequis** : `M13` validé (`OUT == 0x00`), binaire `fabsbp-daemon` recompilé et aucun ancien démon résiduel en arrière-plan (`pkill -f fabsbp-daemon` avant de lancer `cd ui && npm run tauri dev`).
 
 ---

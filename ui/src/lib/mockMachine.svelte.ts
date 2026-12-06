@@ -13,6 +13,7 @@ import {
   daemon,
   type DaemonSnapshotDto,
   type JobPreviewDto,
+  type OutputsDisarmStateDto,
   type RecoveryPlanDto,
   type RuntimeEtaSnapshotDto,
   type WorkOriginPresetDto,
@@ -35,11 +36,18 @@ export type TelemetryMode = 'estimated' | 'measured';
 export type ZSurface = 'stock_top' | 'spoilboard';
 export type PauseStatus = 'none' | 'requested' | 'confirmed';
 
+export type StartExecutionMode =
+  | 'simulation'
+  | 'live_dry_run_l6'
+  | 'live_spindle_l7'
+  | 'guided_recovery_l6';
+
 type SafetyChecks =
   | { kind: 'probe'; surface: ZSurface; expected: ZSurface | null; plateAndClip: boolean; observed: ZSurface | null }
   | {
       kind: 'start';
       file: string;
+      executionMode: StartExecutionMode;
       spindleKeyMode: 'off' | 'on' | null;
       protection: boolean;
       emergencyStop: boolean;
@@ -48,8 +56,17 @@ type SafetyChecks =
   | {
       kind: 'spindle';
       rpm: number | null;
+      liveLevel7: boolean;
       clearZone: boolean;
       protection: boolean;
+      emergencyStop: boolean;
+      spindleKey: boolean;
+    }
+  | {
+      kind: 'unlock_l7';
+      m14Validated: boolean;
+      noCutter: boolean;
+      supervision: boolean;
       emergencyStop: boolean;
     };
 
@@ -174,6 +191,7 @@ class MockMachine {
   recoveryRefusalReason = $state<string | null>(null);
   recoveryJournalFile = $state<string | null>(null);
   workOriginPresets = $state<WorkOriginPresetDto[]>([]);
+  workOriginStoreError = $state<string | null>(null);
   etaSnapshot = $state.raw<RuntimeEtaSnapshotDto | null>(null);
   blocksBuffered = $state(0);
   blocksConfirmed = $state(0);
@@ -252,9 +270,12 @@ class MockMachine {
       this.recoveryChecks.clearPath,
   );
 
-  // État liaison V2xx réelle (`M12.1` / `M12.2` / `M13`).
+  // État liaison V2xx réelle (`M12.1` / `M12.2` / `M13` / `M15`).
   liveMode = $state(false);
   liveDryRunUnlocked = $state(false);
+  liveSpindleUnlocked = $state(false);
+  liveOutputsDisarmState = $state<OutputsDisarmStateDto>('confirmed_off');
+  liveOut1Active = $state(false);
   liveInhibitedOutputs = $state(0);
   liveMoving = $state(false);
   liveLastError = $state<string | null>(null);
@@ -693,7 +714,9 @@ class MockMachine {
   }
 
   manualSpindleActive = $state(false);
-  spindleRunning = $derived(!this.liveMode && (this.situation === 'running' || this.manualSpindleActive));
+  spindleRunning = $derived(
+    this.liveMode ? this.liveOut1Active : this.situation === 'running' || this.manualSpindleActive,
+  );
   feedOverridePct = $state(100);
   jogStepMm = $state(10);
   jogSpeedMmS = $state(25);
@@ -728,11 +751,12 @@ class MockMachine {
     (!daemon.isTauri || daemon.linkState === 'connected') &&
     !this.liveMoving && !this.jogActiveAxis && !(this.liveMode && this.in4Stop),
   );
-  // En mode machine réelle LEVEL 5/6, la broche reste strictement verrouillée jusqu'à M15 (LEVEL 7).
-  // À l'arrêt manuel (si déjà active en simulation), la coupure reste toujours autorisée sans condition.
+  // En mode réel LEVEL 5/6, la broche est verrouillée ; elle se déverrouille uniquement en LEVEL 7 (M15).
+  // La coupure manuelle (si déjà active) reste toujours autorisée sans condition ni modale.
   canToggleManualSpindle = $derived(
     this.manualSpindleActive ||
-      (!this.liveMode &&
+      (this.liveMode && this.liveOut1Active && this.situation !== 'running') ||
+      ((!this.liveMode || this.liveSpindleUnlocked) &&
         this.motionAvailable &&
         this.situation !== 'running' &&
         this.situation !== 'alarm'),
@@ -756,6 +780,17 @@ class MockMachine {
   });
   canProbeZ = $derived(this.motionAvailable && this.situation !== 'running' &&
     this.situation !== 'alarm' && (!this.liveMode || (this.in1ZPlateHigh && this.situation !== 'paused')));
+  // Vérifier l'origine active (X0, Y0 en SafeZ) exige X0/Y0 ET Z0 fiables (`AUD-008`).
+  canVerifyActiveOrigin = $derived(
+    this.motionAvailable &&
+      this.situation !== 'running' &&
+      this.situation !== 'paused' &&
+      this.situation !== 'alarm' &&
+      this.xyHomed &&
+      this.xOriginTrusted &&
+      this.yOriginTrusted &&
+      this.zRefTrusted,
+  );
   confirmationReady = $derived.by(() => {
     const prompt = this.confirmation;
     if (!prompt || !prompt.isCurrent()) return false;
@@ -767,7 +802,24 @@ class MockMachine {
       );
     }
     if (prompt.kind === 'spindle') {
-      return prompt.clearZone && prompt.protection && prompt.emergencyStop;
+      const rpmOk =
+        !prompt.liveLevel7 ||
+        (prompt.rpm !== null && Number.isFinite(prompt.rpm) && prompt.rpm >= 6000 && prompt.rpm <= 18000);
+      return (
+        prompt.clearZone &&
+        prompt.protection &&
+        prompt.emergencyStop &&
+        (!prompt.liveLevel7 || prompt.spindleKey) &&
+        rpmOk
+      );
+    }
+    if (prompt.kind === 'unlock_l7') {
+      return (
+        prompt.m14Validated &&
+        prompt.noCutter &&
+        prompt.supervision &&
+        prompt.emergencyStop
+      );
     }
     return prompt.plateAndClip && prompt.observed === prompt.surface &&
       (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
@@ -779,6 +831,7 @@ class MockMachine {
     const preview = this.livePreview;
     const live = this.liveMode;
     const dryRun = this.liveDryRunUnlocked;
+    const spindleUnlocked = this.liveSpindleUnlocked;
     const profile = this.activeProfileId;
     const revision = this.activeProfileRevision;
     const pid = daemon.daemonPid;
@@ -790,6 +843,7 @@ class MockMachine {
     const z = this.machineZ;
     const isCurrent = () => this.loadedJob === job && this.livePreview === preview &&
       this.liveMode === live && this.liveDryRunUnlocked === dryRun &&
+      this.liveSpindleUnlocked === spindleUnlocked &&
       this.activeProfileId === profile && this.activeProfileRevision === revision &&
       daemon.daemonPid === pid && daemon.snapshot?.preview_revision === planRevision &&
       daemon.snapshot?.has_job_preview === hasPlan &&
@@ -819,13 +873,27 @@ class MockMachine {
     );
   }
 
-  private confirmStart(eligible: () => boolean) {
+  private confirmStart(eligible: () => boolean, forceGuidedRecoveryL6 = false) {
     if (!this.loadedJob) return false;
+    const executionMode: StartExecutionMode = !this.liveMode
+      ? 'simulation'
+      : forceGuidedRecoveryL6
+        ? 'guided_recovery_l6'
+        : this.liveSpindleUnlocked
+          ? 'live_spindle_l7'
+          : 'live_dry_run_l6';
+    const spindleKeyMode: 'off' | 'on' | null =
+      executionMode === 'simulation'
+        ? null
+        : executionMode === 'live_spindle_l7'
+          ? 'on'
+          : 'off';
     return this.askForConfirmation(
       {
         kind: 'start',
         file: this.loadedJob.name,
-        spindleKeyMode: this.liveMode ? 'off' : null,
+        executionMode,
+        spindleKeyMode,
         protection: false,
         emergencyStop: false,
         spindleKey: false,
@@ -834,23 +902,50 @@ class MockMachine {
     );
   }
 
-  private confirmSpindleStart(eligible: () => boolean) {
+  private confirmUnlockLevel7(eligible: () => boolean) {
     return this.askForConfirmation(
       {
-        kind: 'spindle',
-        rpm: this.livePreview?.spindle_rpm_programmed ?? this.spindleRpmConfirmed ?? null,
-        clearZone: false,
-        protection: false,
+        kind: 'unlock_l7',
+        m14Validated: false,
+        noCutter: false,
+        supervision: false,
         emergencyStop: false,
       },
       eligible,
     );
   }
 
+  private async confirmSpindleStart(eligible: () => boolean): Promise<{ accepted: boolean; rpm: number | null }> {
+    const liveLevel7 = this.liveMode && this.liveSpindleUnlocked;
+    const defaultRpm = this.spindleRpmConfirmed ?? this.livePreview?.spindle_rpm_programmed ?? (liveLevel7 ? 10000 : null);
+    let chosenRpm: number | null = defaultRpm;
+    const accepted = await this.askForConfirmation(
+      {
+        kind: 'spindle',
+        rpm: defaultRpm,
+        liveLevel7,
+        clearZone: false,
+        protection: false,
+        emergencyStop: false,
+        spindleKey: false,
+      },
+      () => {
+        if (this.confirmation?.kind === 'spindle') {
+          chosenRpm = this.confirmation.rpm;
+        }
+        return eligible();
+      },
+    );
+    return { accepted, rpm: chosenRpm };
+  }
+
   // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
   syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
     this.liveMode = snap.live_mode;
     this.liveDryRunUnlocked = snap.live_dry_run_unlocked;
+    this.liveSpindleUnlocked = Boolean(snap.live_spindle_unlocked);
+    this.liveOutputsDisarmState = snap.live_outputs_disarm_state ?? 'confirmed_off';
+    this.liveOut1Active = Boolean(snap.controller_state.reported_outputs?.['1']);
     this.liveInhibitedOutputs = snap.live_inhibited_outputs;
     this.positionProvenance = snap.position_provenance ?? 'simulated';
     this.telemetryMode = this.positionProvenance === 'controller_st50' ? 'measured' : 'estimated';
@@ -885,6 +980,7 @@ class MockMachine {
     if (snap.work_origin_presets) {
       this.workOriginPresets = snap.work_origin_presets;
     }
+    this.workOriginStoreError = snap.work_origin_store_error ?? null;
 
     if (preview) {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
@@ -1529,6 +1625,9 @@ class MockMachine {
       preferred_z_surface: this.zRefTrusted ? this.establishedZSurface : null,
       saved_at_epoch_ms: Date.now(),
       note: note?.trim() || null,
+      provenance: this.liveMode ? 'live_machine' : 'simulated',
+      profile_id: this.activeProfileId,
+      profile_revision: this.activeProfileRevision,
     };
     this.workOriginPresets = [preset, ...this.workOriginPresets.filter((p) => p.id !== id)];
     ui.toast(`Repère XY « ${clean} » mémorisé (X=${preset.machine_x_mm.toFixed(1)}, Y=${preset.machine_y_mm.toFixed(1)} mm).`);
@@ -1545,6 +1644,10 @@ class MockMachine {
     }
     const preset = this.workOriginPresets.find((p) => p.id === id);
     if (!preset) return;
+    if (this.liveMode && preset.provenance === 'simulated') {
+      ui.toast(`Restauration refusée sur machine réelle : le repère « ${preset.name} » provient d’une simulation.`);
+      return;
+    }
     if (daemon.isTauri) {
       try {
         await daemon.sendAction({ kind: 'apply_work_origin_preset', id });
@@ -1576,6 +1679,19 @@ class MockMachine {
       return;
     }
     this.workOriginPresets = this.workOriginPresets.filter((p) => p.id !== id);
+  }
+
+  /** Moves strictly to the ACTIVE trusted work origin (0, 0) at SafeZ, requiring Z0 trust (`AUD-008`). */
+  verifyActiveOriginAtSafeZ() {
+    if (!this.canVerifyActiveOrigin) {
+      if (!this.zRefTrusted) {
+        ui.toast('Vérification en SafeZ refusée : posez et validez d’abord Z0.');
+      } else {
+        ui.toast('Vérification refusée : référencement XY et origine X0/Y0 requis.');
+      }
+      return;
+    }
+    this.goToCoordinates('work', 0, 0, this.loadedJob?.safeZMm ?? 25, true);
   }
 
   setZSurface(surface: ZSurface) {
@@ -1624,21 +1740,101 @@ class MockMachine {
     );
   }
 
+  async setLiveSpindleUnlocked(unlocked: boolean) {
+    if (unlocked) {
+      if (this.situation === 'running' || this.situation === 'paused' || this.in4Stop) return;
+      const accepted = await this.confirmUnlockLevel7(
+        () =>
+          this.liveMode &&
+          !this.liveSpindleUnlocked &&
+          this.situation !== 'running' &&
+          this.situation !== 'paused' &&
+          !this.in4Stop,
+      );
+      if (!accepted) return;
+    }
+    if (!daemon.isTauri) {
+      this.liveSpindleUnlocked = unlocked;
+      if (unlocked) {
+        this.liveDryRunUnlocked = true;
+      } else {
+        this.liveOut1Active = false;
+        this.liveOutputsDisarmState = 'confirmed_off';
+      }
+      return;
+    }
+    try {
+      await daemon.sendAction({
+        kind: 'live_set_spindle_unlocked',
+        unlocked,
+        qualification_confirmed: unlocked,
+      });
+      ui.toast(
+        unlocked
+          ? 'LEVEL 7 déverrouillé (M15) — broche HSD & sorties autorisées sous supervision.'
+          : 'LEVEL 7 reverrouillé — coupure sorties confirmée (OUT = 0x00).',
+      );
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
+  async setLiveSpindleRpm(rpm: number) {
+    if (!daemon.isTauri || !this.liveMode || !this.liveSpindleUnlocked) return;
+    try {
+      await daemon.sendAction({ kind: 'live_set_spindle_rpm', rpm: Math.round(rpm) });
+      ui.toast(`Consigne broche COM7 confirmée : ${Math.round(rpm)} tr/min.`);
+    } catch (err) {
+      ui.toast(String(err));
+    }
+  }
+
   async toggleManualSpindle() {
-    // Coupure manuelle immédiate sans modale (priorité sécurité).
+    // Coupure manuelle immédiate sans modale (priorité sécurité, simulation ET réel).
+    if (this.liveMode) {
+      if (this.liveOut1Active) {
+        if (daemon.isTauri) {
+          try {
+            await daemon.sendAction({ kind: 'live_set_spindle', active: false, rpm: null });
+            ui.toast(t('trust.spindleOffToast'));
+          } catch (err) {
+            ui.toast(String(err));
+          }
+        } else {
+          this.liveOut1Active = false;
+          ui.toast(t('trust.spindleOffToast'));
+        }
+        return;
+      }
+      if (!this.liveSpindleUnlocked || !this.canToggleManualSpindle) return;
+      const { accepted, rpm } = await this.confirmSpindleStart(
+        () => this.liveMode && this.liveSpindleUnlocked && !this.liveOut1Active && this.canToggleManualSpindle,
+      );
+      if (!accepted) return;
+      if (daemon.isTauri) {
+        try {
+          await daemon.sendAction({ kind: 'live_set_spindle', active: true, rpm });
+          ui.toast(`Broche HSD allumée (OUT1/OUT4, COM7 confirmé ${rpm ?? ''} tr/min).`);
+        } catch (err) {
+          ui.toast(String(err));
+        }
+      } else {
+        this.liveOut1Active = true;
+        this.spindleRpmConfirmed = rpm;
+      }
+      return;
+    }
+
     if (this.manualSpindleActive) {
       this.manualSpindleActive = false;
       ui.toast(t('trust.spindleOffToast'));
       return;
     }
-    if (!this.canToggleManualSpindle || this.liveMode) return;
-    if (
-      !(await this.confirmSpindleStart(
-        () => !this.liveMode && !this.manualSpindleActive && this.canToggleManualSpindle,
-      ))
-    ) {
-      return;
-    }
+    if (!this.canToggleManualSpindle) return;
+    const { accepted } = await this.confirmSpindleStart(
+      () => !this.liveMode && !this.manualSpindleActive && this.canToggleManualSpindle,
+    );
+    if (!accepted) return;
     this.manualSpindleActive = true;
     if (this.dustAutoWithSpindle && !this.dustActive) {
       this.toggleDust();
@@ -1802,6 +1998,7 @@ class MockMachine {
       if (
         !(await this.confirmStart(
           () => this.liveMode && this.canCompleteGuidedRecovery,
+          true,
         ))
       ) {
         return;

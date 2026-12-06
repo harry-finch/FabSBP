@@ -145,3 +145,96 @@ fn r029_save_requires_homed_xy_and_persists_across_daemon_restart_without_touchi
 
     let _ = std::fs::remove_file(&store_path);
 }
+
+#[test]
+fn r029_aud009_provenance_legacy_compat_atomic_persistence_and_corrupt_json() {
+    use fabsbp_daemon::work_origins::{WorkOriginProvenance, WorkOriginStore};
+
+    // 1. Legacy JSON without `provenance` or `profile_id` loads cleanly as `LegacyUnverified` (zero silent drop).
+    let legacy_path = temp_file("legacy");
+    std::fs::write(
+        &legacy_path,
+        r#"[{
+            "id": "ancien-gabarit",
+            "name": "Ancien gabarit",
+            "source_file": null,
+            "machine_x_mm": 80.0,
+            "machine_y_mm": 120.0,
+            "preferred_z_surface": null,
+            "saved_at_epoch_ms": 1700000000000,
+            "note": null
+        }]"#,
+    )
+    .unwrap();
+    let legacy_store = WorkOriginStore::open(legacy_path.clone());
+    assert!(legacy_store.load_error().is_none());
+    assert_eq!(legacy_store.presets().len(), 1);
+    assert_eq!(
+        legacy_store.presets()[0].provenance,
+        WorkOriginProvenance::LegacyUnverified
+    );
+    let _ = std::fs::remove_file(&legacy_path);
+
+    // 2. Disk persistence failure MUST leave in-memory `presets()` untouched (`AUD-009`).
+    let blocker_file = temp_file("not-a-dir");
+    std::fs::write(&blocker_file, b"regular file").unwrap();
+    let impossible_path = blocker_file.join("work-origins.json");
+    let mut store_fail = WorkOriginStore::open(impossible_path);
+    assert!(store_fail.presets().is_empty());
+    let err = store_fail
+        .upsert(
+            "Doit échouer",
+            None,
+            10.0,
+            20.0,
+            None,
+            None,
+            WorkOriginProvenance::Simulated,
+            Some("shopbot-prs-atelier".to_owned()),
+            Some(3),
+        )
+        .expect_err("write beneath regular file must fail");
+    assert!(!err.to_string().is_empty());
+    assert!(
+        store_fail.presets().is_empty(),
+        "failed disk write MUST NOT pollute in-memory presets"
+    );
+    let _ = std::fs::remove_file(&blocker_file);
+
+    // 3. Corrupt JSON on disk MUST surface `work_origin_store_error` AND refuse silent overwrite (`AUD-009`).
+    let corrupt_path = temp_file("corrupt");
+    std::fs::write(&corrupt_path, b"{corrupt json").unwrap();
+    let profiles_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let mut d = MachineDaemon::new_offline_with_profiles_dir(profiles_dir);
+    d.set_work_origins_path(corrupt_path.clone());
+    let snap = d.snapshot();
+    assert!(
+        snap.work_origin_store_error
+            .as_deref()
+            .is_some_and(|m| m.contains("corrompu")),
+        "expected corrupt JSON error in snapshot, got: {:?}",
+        snap.work_origin_store_error
+    );
+    d.handle_request(&req(1, DaemonRequest::SimHomeXy)).unwrap();
+    d.handle_request(&req(
+        2,
+        DaemonRequest::SimSetWorkOrigin {
+            x_mm: 20.0,
+            y_mm: 30.0,
+        },
+    ))
+    .unwrap();
+    let save_err = d
+        .handle_request(&req(
+            3,
+            DaemonRequest::SaveWorkOriginPreset {
+                name: "Ne doit pas écraser".to_owned(),
+                source_file: None,
+                note: None,
+            },
+        ))
+        .expect_err("must refuse overwriting corrupt JSON");
+    assert!(save_err.to_string().contains("illisible"));
+    assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{corrupt json");
+    let _ = std::fs::remove_file(&corrupt_path);
+}

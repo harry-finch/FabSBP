@@ -111,7 +111,8 @@
           <button
             class="live-chip"
             class:connected={mock.liveMode}
-            class:level6={mock.liveMode && mock.liveDryRunUnlocked}
+            class:level6={mock.liveMode && mock.liveDryRunUnlocked && !mock.liveSpindleUnlocked}
+            class:level7={mock.liveMode && mock.liveSpindleUnlocked}
             class:detected={!mock.liveMode && daemon.v2xxOnline}
             class:open
             type="button"
@@ -119,16 +120,24 @@
             aria-expanded={open}
             onclick={toggle}
             use:tip={mock.liveMode
-              ? mock.liveDryRunUnlocked
-                ? 'ShopBot V2xx connectée en direct (LEVEL 6 — exécution .sbp à vide, OUT = 0x00)'
-                : 'ShopBot V2xx connectée en direct (LEVEL 5 — mouvements manuels uniquement, OUT = 0x00)'
+              ? mock.liveSpindleUnlocked
+                ? 'ShopBot V2xx connectée en direct (LEVEL 7 — broche HSD & sorties autorisées sous supervision, M15)'
+                : mock.liveDryRunUnlocked
+                  ? 'ShopBot V2xx connectée en direct (LEVEL 6 — exécution .sbp à vide, OUT = 0x00)'
+                  : 'ShopBot V2xx connectée en direct (LEVEL 5 — mouvements manuels uniquement, OUT = 0x00)'
               : daemon.v2xxOnline
                 ? 'ShopBot V2xx détectée sur USB — cliquer pour connecter en mode manuel (LEVEL 5)'
                 : 'Mode Simulation (aucun contrôleur V2xx détecté sur USB)'}
           >
             {#if mock.liveMode}
               <PlugZap size={13} />
-              <span>{mock.liveDryRunUnlocked ? 'V2xx LIVE · L6' : 'V2xx LIVE · L5'}</span>
+              <span>
+                {mock.liveSpindleUnlocked
+                  ? 'V2xx LIVE · L7'
+                  : mock.liveDryRunUnlocked
+                    ? 'V2xx LIVE · L6'
+                    : 'V2xx LIVE · L5'}
+              </span>
             {:else}
               <Plug size={13} />
               <span>{daemon.v2xxOnline ? 'V2xx USB prêt' : 'Simulation'}</span>
@@ -140,12 +149,17 @@
           <div class="live-pop">
             {#if mock.liveMode}
               <p class="live-title">
-                {mock.liveDryRunUnlocked
-                  ? 'ShopBot V2xx active — LEVEL 6 (À vide)'
-                  : 'ShopBot V2xx active — LEVEL 5 (Manuel)'}
+                {mock.liveSpindleUnlocked
+                  ? 'ShopBot V2xx active — LEVEL 7 (Broche & sorties · M15)'
+                  : mock.liveDryRunUnlocked
+                    ? 'ShopBot V2xx active — LEVEL 6 (À vide)'
+                    : 'ShopBot V2xx active — LEVEL 5 (Manuel)'}
               </p>
               <p class="live-desc">
-                {#if mock.liveDryRunUnlocked}
+                {#if mock.liveSpindleUnlocked}
+                  <strong>Broche HSD (OUT1/OUT4 + COM7)</strong> et sorties qualifiées déverrouillées
+                  sous supervision (<strong>sans fraise</strong> en M15). Reverrouiller interdit toute nouvelle activation et demande la coupure <code>OUT = 0x00</code> (vérifiée par ST50).
+                {:else if mock.liveDryRunUnlocked}
                   Exécution automatique <code>.sbp</code> à vide active : <strong>broche OFF</strong>,
                   <strong>sans fraise</strong>, Z0 haut en l’air. Sorties <code>0xF0</code> inhibées
                   (<code>OUT = 0x00</code>{mock.liveInhibitedOutputs > 0 ? `, ${mock.liveInhibitedOutputs} inhibée(s)` : ''}).
@@ -168,6 +182,21 @@
                 {mock.liveDryRunUnlocked
                   ? 'Revenir en Manuel seul (LEVEL 5)'
                   : 'Déverrouiller Exécution à vide (LEVEL 6)'}
+              </button>
+              <button
+                class="btn"
+                class:warn-btn={!mock.liveSpindleUnlocked}
+                type="button"
+                disabled={mock.situation === 'running' || mock.situation === 'paused'}
+                onclick={() => {
+                  void mock.setLiveSpindleUnlocked(!mock.liveSpindleUnlocked);
+                  close();
+                }}
+              >
+                <PlugZap size={13} />
+                {mock.liveSpindleUnlocked
+                  ? 'Reverrouiller Broche (L7 → L6, OUT=0x00)'
+                  : 'Déverrouiller Broche & Sorties (LEVEL 7 · M15)'}
               </button>
               <button
                 class="btn danger"
@@ -485,6 +514,17 @@
     border-color: var(--info);
     background: var(--info-tint, rgba(56, 189, 248, 0.14));
     color: var(--info);
+  }
+
+  .live-chip.level7 {
+    border-color: var(--warning-border);
+    background: var(--warning-tint);
+    color: var(--warning);
+  }
+
+  .warn-btn {
+    border-color: var(--warning-border);
+    color: var(--warning);
   }
 
   .live-pop {

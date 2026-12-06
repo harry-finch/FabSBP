@@ -13,18 +13,22 @@ use fabsbp_journal::{
     allocate_unique_journal_path, default_journal_dir, load_journal, plan_recovery, AppendJournal,
     FailureClass, JobIdentity, JournalError, JournalRecordKind, RecoveryPlan, RecoveryStrategy,
 };
-use fabsbp_profile::MachineProfile;
+use fabsbp_profile::{MachineProfile, MeasuredValue};
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
-use fabsbp_protocol::live_dry_run::{LiveDryRunJob, LiveDryRunStep, LiveJobEvent, LiveJobPhase};
+use fabsbp_protocol::live_dry_run::{
+    LiveDryRunJob, LiveDryRunStep, LiveJobEvent, LiveJobPhase, LEVEL7_SPINDLE_OUTPUT_MASK,
+};
 use fabsbp_protocol::live_manual::{
     HomeXyConfig, LiveManualV2xxTransport, LiveStopHandle, LiveV2xxManualSession,
     LiveV2xxTelemetry, ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S,
     MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
+use fabsbp_protocol::live_spindle::{read_and_verify_spindle_rpm, set_and_verify_spindle_rpm};
 use fabsbp_protocol::motion_planner::{
     validate_contour_config, AxisDynamics, ContourConfig, RampProfile,
 };
-use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
+use fabsbp_protocol::stepgen::{steps_to_mm, STEPS_PER_MM_XY, STEPS_PER_MM_Z};
+use fabsbp_protocol::v2xx::output_bits;
 use fabsbp_protocol::ControllerTransport;
 use fabsbp_sbp::{
     compute_runtime_eta, ExecutionEventKind, ExecutionPlan, JobTimeline, SpindleIntent,
@@ -94,6 +98,28 @@ impl LiveJournalState {
         authority: HardwareAuthorityLevel,
         contour_config: ContourConfig,
     ) -> Result<PathBuf, DaemonError> {
+        self.start_job_with_contour_and_checkpoint(
+            run_id,
+            plan,
+            profile,
+            authority,
+            contour_config,
+            None,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job_with_contour_and_checkpoint(
+        &mut self,
+        run_id: u64,
+        plan: &ExecutionPlan,
+        profile: &MachineProfile,
+        authority: HardwareAuthorityLevel,
+        contour_config: ContourConfig,
+        inherited_confirmed_event: Option<EventId>,
+        initial_confirmed_count: usize,
+    ) -> Result<PathBuf, DaemonError> {
         let path = allocate_unique_journal_path(&self.journals_dir, "live-m13");
         let identity = JobIdentity {
             job_id: plan.source_file.clone(),
@@ -108,14 +134,27 @@ impl LiveJournalState {
             arc_chord_tolerance_um: contour_config.chord_tolerance_um(),
             authority_at_start: authority,
         };
-        let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
+        let mut journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
             .map_err(|e| DaemonError::Ipc(format!("création du journal durable refusée : {e}")))?;
+        if let Some(ev_id) = inherited_confirmed_event {
+            journal
+                .append(
+                    now_epoch_ms(),
+                    JournalRecordKind::EventConfirmed(ev_id),
+                    true,
+                )
+                .map_err(|e| {
+                    DaemonError::Ipc(format!(
+                        "écriture point de reprise initial dans le journal refusée : {e}"
+                    ))
+                })?;
+        }
         self.runs.insert(
             run_id,
             ActiveRunJournal {
                 journal,
                 plan_event_ids: plan.events.iter().map(|ev| ev.id).collect(),
-                last_recorded_completed_count: 0,
+                last_recorded_completed_count: initial_confirmed_count,
             },
         );
         self.latest_run_id = Some(run_id);
@@ -171,6 +210,7 @@ impl LiveJournalState {
         let ev_run_id = match event {
             LiveJobEvent::Started { run_id }
             | LiveJobEvent::EventConfirmed { run_id, .. }
+            | LiveJobEvent::RecoveryReentryStepCompleted { run_id, .. }
             | LiveJobEvent::PauseConfirmed { run_id }
             | LiveJobEvent::ManualJogDuringPause { run_id, .. }
             | LiveJobEvent::ReentryPrepared { run_id }
@@ -212,6 +252,19 @@ impl LiveJournalState {
                         run.last_recorded_completed_count += 1;
                     }
                 }
+            }
+            LiveJobEvent::RecoveryReentryStepCompleted { stage, .. } => {
+                // Preparatory recovery re-entry moves NEVER advance `EventConfirmed` (`AUD-005`).
+                let _ = self.append_to_run(
+                    ev_run_id,
+                    JournalRecordKind::WorkflowStepExecuted {
+                        sequence: "recovery_reentry".to_owned(),
+                        step_index: 0,
+                        action: stage.clone(),
+                        detail: "étape préparatoire reprise (curseur SBP inchangé)".to_owned(),
+                    },
+                    true,
+                );
             }
             LiveJobEvent::PauseConfirmed { .. } => {
                 let _ = self.append_to_run(ev_run_id, JournalRecordKind::PauseConfirmed, true);
@@ -377,6 +430,8 @@ pub struct LiveManualBridge {
     /// `(probe_op_id, declared_surface)` set ONLY after `start_probe_z` admission succeeds.
     pending_z_probe: Option<(u64, ZReferenceSurface)>,
     dry_run_unlocked: bool,
+    /// Explicitly `false` by default (`OUT == 0x00`); unlocked ONLY for supervised `M15` (`LEVEL 7`).
+    spindle_outputs_unlocked: bool,
     journal: Arc<Mutex<LiveJournalState>>,
     journal_event_tx: Option<mpsc::Sender<LiveJobEvent>>,
     journal_writer: Option<JoinHandle<()>>,
@@ -408,6 +463,7 @@ impl LiveManualBridge {
             machine_state: MachineState::default(),
             pending_z_probe: None,
             dry_run_unlocked: false,
+            spindle_outputs_unlocked: false,
             journal,
             journal_event_tx: Some(tx),
             journal_writer: Some(writer),
@@ -416,10 +472,12 @@ impl LiveManualBridge {
         })
     }
 
-    /// Returns active live authority (`Level5ManualMotion` by default, `Level6` when dry-run unlocked).
+    /// Returns active live authority (`Level5` by default, `Level6` dry-run, `Level7` spindle/outputs).
     #[must_use]
     pub const fn authority(&self) -> HardwareAuthorityLevel {
-        if self.dry_run_unlocked {
+        if self.spindle_outputs_unlocked {
+            HardwareAuthorityLevel::Level7SpindleOutputControl
+        } else if self.dry_run_unlocked {
             HardwareAuthorityLevel::Level6AutomatedNonCuttingJob
         } else {
             HardwareAuthorityLevel::Level5ManualMotion
@@ -427,8 +485,25 @@ impl LiveManualBridge {
     }
 
     /// Explicitly unlocks or re-locks `LEVEL 6 — DRY-RUN AUTOMATIC EXECUTION` (`OUT == 0x00`).
-    pub fn set_dry_run_unlocked(&mut self, unlocked: bool) {
+    ///
+    /// If downgrading from `LEVEL 7`, immediately revokes future output activations AND verifies
+    /// `0xF0 00 00` readback before reporting clean disarm (`AUD-003`).
+    pub fn set_dry_run_unlocked(&mut self, unlocked: bool) -> Result<(), DaemonError> {
+        let mut disarm_err: Option<String> = None;
+        if !unlocked && self.spindle_outputs_unlocked {
+            self.spindle_outputs_unlocked = false;
+            self.session.set_spindle_outputs_allowed(false);
+            if let Err(err) = self.session.clear_all_outputs() {
+                disarm_err = Some(err.to_string());
+            }
+        }
         self.dry_run_unlocked = unlocked;
+        let detail = match &disarm_err {
+            Some(err) => {
+                format!("LEVEL 7 reverrouillé — ALERTE coupure sorties non confirmée : {err}")
+            }
+            None => "OUT verrouillé à 0x00 (confirmé)".to_owned(),
+        };
         self.record_journal(
             JournalRecordKind::WorkflowStepExecuted {
                 sequence: "level6_authority".to_owned(),
@@ -438,10 +513,240 @@ impl LiveManualBridge {
                 } else {
                     "level6_dry_run_locked".to_owned()
                 },
-                detail: "OUT verrouille a 0x00".to_owned(),
+                detail,
             },
             true,
         );
+        if let Some(err) = disarm_err {
+            return Err(DaemonError::Ipc(format!(
+                "retour LEVEL 5 effectué (nouvelles activations interdites), MAIS coupure sorties NON CONFIRMÉE : {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Explicitly unlocks or re-locks `LEVEL 7 — SPINDLE & OUTPUTS` (`M15` / `R-019`).
+    ///
+    /// - Unlocking requires `qualification_confirmed == true`, idle machine, connected controller,
+    ///   and `IN4` Stop released (`AUD-003`).
+    /// - Re-locking immediately revokes all future output activations (`spindle_outputs_allowed = false`)
+    ///   and verifies `0xF0 00 00` confirmation in `ST50[49]`, surfacing an explicit error if
+    ///   readback fails or times out (`AUD-003`).
+    pub fn set_spindle_outputs_unlocked(
+        &mut self,
+        unlocked: bool,
+        qualification_confirmed: bool,
+    ) -> Result<(), DaemonError> {
+        if unlocked {
+            if !qualification_confirmed {
+                return Err(DaemonError::Ipc(
+                    "déverrouillage LEVEL 7 refusé : confirmation explicite de session de qualification M15 requise"
+                        .to_owned(),
+                ));
+            }
+            if self.has_active_job() {
+                return Err(DaemonError::Ipc(
+                    "déverrouillage LEVEL 7 refusé pendant qu'un job est actif ou en pause"
+                        .to_owned(),
+                ));
+            }
+            let tel = self.session.telemetry();
+            if !tel.connected {
+                return Err(DaemonError::Ipc(
+                    "déverrouillage LEVEL 7 refusé : contrôleur ShopBot V2xx déconnecté".to_owned(),
+                ));
+            }
+            if tel.in4_stop {
+                return Err(DaemonError::Ipc(
+                    "déverrouillage LEVEL 7 refusé : bouton Stop (IN4) actif".to_owned(),
+                ));
+            }
+            self.dry_run_unlocked = true;
+            self.spindle_outputs_unlocked = true;
+            self.session.set_spindle_outputs_allowed(true);
+            self.record_journal(
+                JournalRecordKind::WorkflowStepExecuted {
+                    sequence: "level7_authority".to_owned(),
+                    step_index: 0,
+                    action: "level7_spindle_unlocked".to_owned(),
+                    detail: "LEVEL 7 broche & sorties débloqué sous supervision qualifiée (M15)"
+                        .to_owned(),
+                },
+                true,
+            );
+            return Ok(());
+        }
+
+        // Re-lock: revoke permission FIRST so no queued activation can fire late (`AUD-003`).
+        self.spindle_outputs_unlocked = false;
+        self.session.set_spindle_outputs_allowed(false);
+        match self.session.clear_all_outputs() {
+            Ok(()) => {
+                self.record_journal(
+                    JournalRecordKind::WorkflowStepExecuted {
+                        sequence: "level7_authority".to_owned(),
+                        step_index: 0,
+                        action: "level7_spindle_locked".to_owned(),
+                        detail: "LEVEL 7 reverrouillé — coupure OUT=0x00 confirmée par ST50"
+                            .to_owned(),
+                    },
+                    true,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                self.record_journal(
+                    JournalRecordKind::WorkflowStepExecuted {
+                        sequence: "level7_authority".to_owned(),
+                        step_index: 0,
+                        action: "level7_spindle_lock_unconfirmed".to_owned(),
+                        detail: format!(
+                            "LEVEL 7 reverrouillé (activations interdites) — COUPURE SORTIES NON CONFIRMÉE : {err}"
+                        ),
+                    },
+                    true,
+                );
+                Err(DaemonError::Ipc(format!(
+                    "LEVEL 7 verrouillé (nouvelles activations interdites), MAIS coupure sorties NON CONFIRMÉE : {err}"
+                )))
+            }
+        }
+    }
+
+    /// Turns the real HSD spindle ON (`OUT1 | OUT4` after `COM7` RPM verification) or OFF (`AUD-002`).
+    pub fn set_live_spindle(
+        &mut self,
+        active: bool,
+        target_rpm: Option<u16>,
+        profile: &MachineProfile,
+    ) -> Result<(), DaemonError> {
+        let tel = self.session.telemetry();
+        let spindle_mask = output_bits::OUT1_SPINDLE | output_bits::OUT4_AUX;
+        if !active {
+            // Immediate spindle shutdown clears ONLY spindle bits without activating any bit (`AUD-002`).
+            let next_low = self
+                .session
+                .clear_output_bits(spindle_mask, 0)
+                .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+            self.record_journal(
+                JournalRecordKind::WorkflowStepExecuted {
+                    sequence: "m15_spindle".to_owned(),
+                    step_index: 0,
+                    action: "spindle_manual_off".to_owned(),
+                    detail: format!("OUT_lo=0x{next_low:02X}"),
+                },
+                true,
+            );
+            return Ok(());
+        }
+        if !self.spindle_outputs_unlocked {
+            return Err(DaemonError::Ipc(
+                "broche verrouillée en LEVEL 5/6 — déverrouillez explicitement LEVEL 7 (M15) après validation M14"
+                    .to_owned(),
+            ));
+        }
+        if tel.in4_stop {
+            return Err(DaemonError::Ipc(
+                "bouton Stop (IN4) actif — mise en marche broche refusée".to_owned(),
+            ));
+        }
+        if self.has_active_job() {
+            return Err(DaemonError::Ipc(
+                "commande manuelle broche refusée pendant un job actif".to_owned(),
+            ));
+        }
+        let min_rpm = u16::try_from(profile.capabilities.spindle.min_rpm.value()).unwrap_or(6_000);
+        let max_rpm = u16::try_from(profile.capabilities.spindle.max_rpm.value()).unwrap_or(18_000);
+        let confirmed_rpm = if let Some(rpm) = target_rpm {
+            set_and_verify_spindle_rpm(self.authority(), rpm, min_rpm, max_rpm)
+                .map_err(|e| DaemonError::Ipc(e.to_string()))?
+        } else {
+            read_and_verify_spindle_rpm(self.authority(), min_rpm, max_rpm)
+                .map_err(|e| DaemonError::Ipc(e.to_string()))?
+        };
+        self.session.set_confirmed_spindle_rpm(Some(confirmed_rpm));
+        let next_low = tel.outputs_low | spindle_mask;
+        self.session
+            .set_outputs(self.authority(), next_low, 0)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.record_journal(
+            JournalRecordKind::WorkflowStepExecuted {
+                sequence: "m15_spindle".to_owned(),
+                step_index: 0,
+                action: "spindle_manual_on".to_owned(),
+                detail: format!("COM7 confirmé {confirmed_rpm} tr/min, OUT_lo=0x{next_low:02X}"),
+            },
+            true,
+        );
+        Ok(())
+    }
+
+    /// Updates the live spindle RPM on `COM7` (with mandatory `0x0023` readback, `M15` / `LEVEL 7`).
+    pub fn set_live_spindle_rpm(
+        &mut self,
+        rpm: u16,
+        profile: &MachineProfile,
+    ) -> Result<(), DaemonError> {
+        if !self.spindle_outputs_unlocked {
+            return Err(DaemonError::Ipc(
+                "réglage RPM verrouillé en LEVEL 5/6 — déverrouillez LEVEL 7 (M15)".to_owned(),
+            ));
+        }
+        let min_rpm = u16::try_from(profile.capabilities.spindle.min_rpm.value()).unwrap_or(6_000);
+        let max_rpm = u16::try_from(profile.capabilities.spindle.max_rpm.value()).unwrap_or(18_000);
+        let confirmed = set_and_verify_spindle_rpm(self.authority(), rpm, min_rpm, max_rpm)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.session.set_confirmed_spindle_rpm(Some(confirmed));
+        Ok(())
+    }
+
+    /// Toggles the workshop dust-extraction relay output (`OUT5`–`OUT8`, `M15` / `LEVEL 7`).
+    ///
+    /// Strictly refuses activation if `LEVEL 7` is locked, if `wired == false`, or if `output_pin`
+    /// is still a `placeholder` (a TOML line never equals hardware qualification).
+    pub fn set_live_dust(
+        &mut self,
+        active: bool,
+        profile: &MachineProfile,
+    ) -> Result<(), DaemonError> {
+        let dust = &profile.workshop.dust_extraction;
+        let pin = dust.output_pin.as_ref().map_or(5, MeasuredValue::value);
+        let bit_mask: u8 = if (5..=8).contains(&pin) {
+            1_u8 << (pin - 1)
+        } else {
+            return Err(DaemonError::Ipc(format!(
+                "sortie aspiration OUT{pin} hors plage basse qualifiable (OUT5..OUT8)"
+            )));
+        };
+        let tel = self.session.telemetry();
+        if !active {
+            let _ = self
+                .session
+                .clear_output_bits(bit_mask, 0)
+                .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+            return Ok(());
+        }
+        if !self.spindle_outputs_unlocked {
+            return Err(DaemonError::Ipc(
+                "commande de sortie numérique (0xF0 / aspiration) interdite en LEVEL 5/6 (OUT == 0x00 exigé)"
+                    .to_owned(),
+            ));
+        }
+        if !dust.wired || !matches!(dust.output_pin, Some(MeasuredValue::Confirmed { .. })) {
+            return Err(DaemonError::Ipc(format!(
+                "aspiration OUT{pin} non qualifiée dans le profil (status != confirmed ou non câblée)"
+            )));
+        }
+        if tel.in4_stop {
+            return Err(DaemonError::Ipc(
+                "bouton Stop (IN4) actif — activation aspiration refusée".to_owned(),
+            ));
+        }
+        let next_low = tel.outputs_low | bit_mask;
+        self.session
+            .set_outputs(self.authority(), next_low, 0)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        Ok(())
     }
 
     fn record_journal(&self, kind: JournalRecordKind, sync_data: bool) {
@@ -926,6 +1231,13 @@ impl LiveManualBridge {
                     origin.z + bounds.min.z
                 )));
             }
+            validate_machine_z_bounds(
+                origin.z + bounds.min.z,
+                origin.z + bounds.max.z,
+                env.z_travel_mm.value(),
+                z_surface,
+                "programme",
+            )?;
         }
 
         let start_work = Point3Mm {
@@ -942,7 +1254,7 @@ impl LiveManualBridge {
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
         let run_id = token.op_id();
 
-        let job = build_live_dry_run_job(
+        let mut job = build_live_dry_run_job(
             run_id,
             plan,
             timeline,
@@ -952,6 +1264,9 @@ impl LiveManualBridge {
             tel.position_mm.z,
             contour_config,
         )?;
+        if self.spindle_outputs_unlocked {
+            apply_level7_spindle_settings(&mut job, plan, 0, origin, start_work, profile);
+        }
 
         // 2. Open the exclusive per-run journal bound to `run_id` and active contour settings (`R-034`).
         //    If disk creation fails, `token` drops automatically and releases the worker reservation.
@@ -1160,18 +1475,24 @@ impl LiveManualBridge {
             contour_config,
             recovery,
         )?;
+        // Also enforce spoilboard protection when Z0 is established on Spoilboard.
+        if ms.z_reference_surface == Some(ZReferenceSurface::Spoilboard) {
+            validate_recovery_job_spoilboard(&job)?;
+        }
 
         {
             let mut guard = self
                 .journal
                 .lock()
                 .map_err(|_| DaemonError::Ipc("verrou journal durable corrompu".to_owned()))?;
-            guard.start_job_with_contour(
+            guard.start_job_with_contour_and_checkpoint(
                 run_id,
                 plan,
                 profile,
-                self.authority(),
+                HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
                 contour_config,
+                recovery.last_confirmed_event,
+                recovery.resume_from_event_index,
             )?;
         }
 
@@ -1206,10 +1527,10 @@ impl LiveManualBridge {
         }
     }
 
-    /// Stops held manual jogging on window blur WITHOUT interrupting an admitted or active `LEVEL 6` job.
+    /// Stops held manual jogging on window blur WITHOUT interrupting an admitted or active job.
     pub fn stop_manual_jog_on_blur(&self) {
         if !self.has_active_job() {
-            self.session.stop_motion();
+            self.session.stop_jog_only();
         }
     }
 
@@ -1288,6 +1609,8 @@ impl LiveManualBridge {
         // PreflightReport describes the fake controller. L6 checks live trust and bounds at admission.
         snap.preflight = None;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
+        snap.live_spindle_unlocked = self.spindle_outputs_unlocked;
+        snap.live_outputs_disarm_state = tel.outputs_disarm_state;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
         snap.position_provenance = tel.position_provenance;
         snap.live_moving = tel.moving;
@@ -1300,7 +1623,7 @@ impl LiveManualBridge {
         LiveManualV2xxTransport
             .transport_name()
             .clone_into(&mut snap.transport_name);
-        snap.dust_active = false;
+        snap.dust_active = (tel.outputs_low & 0xF0) != 0;
 
         snap.controller_state.connection = if tel.connected {
             ControllerConnection::ConnectedActive
@@ -1451,8 +1774,8 @@ impl LiveManualBridge {
             engine_tel.work_origin_machine_mm = effective_origin;
             engine_tel.controller_state = snap.controller_state.clone();
             engine_tel.machine_state = snap.machine_state.clone();
-            // Do NOT report `Some(0)` RPM without an actual COM7 Modbus read (`AUD-007`).
-            engine_tel.spindle_rpm_confirmed = None;
+            // Report strictly Modbus-confirmed COM7 RPM (`None` if not confirmed; NEVER fabricated).
+            engine_tel.spindle_rpm_confirmed = tel.spindle_rpm_confirmed;
             if live_eta.is_some() {
                 engine_tel.eta = live_eta;
             }
@@ -1613,9 +1936,14 @@ pub fn build_live_dry_run_job(
         .declared_safe_z_mm
         .unwrap_or(25.0)
         .max(20.0);
-    let safe_z_machine = (origin.z + safe_z_work)
-        .max(current_z_machine_mm)
-        .min(env.z_travel_mm.value());
+    let safe_z_machine = (origin.z + safe_z_work).max(current_z_machine_mm);
+    validate_machine_z_bounds(
+        current_z_machine_mm.min(safe_z_machine),
+        safe_z_machine,
+        env.z_travel_mm.value(),
+        None,
+        "dégagement SafeZ",
+    )?;
     let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
     let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
 
@@ -1624,14 +1952,120 @@ pub fn build_live_dry_run_job(
         source_file: plan.source_file.clone(),
         plan_sha256: plan.plan_sha256.clone(),
         total_plan_events: plan.events.len(),
+        initial_confirmed_events: 0,
         planned_duration_s,
         safe_z_machine_steps,
         max_xy_mm_s: max_xy,
         max_z_mm_s: max_z,
         contour_config,
         axis_dynamics,
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: u8::try_from(profile.capabilities.spindle.warmup_seconds).unwrap_or(2),
+        min_spindle_rpm: u16::try_from(profile.capabilities.spindle.min_rpm.value())
+            .unwrap_or(6_000),
+        max_spindle_rpm: u16::try_from(profile.capabilities.spindle.max_rpm.value())
+            .unwrap_or(18_000),
         steps,
     })
+}
+
+/// Upgrades a `LiveDryRunJob` to `LEVEL 7 — SPINDLE & OUTPUTS` (`M15`), translating `SpindleIntent`
+/// events into verified `COM7` + `OUT1`/`OUT4` steps instead of `InhibitedOutput`.
+pub fn apply_level7_spindle_settings(
+    job: &mut LiveDryRunJob,
+    plan: &ExecutionPlan,
+    start_event_index: usize,
+    origin: Point3Mm,
+    start_work: Point3Mm,
+    profile: &MachineProfile,
+) {
+    job.allow_spindle_outputs = true;
+    job.allowed_outputs_mask = LEVEL7_SPINDLE_OUTPUT_MASK;
+    job.spindle_warmup_s = u8::try_from(profile.capabilities.spindle.warmup_seconds).unwrap_or(2);
+    job.min_spindle_rpm =
+        u16::try_from(profile.capabilities.spindle.min_rpm.value()).unwrap_or(6_000);
+    job.max_spindle_rpm =
+        u16::try_from(profile.capabilities.spindle.max_rpm.value()).unwrap_or(18_000);
+    let (max_xy, max_z, _) = dry_run_kinematics(profile);
+    job.steps = compile_plan_slice_to_steps_with_spindle(
+        plan,
+        start_event_index,
+        origin,
+        start_work,
+        max_xy,
+        max_z,
+        true,
+    );
+}
+
+/// Validates machine-frame Z bounds against the configured Z axis travel (`AUD-004`).
+///
+/// Explicitly allows valid negative work Z values (e.g. `Z0 = StockTop`, `work Z = -5 mm`)
+/// after transformation into machine coordinates, while refusing any target exceeding
+/// `z_travel_mm` or spanning more than `z_travel_mm`, or diving under `Spoilboard`.
+pub fn validate_machine_z_bounds(
+    min_z_machine_mm: f64,
+    max_z_machine_mm: f64,
+    z_travel_mm: f64,
+    z_surface: Option<ZReferenceSurface>,
+    context: &str,
+) -> Result<(), DaemonError> {
+    if !min_z_machine_mm.is_finite() || !max_z_machine_mm.is_finite() {
+        return Err(DaemonError::Ipc(format!(
+            "cote Z machine non finie ({context})"
+        )));
+    }
+    if max_z_machine_mm > z_travel_mm + 0.1 {
+        return Err(DaemonError::Ipc(format!(
+            "hors course Z ({context}) : cible Z={max_z_machine_mm:.2} mm dépasse la course utile configurée ({z_travel_mm:.1} mm)"
+        )));
+    }
+    if min_z_machine_mm < -z_travel_mm - 0.1 {
+        return Err(DaemonError::Ipc(format!(
+            "hors course Z basse ({context}) : cible Z={min_z_machine_mm:.2} mm hors course utile (-{z_travel_mm:.1} mm)"
+        )));
+    }
+    let span = max_z_machine_mm - min_z_machine_mm;
+    if span > z_travel_mm + 0.1 {
+        return Err(DaemonError::Ipc(format!(
+            "amplitude Z ({context}) : [{min_z_machine_mm:.2}..{max_z_machine_mm:.2}] mm ({span:.2} mm) dépasse la course utile ({z_travel_mm:.1} mm)"
+        )));
+    }
+    if z_surface == Some(ZReferenceSurface::Spoilboard) && min_z_machine_mm < -0.1 {
+        return Err(DaemonError::Ipc(format!(
+            "sécurité plateau ({context}) : cible Z={min_z_machine_mm:.2} mm sous Z0=Plateau"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_recovery_job_spoilboard(job: &LiveDryRunJob) -> Result<(), DaemonError> {
+    for step in &job.steps {
+        let z_mm = match step {
+            LiveDryRunStep::Linear { target_steps, .. }
+            | LiveDryRunStep::ReentryMove { target_steps, .. } => steps_to_mm(*target_steps).z,
+            LiveDryRunStep::Arc {
+                target_machine_mm, ..
+            } => target_machine_mm.z,
+            _ => continue,
+        };
+        if z_mm < -0.1 {
+            return Err(DaemonError::Ipc(format!(
+                "sécurité plateau reprise : cible Z={z_mm:.2} mm sous Z0=Plateau"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Provenance filter separating offline simulation journals from real hardware runs (`AUD-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalProvenanceFilter {
+    /// Real machine recovery: strictly accept ONLY hardware journals (`authority >= LEVEL 6`).
+    LiveHardwareOnly,
+    /// Offline simulation recovery: strictly accept ONLY simulated journals (`LEVEL 0`).
+    SimulationOnly,
 }
 
 /// Result of evaluating the latest interrupted durable journal against the active `.sbp`,
@@ -1644,14 +2078,11 @@ pub struct InterruptedJournalAssessment {
     pub refusal_reason: Option<String>,
 }
 
-/// Scans `journals_dir` for the most recent interrupted (non-completed) durable journal and
-/// evaluates it against `plan`, `profile`, `contour_config`, and `current_machine_state`.
-///
-/// - Returns `plan: Some(_)` when recovery is possible (`FastResume` or `GuidedRecovery`).
-/// - Returns `refusal_reason: Some(_)` when identity verification fails (`.sbp`, profile, or
-///   contour changed — `M14` scenario 5), so the UI can block bypass and display the exact cause.
-/// - Returns `None` when no unfinished journal exists or all candidates were dismissed.
+/// Scans `journals_dir` for the most recent interrupted (non-completed) durable journal matching
+/// `provenance_filter` and evaluates it against `plan`, `profile`, `contour_config`, and
+/// `current_machine_state` (`M14`, `AUD-006`).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_latest_interrupted_journal(
     journals_dir: &Path,
     plan: &ExecutionPlan,
@@ -1660,6 +2091,7 @@ pub fn evaluate_latest_interrupted_journal(
     current_machine_state: &MachineState,
     failure_class: FailureClass,
     dismissed_paths: &[PathBuf],
+    provenance_filter: JournalProvenanceFilter,
 ) -> Option<InterruptedJournalAssessment> {
     let entries = std::fs::read_dir(journals_dir).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -1681,6 +2113,13 @@ pub fn evaluate_latest_interrupted_journal(
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let candidates: Vec<PathBuf> = candidates.into_iter().map(|(_, p)| p).collect();
 
+    let expected_authority = match provenance_filter {
+        JournalProvenanceFilter::LiveHardwareOnly => {
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob
+        }
+        JournalProvenanceFilter::SimulationOnly => HardwareAuthorityLevel::Level0OfflineOnly,
+    };
+
     let current_identity = JobIdentity {
         job_id: plan.source_file.clone(),
         source_sha256: plan.source_sha256.clone(),
@@ -1692,7 +2131,7 @@ pub fn evaluate_latest_interrupted_journal(
         contour_mode: Some(contour_config.mode.journal_tag()),
         contour_tolerance_um: contour_config.mode.tolerance_um(),
         arc_chord_tolerance_um: contour_config.chord_tolerance_um(),
-        authority_at_start: HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        authority_at_start: expected_authority,
     };
 
     for path in candidates {
@@ -1700,6 +2139,19 @@ pub fn evaluate_latest_interrupted_journal(
             continue;
         };
         if replay.completed {
+            continue;
+        }
+        // Strictly separate simulation journals (`LEVEL 0`) from real hardware journals (`AUD-006`).
+        let provenance_matches = match provenance_filter {
+            JournalProvenanceFilter::LiveHardwareOnly => {
+                replay.identity.authority_at_start
+                    >= HardwareAuthorityLevel::Level6AutomatedNonCuttingJob
+            }
+            JournalProvenanceFilter::SimulationOnly => {
+                replay.identity.authority_at_start == HardwareAuthorityLevel::Level0OfflineOnly
+            }
+        };
+        if !provenance_matches {
             continue;
         }
         // Skip empty / never-started journals that only contain a JobLoaded header.
@@ -1749,7 +2201,10 @@ pub fn evaluate_latest_interrupted_journal(
 /// Pure builder constructing a `LEVEL 6` dry-run recovery job from an inspected `RecoveryPlan` (`M14`).
 ///
 /// Guarantees:
-/// - Prepends controlled re-entry (`SafeZ` -> entry `XY` at `SafeZ` -> controlled `Z` plunge),
+/// - Validates the FULL machine-frame XYZ envelope across retract, re-entry, and EVERY remaining
+///   move BEFORE admission (`AUD-004`),
+/// - Prepends dedicated `LiveDryRunStep::ReentryMove` steps (`SafeZ` -> entry `XY` -> entry `Z`)
+///   that NEVER advance `.sbp` event confirmation (`AUD-005`),
 /// - Never replays any event `< recovery.resume_from_event_index` (zero `C2`/`C3`/`C9` setup hooks),
 /// - Preserves exact modal `MS`/`JS` speeds and contour/dynamics settings.
 #[allow(
@@ -1773,6 +2228,9 @@ pub fn build_live_dry_run_recovery_job(
         ));
     }
     let env = &profile.capabilities.envelope_mm;
+    let x_max = env.x_max_mm.value();
+    let y_max = env.y_max_mm.value();
+    let z_max = env.z_travel_mm.value();
     let (max_xy, max_z, axis_dynamics) = dry_run_kinematics(profile);
     let _ = checked_profile_speed(max_xy, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy, "plafond XY")?;
     let _ = checked_profile_speed(max_z, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z, "plafond Z")?;
@@ -1797,9 +2255,14 @@ pub fn build_live_dry_run_recovery_job(
         .declared_safe_z_mm
         .unwrap_or(25.0)
         .max(20.0);
-    let safe_z_machine = (origin.z + safe_z_work)
-        .max(current_machine_mm.z)
-        .min(env.z_travel_mm.value());
+    let safe_z_machine = (origin.z + safe_z_work).max(current_machine_mm.z);
+    validate_machine_z_bounds(
+        current_machine_mm.z.min(safe_z_machine),
+        safe_z_machine,
+        z_max,
+        None,
+        "dégagement SafeZ de reprise",
+    )?;
     let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
 
     let entry_work = recovery.restored_program_state.logical_position_mm;
@@ -1808,6 +2271,32 @@ pub fn build_live_dry_run_recovery_job(
         y: origin.y + entry_work.y,
         z: origin.z + entry_work.z,
     };
+    if entry_machine.x < -0.5
+        || entry_machine.x > x_max + 0.5
+        || entry_machine.y < -0.5
+        || entry_machine.y > y_max + 0.5
+    {
+        return Err(DaemonError::Ipc(format!(
+            "reprise refusée : point de ré-entrée XY ({:.2}, {:.2}) hors plateau [0..{x_max:.0}] × [0..{y_max:.0}] mm",
+            entry_machine.x, entry_machine.y
+        )));
+    }
+    let mut min_z_machine = current_machine_mm
+        .z
+        .min(safe_z_machine)
+        .min(entry_machine.z);
+    let mut max_z_machine = current_machine_mm
+        .z
+        .max(safe_z_machine)
+        .max(entry_machine.z);
+    validate_machine_z_bounds(
+        min_z_machine,
+        max_z_machine,
+        z_max,
+        None,
+        "point de ré-entrée reprise",
+    )?;
+
     let entry_steps = [
         (entry_machine.x * STEPS_PER_MM_XY).round() as i32,
         (entry_machine.y * STEPS_PER_MM_XY).round() as i32,
@@ -1823,39 +2312,32 @@ pub fn build_live_dry_run_recovery_job(
     let z_reentry_speed = 12.0_f64.clamp(V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z);
 
     let mut steps = Vec::new();
-    let anchor_event = recovery.resume_from_event_index;
-    let anchor_line = recovery.resume_source_line;
 
-    // 1. Retract Z to SafeZ before any horizontal move.
+    // 1. Retract Z to SafeZ before any horizontal move (preparatory — NEVER advances SBP cursor, `AUD-005`).
     if cur_steps[2] < safe_z_machine_steps {
-        steps.push(LiveDryRunStep::Linear {
-            event_index: anchor_event,
-            source_line: anchor_line,
+        steps.push(LiveDryRunStep::ReentryMove {
+            stage: "retract_safe_z".to_owned(),
             target_steps: [cur_steps[0], cur_steps[1], safe_z_machine_steps],
             feed_mm_s: z_reentry_speed,
-            is_rapid: true,
         });
     }
     // 2. Position XY at SafeZ above the recovery entry pose.
-    steps.push(LiveDryRunStep::Linear {
-        event_index: anchor_event,
-        source_line: anchor_line,
+    steps.push(LiveDryRunStep::ReentryMove {
+        stage: "position_xy_at_safe_z".to_owned(),
         target_steps: [entry_steps[0], entry_steps[1], safe_z_machine_steps],
         feed_mm_s: xy_reentry_speed,
-        is_rapid: true,
     });
     // 3. Controlled Z descent to the exact entry Z pose.
     if safe_z_machine_steps != entry_steps[2] {
-        steps.push(LiveDryRunStep::Linear {
-            event_index: anchor_event,
-            source_line: anchor_line,
+        steps.push(LiveDryRunStep::ReentryMove {
+            stage: "plunge_to_entry_z".to_owned(),
             target_steps: entry_steps,
             feed_mm_s: z_reentry_speed,
-            is_rapid: true,
         });
     }
 
-    // 4. Append strictly the remaining plan events from `resume_from_event_index..`.
+    // 4. Append strictly the remaining plan events from `resume_from_event_index..` and validate
+    //    EVERY machine-frame target against the configured XYZ envelope (`AUD-004`).
     let remaining = compile_plan_slice_to_dry_run_steps(
         plan,
         recovery.resume_from_event_index,
@@ -1864,6 +2346,40 @@ pub fn build_live_dry_run_recovery_job(
         max_xy,
         max_z,
     );
+    for step in &remaining {
+        let (target_mm, source_line) = match step {
+            LiveDryRunStep::Linear {
+                target_steps,
+                source_line,
+                ..
+            } => (steps_to_mm(*target_steps), *source_line),
+            LiveDryRunStep::Arc {
+                target_machine_mm,
+                source_line,
+                ..
+            } => (*target_machine_mm, *source_line),
+            _ => continue,
+        };
+        if target_mm.x < -0.5
+            || target_mm.x > x_max + 0.5
+            || target_mm.y < -0.5
+            || target_mm.y > y_max + 0.5
+        {
+            return Err(DaemonError::Ipc(format!(
+                "reprise refusée : cible XY ligne {source_line} ({:.2}, {:.2}) hors plateau [0..{x_max:.0}] × [0..{y_max:.0}] mm",
+                target_mm.x, target_mm.y
+            )));
+        }
+        min_z_machine = min_z_machine.min(target_mm.z);
+        max_z_machine = max_z_machine.max(target_mm.z);
+        validate_machine_z_bounds(
+            min_z_machine,
+            max_z_machine,
+            z_max,
+            None,
+            &format!("reprise ligne {source_line}"),
+        )?;
+    }
     steps.extend(remaining);
 
     let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
@@ -1873,12 +2389,20 @@ pub fn build_live_dry_run_recovery_job(
         source_file: plan.source_file.clone(),
         plan_sha256: plan.plan_sha256.clone(),
         total_plan_events: plan.events.len(),
+        initial_confirmed_events: recovery.resume_from_event_index,
         planned_duration_s,
         safe_z_machine_steps,
         max_xy_mm_s: max_xy,
         max_z_mm_s: max_z,
         contour_config,
         axis_dynamics,
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: u8::try_from(profile.capabilities.spindle.warmup_seconds).unwrap_or(2),
+        min_spindle_rpm: u16::try_from(profile.capabilities.spindle.min_rpm.value())
+            .unwrap_or(6_000),
+        max_spindle_rpm: u16::try_from(profile.capabilities.spindle.max_rpm.value())
+            .unwrap_or(18_000),
         steps,
     })
 }
@@ -1902,7 +2426,6 @@ pub fn compile_plan_to_dry_run_steps(
 }
 
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub fn compile_plan_slice_to_dry_run_steps(
     plan: &ExecutionPlan,
     start_event_index: usize,
@@ -1910,6 +2433,32 @@ pub fn compile_plan_slice_to_dry_run_steps(
     start_work: Point3Mm,
     max_xy_mm_s: f64,
     max_z_mm_s: f64,
+) -> Vec<LiveDryRunStep> {
+    compile_plan_slice_to_steps_with_spindle(
+        plan,
+        start_event_index,
+        origin,
+        start_work,
+        max_xy_mm_s,
+        max_z_mm_s,
+        false,
+    )
+}
+
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+pub fn compile_plan_slice_to_steps_with_spindle(
+    plan: &ExecutionPlan,
+    start_event_index: usize,
+    origin: Point3Mm,
+    start_work: Point3Mm,
+    max_xy_mm_s: f64,
+    max_z_mm_s: f64,
+    allow_spindle_outputs: bool,
 ) -> Vec<LiveDryRunStep> {
     let clamp_speed = |val: f64, floor: f64, ceil: f64| {
         let hi = ceil.max(0.5);
@@ -2066,18 +2615,39 @@ pub fn compile_plan_slice_to_dry_run_steps(
                 });
             }
             ExecutionEventKind::SpindleIntent(intent) => {
-                let label = match intent {
-                    SpindleIntent::Start => "Broche ON (C6/OUT1)".to_owned(),
-                    SpindleIntent::Stop => "Broche OFF (C7)".to_owned(),
-                    SpindleIntent::SetSpeed { rpm } => {
-                        format!("Consigne broche {rpm:.0} tr/min")
+                if allow_spindle_outputs {
+                    match intent {
+                        SpindleIntent::Start => steps.push(LiveDryRunStep::SpindleStart {
+                            event_index,
+                            source_line: ev.span.line,
+                        }),
+                        SpindleIntent::Stop => steps.push(LiveDryRunStep::SpindleStop {
+                            event_index,
+                            source_line: ev.span.line,
+                        }),
+                        SpindleIntent::SetSpeed { rpm } => {
+                            let rounded = rpm.clamp(0.0, f64::from(u16::MAX)).round() as u16;
+                            steps.push(LiveDryRunStep::SpindleSetSpeed {
+                                event_index,
+                                source_line: ev.span.line,
+                                rpm: rounded,
+                            });
+                        }
                     }
-                };
-                steps.push(LiveDryRunStep::InhibitedOutput {
-                    event_index,
-                    source_line: ev.span.line,
-                    label,
-                });
+                } else {
+                    let label = match intent {
+                        SpindleIntent::Start => "Broche ON (C6/OUT1)".to_owned(),
+                        SpindleIntent::Stop => "Broche OFF (C7)".to_owned(),
+                        SpindleIntent::SetSpeed { rpm } => {
+                            format!("Consigne broche {rpm:.0} tr/min")
+                        }
+                    };
+                    steps.push(LiveDryRunStep::InhibitedOutput {
+                        event_index,
+                        source_line: ev.span.line,
+                        label,
+                    });
+                }
             }
             ExecutionEventKind::OutputIntent { output, active } => {
                 steps.push(LiveDryRunStep::InhibitedOutput {

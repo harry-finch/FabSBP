@@ -492,3 +492,148 @@ test('R-029 saved XY origin presets require XY homing and never alter Z0 trust',
     mock.selectScenario('empty');
   }
 });
+
+test('M15 LEVEL 7 unlocks manual spindle with key-ON confirmation and flips job start key check to ON', async () => {
+  mock.selectScenario('setup');
+  try {
+    mock.liveMode = true;
+    mock.liveDryRunUnlocked = true;
+    mock.liveSpindleUnlocked = false;
+    assert.equal(mock.canToggleManualSpindle, false);
+
+    // Unlock LEVEL 7 -> manual spindle requires clearZone + PPE + E-stop + key ON + valid RPM.
+    mock.liveSpindleUnlocked = true;
+    assert.equal(mock.canToggleManualSpindle, true);
+
+    const startSpindle = mock.toggleManualSpindle();
+    assert.equal(mock.confirmation.kind, 'spindle');
+    assert.equal(mock.confirmation.liveLevel7, true);
+    assert.equal(mock.confirmation.spindleKey, false);
+    mock.confirmation.clearZone = true;
+    mock.confirmation.protection = true;
+    mock.confirmation.emergencyStop = true;
+    assert.equal(mock.confirmationReady, false); // spindleKey still false
+    mock.confirmation.spindleKey = true;
+    mock.confirmation.rpm = 12000;
+    assert.equal(mock.confirmationReady, true);
+    mock.finishConfirmation(true);
+    await startSpindle;
+    assert.equal(mock.spindleRunning, true);
+    assert.equal(mock.spindleRpmConfirmed, 12000);
+
+    // Turning spindle OFF is immediate with zero modal.
+    await mock.toggleManualSpindle();
+    assert.equal(mock.confirmation, null);
+    assert.equal(mock.spindleRunning, false);
+
+    // Starting a job in LEVEL 7 requires spindleKeyMode === 'on' AND executionMode === 'live_spindle_l7' (`AUD-007`).
+    const startJob = mock.requestStartOrResume();
+    assert.equal(mock.confirmation.kind, 'start');
+    assert.equal(mock.confirmation.executionMode, 'live_spindle_l7');
+    assert.equal(mock.confirmation.spindleKeyMode, 'on');
+    mock.finishConfirmation(false);
+    await startJob;
+
+    // Guided recovery MUST stay strictly `guided_recovery_l6` + `spindleKeyMode === 'off'` even if L7 is toggled on (`AUD-007`)!
+    mock.recoveryPlan = {
+      strategy: 'guided_recovery',
+      failure_class: 'host_usb_disconnect',
+      last_confirmed_event: 5,
+      resume_from_event_index: 5,
+      resume_event_id: 6,
+      resume_source_line: 10,
+      reentry_steps: [],
+      required_operator_checks: [],
+      warnings: [],
+    };
+    mock.recoveryChecks = { tool: true, stock: true, rehome: true, clearPath: true };
+    const recStart = mock.completeGuidedRecovery();
+    assert.equal(mock.confirmation.kind, 'start');
+    assert.equal(mock.confirmation.executionMode, 'guided_recovery_l6');
+    assert.equal(mock.confirmation.spindleKeyMode, 'off');
+    mock.finishConfirmation(false);
+    await recStart;
+  } finally {
+    mock.finishConfirmation(false);
+    mock.recoveryPlan = null;
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.liveSpindleUnlocked = false;
+    mock.liveOut1Active = false;
+    mock.selectScenario('empty');
+  }
+});
+
+test('AUD-003/AUD-008/AUD-009: L7 unlock confirmation, unambiguous active-origin verify requiring Z0, and simulated preset blocked live', async () => {
+  mock.selectScenario('setup');
+  try {
+    // 1. Unlocking L7 requires explicit qualification confirmation (`AUD-003`).
+    mock.liveMode = true;
+    mock.liveDryRunUnlocked = true;
+    mock.liveSpindleUnlocked = false;
+    const unlock = mock.setLiveSpindleUnlocked(true);
+    assert.equal(mock.confirmation.kind, 'unlock_l7');
+    assert.equal(mock.confirmationReady, false);
+    mock.confirmation.m14Validated = true;
+    mock.confirmation.noCutter = true;
+    mock.confirmation.supervision = true;
+    mock.confirmation.emergencyStop = true;
+    assert.equal(mock.confirmationReady, true);
+    mock.finishConfirmation(true);
+    await unlock;
+    assert.equal(mock.liveSpindleUnlocked, true);
+
+    // Re-locking L7 is immediate without modal.
+    await mock.setLiveSpindleUnlocked(false);
+    assert.equal(mock.confirmation, null);
+    assert.equal(mock.liveSpindleUnlocked, false);
+
+    // 2. Active-origin verification requires Z0 trusted and targets strictly the active restored origin (`AUD-008`).
+    mock.liveMode = false;
+    mock.xyHomed = true;
+    mock.xOriginTrusted = true;
+    mock.yOriginTrusted = true;
+    mock.originOffsetX = 110;
+    mock.originOffsetY = 220;
+    await mock.saveWorkOriginPreset('Repere A');
+    mock.originOffsetX = 330;
+    mock.originOffsetY = 440;
+    await mock.saveWorkOriginPreset('Repere B');
+    const idA = mock.workOriginPresets.find((p) => p.name === 'Repere A').id;
+
+    // Restoring A changes active origin WITHOUT moving the machine, and invalid Z0 blocks SafeZ verification!
+    mock.workX = 50;
+    mock.workY = 60;
+    mock.zRefTrusted = false;
+    await mock.applyWorkOriginPreset(idA);
+    assert.equal(mock.originOffsetX, 110);
+    assert.equal(mock.originOffsetY, 220);
+    assert.equal(mock.canVerifyActiveOrigin, false);
+    mock.verifyActiveOriginAtSafeZ();
+    assert.notEqual(mock.workX, 0);
+
+    // Once Z0 is trusted, verifyActiveOriginAtSafeZ moves strictly to active origin (0, 0) in work coords.
+    mock.zRefTrusted = true;
+    assert.equal(mock.canVerifyActiveOrigin, true);
+    mock.verifyActiveOriginAtSafeZ();
+    assert.equal(mock.workX, 0);
+    assert.equal(mock.workY, 0);
+    assert.equal(mock.machineX, 110);
+    assert.equal(mock.machineY, 220);
+
+    // 3. Simulated preset MUST NOT be restored onto a live machine (`AUD-009`).
+    mock.liveMode = true;
+    mock.originOffsetX = 0;
+    mock.originOffsetY = 0;
+    await mock.applyWorkOriginPreset(idA);
+    assert.equal(mock.originOffsetX, 0);
+    assert.equal(mock.originOffsetY, 0);
+  } finally {
+    mock.finishConfirmation(false);
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.liveSpindleUnlocked = false;
+    mock.workOriginPresets = [];
+    mock.selectScenario('empty');
+  }
+});

@@ -589,6 +589,37 @@ impl Cp210xReadOnlyLink {
     }
 }
 
+/// Minimal byte-level transport trait abstracting the CP210x V2xx USB link so the real
+/// worker loop and `execute_dry_run_job` can be exercised end-to-end against a deterministic
+/// fake V2xx wire simulator without real USB hardware (`AUD-001`, `AUD-002`, `AUD-005`).
+pub trait V2xxByteLink: Send {
+    fn bulk_write(&mut self, bytes: &[u8]) -> Result<(), ProtocolError>;
+    fn bulk_read_exact(
+        &mut self,
+        expected_len: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ProtocolError>;
+    fn vendor_out(&mut self, request: u8, value: u16, data: &[u8]) -> Result<(), ProtocolError>;
+}
+
+impl V2xxByteLink for Cp210xReadOnlyLink {
+    fn bulk_write(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        Self::bulk_write(self, bytes)
+    }
+
+    fn bulk_read_exact(
+        &mut self,
+        expected_len: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        Self::bulk_read_exact(self, expected_len, timeout)
+    }
+
+    fn vendor_out(&mut self, request: u8, value: u16, data: &[u8]) -> Result<(), ProtocolError> {
+        Self::vendor_out(self, request, value, data)
+    }
+}
+
 impl Drop for Cp210xReadOnlyLink {
     fn drop(&mut self) {
         // Best-effort clean CP210x disable (`IFC_ENABLE = 0`), mirroring SB3 exit.
@@ -602,6 +633,10 @@ pub(crate) struct SleepInhibitor {
 }
 
 impl SleepInhibitor {
+    pub(crate) const fn inactive() -> Self {
+        Self { child: None }
+    }
+
     pub(crate) fn acquire() -> Self {
         #[cfg(target_os = "macos")]
         {

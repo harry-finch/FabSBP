@@ -138,6 +138,17 @@ export interface EngineTelemetryDto {
   eta: RuntimeEtaSnapshotDto | null;
 }
 
+export type OutputsDisarmStateDto =
+  | 'confirmed_off'
+  | 'active'
+  | 'disarming'
+  | 'unconfirmed_unknown';
+
+export type WorkOriginProvenanceDto =
+  | 'live_machine'
+  | 'simulated'
+  | 'legacy_unverified';
+
 export interface WorkOriginPresetDto {
   id: string;
   name: string;
@@ -147,6 +158,9 @@ export interface WorkOriginPresetDto {
   preferred_z_surface: 'stock_top' | 'spoilboard' | null;
   saved_at_epoch_ms: number;
   note: string | null;
+  provenance?: WorkOriginProvenanceDto;
+  profile_id?: string | null;
+  profile_revision?: number | null;
 }
 
 export interface DaemonSnapshotDto {
@@ -157,6 +171,8 @@ export interface DaemonSnapshotDto {
   transport_name: string;
   live_mode: boolean;
   live_dry_run_unlocked: boolean;
+  live_spindle_unlocked?: boolean;
+  live_outputs_disarm_state?: OutputsDisarmStateDto;
   live_inhibited_outputs: number;
   position_provenance: 'unknown' | 'simulated' | 'queue_projected' | 'controller_st50';
   live_moving: boolean;
@@ -212,6 +228,7 @@ export interface DaemonSnapshotDto {
   recovery_refusal_reason?: string | null;
   recovery_journal_file?: string | null;
   work_origin_presets?: WorkOriginPresetDto[];
+  work_origin_store_error?: string | null;
 }
 
 export interface WorkshopFixtureInfo {

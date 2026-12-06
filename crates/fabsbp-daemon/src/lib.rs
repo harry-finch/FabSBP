@@ -14,7 +14,8 @@ pub mod workflow;
 
 use crate::engine::EngineTelemetry;
 use crate::live_bridge::{
-    evaluate_latest_interrupted_journal, InterruptedJournalAssessment, LiveManualBridge,
+    evaluate_latest_interrupted_journal, InterruptedJournalAssessment, JournalProvenanceFilter,
+    LiveManualBridge,
 };
 use crate::preflight::PreflightReport;
 use crate::preview::JobPreviewDto;
@@ -23,7 +24,9 @@ use crate::profile_store::{
     SaveProfileOutcome,
 };
 use crate::sim_bridge::SimSession;
-use crate::work_origins::{default_work_origins_path, WorkOriginPreset, WorkOriginStore};
+use crate::work_origins::{
+    default_work_origins_path, WorkOriginPreset, WorkOriginProvenance, WorkOriginStore,
+};
 use crate::workflow::{WorkflowSequenceKind, WorkflowSnapshotDto};
 use fabsbp_core::{
     ControllerState, ExecutionLifecycle, ExecutionState, HardwareAuthorityLevel, JobSetupState,
@@ -72,6 +75,12 @@ pub struct DaemonSnapshot {
     pub transport_name: String,
     pub live_mode: bool,
     pub live_dry_run_unlocked: bool,
+    /// Explicitly `false` by default; `true` ONLY when `LEVEL 7 — SPINDLE & OUTPUTS` (`M15`) is unlocked.
+    #[serde(default)]
+    pub live_spindle_unlocked: bool,
+    /// Honest confirmation truth of digital output disarm (`confirmed_off`, `active`, `disarming`, `unconfirmed_unknown`, `AUD-001`, `AUD-003`).
+    #[serde(default)]
+    pub live_outputs_disarm_state: fabsbp_protocol::live_manual::OutputsDisarmState,
     pub live_inhibited_outputs: u64,
     pub position_provenance: fabsbp_protocol::live_manual::PositionProvenance,
     pub live_moving: bool,
@@ -114,6 +123,9 @@ pub struct DaemonSnapshot {
     /// Saved absolute-machine XY work origin presets (`R-029`).
     #[serde(default)]
     pub work_origin_presets: Vec<WorkOriginPreset>,
+    /// Explicit error surfaced when `work-origins.json` on disk is unreadable or corrupt (`AUD-009`).
+    #[serde(default)]
+    pub work_origin_store_error: Option<String>,
 }
 
 /// Versioned request envelope sent by CLI or UI clients over local IPC.
@@ -177,6 +189,22 @@ pub enum DaemonRequest {
     LiveDisconnect,
     LiveSetDryRunUnlocked {
         unlocked: bool,
+    },
+    /// Explicitly unlocks or re-locks `LEVEL 7 — SPINDLE & OUTPUTS` (`M15` / `R-019`).
+    LiveSetSpindleUnlocked {
+        unlocked: bool,
+        #[serde(default)]
+        qualification_confirmed: bool,
+    },
+    /// Turns the real HSD spindle ON (requires `LEVEL 7` + `COM7` RPM confirmation) or OFF (`0x00`, always allowed).
+    LiveSetSpindle {
+        active: bool,
+        #[serde(default)]
+        rpm: Option<u16>,
+    },
+    /// Updates the live spindle RPM on `COM7` with mandatory `0x0023` readback (`LEVEL 7`).
+    LiveSetSpindleRpm {
+        rpm: u16,
     },
     LiveStartContinuousJog {
         axis: String,
@@ -408,19 +436,22 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             return;
         };
         let profile = self.sim.engine.profile();
-        let (journals_dir, machine_state, failure_class) = if let Some(ref live) = self.live {
-            (
-                live.journals_dir(),
-                live.current_machine_state(),
-                fabsbp_journal::FailureClass::HostUsbDisconnect,
-            )
-        } else {
-            (
-                self.sim.journals_dir.clone(),
-                self.sim.telemetry().machine_state,
-                fabsbp_journal::FailureClass::HostUsbDisconnect,
-            )
-        };
+        let (journals_dir, machine_state, failure_class, provenance_filter) =
+            if let Some(ref live) = self.live {
+                (
+                    live.journals_dir(),
+                    live.current_machine_state(),
+                    fabsbp_journal::FailureClass::HostUsbDisconnect,
+                    JournalProvenanceFilter::LiveHardwareOnly,
+                )
+            } else {
+                (
+                    self.sim.journals_dir.clone(),
+                    self.sim.telemetry().machine_state,
+                    fabsbp_journal::FailureClass::HostUsbDisconnect,
+                    JournalProvenanceFilter::SimulationOnly,
+                )
+            };
         self.interrupted_recovery = evaluate_latest_interrupted_journal(
             &journals_dir,
             plan,
@@ -429,6 +460,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             &machine_state,
             failure_class,
             &self.dismissed_recovery_journals,
+            provenance_filter,
         );
     }
 
@@ -544,6 +576,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             transport_name: self.transport.transport_name().to_string(),
             live_mode: false,
             live_dry_run_unlocked: false,
+            live_spindle_unlocked: false,
+            live_outputs_disarm_state:
+                fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
             live_inhibited_outputs: 0,
             position_provenance: fabsbp_protocol::live_manual::PositionProvenance::Simulated,
             live_moving: false,
@@ -580,6 +615,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             recovery_refusal_reason: None,
             recovery_journal_file: None,
             work_origin_presets: self.work_origins.presets().to_vec(),
+            work_origin_store_error: self.work_origins.load_error().map(ToOwned::to_owned),
         };
         if let Some(ref live) = self.live {
             live.overlay_snapshot(
@@ -675,6 +711,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     }
                     self.live = Some(bridge);
                 }
+                self.refresh_interrupted_recovery();
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveDisconnect => {
@@ -685,12 +722,42 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     live.stop_motion();
                     drop(live);
                 }
+                self.refresh_interrupted_recovery();
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveSetDryRunUnlocked { unlocked } => {
                 if let Some(ref mut live) = self.live {
-                    live.set_dry_run_unlocked(*unlocked);
+                    live.set_dry_run_unlocked(*unlocked)?;
                 }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveSetSpindleUnlocked {
+                unlocked,
+                qualification_confirmed,
+            } => {
+                if let Some(ref mut live) = self.live {
+                    live.set_spindle_outputs_unlocked(*unlocked, *qualification_confirmed)?;
+                }
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveSetSpindle { active, rpm } => {
+                let profile = self.sim.engine.profile().clone();
+                let Some(ref mut live) = self.live else {
+                    return Err(DaemonError::Ipc(
+                        "commande broche réelle refusée : contrôleur V2xx non connecté".to_owned(),
+                    ));
+                };
+                live.set_live_spindle(*active, *rpm, &profile)?;
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::LiveSetSpindleRpm { rpm } => {
+                let profile = self.sim.engine.profile().clone();
+                let Some(ref mut live) = self.live else {
+                    return Err(DaemonError::Ipc(
+                        "réglage RPM réel refusé : contrôleur V2xx non connecté".to_owned(),
+                    ));
+                };
+                live.set_live_spindle_rpm(*rpm, &profile)?;
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::LiveRenewContinuousJog { lease_id } => {
@@ -819,6 +886,13 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 let effective_source = source_file
                     .clone()
                     .or_else(|| self.sim.engine.plan().map(|p| p.source_file.clone()));
+                let provenance = if self.live.is_some() {
+                    WorkOriginProvenance::LiveMachine
+                } else {
+                    WorkOriginProvenance::Simulated
+                };
+                let profile_id = Some(profile.id.clone());
+                let profile_revision = Some(profile.revision);
                 self.work_origins.upsert(
                     name,
                     effective_source,
@@ -826,6 +900,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     oy,
                     ms.z_reference_surface,
                     note.clone(),
+                    provenance,
+                    profile_id,
+                    profile_revision,
                 )?;
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
@@ -839,6 +916,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 let preset = self.work_origins.get(id).cloned().ok_or_else(|| {
                     DaemonError::Ipc(format!("repère d'origine XY introuvable : {id}"))
                 })?;
+                if self.live.is_some() && preset.provenance == WorkOriginProvenance::Simulated {
+                    return Err(DaemonError::Ipc(format!(
+                        "restauration refusée sur machine réelle : le repère « {} » provient d'une simulation (enregistrez-le sur la machine référencée)",
+                        preset.name
+                    )));
+                }
                 let env = &self.sim.engine.profile().capabilities.envelope_mm;
                 if preset.machine_x_mm < -0.5
                     || preset.machine_x_mm > env.x_max_mm.value() + 0.5
@@ -1205,11 +1288,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::RunPostJobSequence => {
                 live.run_post_job_park(&profile)?;
             }
-            DaemonRequest::SimToggleDust { .. } => {
-                return Err(DaemonError::Ipc(
-                    "commande de sortie numérique (0xF0 / aspiration) interdite en LEVEL 5/6 (OUT == 0x00 exigé)"
-                        .to_owned(),
-                ));
+            DaemonRequest::SimToggleDust { active } => {
+                live.set_live_dust(*active, &profile)?;
             }
             _ => {
                 return Err(DaemonError::Ipc(

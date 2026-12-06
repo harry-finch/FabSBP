@@ -42,6 +42,7 @@
 
   const operatingModeLabel = $derived.by(() => {
     if (mock.liveMode) {
+      if (mock.liveSpindleUnlocked) return t('status.modeSpindleL7');
       return mock.liveDryRunUnlocked ? t('status.modeDryRun') : t('status.modeLive');
     }
     return t('status.modeSimulation');
@@ -74,6 +75,19 @@
         code: 'FAULT',
         severity: 'error',
         message: mock.activeAlarmMessage ?? t('panels.alarmMsg'),
+      });
+    }
+    if (mock.liveMode && mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
+      list.push({
+        code: 'OUTPUTS_UNCONFIRMED',
+        severity: 'error',
+        message: t('trust.spindleLiveUnconfirmedTip'),
+      });
+    } else if (mock.liveMode && mock.liveOutputsDisarmState === 'disarming') {
+      list.push({
+        code: 'OUTPUTS_DISARMING',
+        severity: 'warning',
+        message: t('trust.spindleDisarming'),
       });
     }
     if (mock.situation === 'paused' && mock.scenario !== 'recovery') {
@@ -143,8 +157,18 @@
   <!-- Barre d'outils d'atelier (scénarios masqués en mode machine réelle) -->
   <div class="sim-bar">
     {#if mock.liveMode}
-      <span class="sim-badge live" class:level6={mock.liveDryRunUnlocked}>
-        {#if mock.liveDryRunUnlocked}
+      <span
+        class="sim-badge live"
+        class:level6={mock.liveDryRunUnlocked && !mock.liveSpindleUnlocked}
+        class:level7={mock.liveSpindleUnlocked}
+      >
+        {#if mock.liveOutputsDisarmState === 'unconfirmed_unknown'}
+          ALERTE SORTIES · Coupure OUT=0x00 non confirmée par ST50 !
+        {:else if mock.liveSpindleUnlocked}
+          LEVEL 7 · Broche & Sorties (M15 · {mock.spindleRunning
+            ? `OUT1=1${mock.spindleRpmConfirmed ? ` · COM7 ${mock.spindleRpmConfirmed} tr/min` : ''} · rotation non mesurée`
+            : 'OUT1=0 · arrêt non mesuré'})
+        {:else if mock.liveDryRunUnlocked}
           {t('status.modeDryRun')} · ShopBot V2xx (LEVEL 6 · OUT = 0x00{mock.liveInhibitedOutputs > 0
             ? ` · ${mock.liveInhibitedOutputs} sortie(s) inhibée(s)`
             : ''})
@@ -756,6 +780,12 @@
     border-color: var(--info);
     background: var(--info-tint);
     color: var(--info);
+  }
+
+  .sim-badge.live.level7 {
+    border-color: var(--warning-border);
+    background: var(--warning-tint);
+    color: var(--warning);
   }
 
   .alarm-collapsed-pill {

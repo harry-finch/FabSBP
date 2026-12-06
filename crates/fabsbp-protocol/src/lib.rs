@@ -8,6 +8,7 @@ pub mod live_dry_run;
 pub mod live_manual;
 pub mod live_non_motion;
 pub mod live_readonly;
+pub mod live_spindle;
 pub mod motion_planner;
 pub mod pcap;
 pub mod spindle_modbus;

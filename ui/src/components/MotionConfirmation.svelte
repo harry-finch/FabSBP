@@ -27,7 +27,9 @@
       ? 'confirmMotion.probeTitle'
       : prompt.kind === 'spindle'
         ? 'confirmMotion.spindleTitle'
-        : 'confirmMotion.startTitle',
+        : prompt.kind === 'unlock_l7'
+          ? 'confirmMotion.unlockLevel7Title'
+          : 'confirmMotion.startTitle',
   )}
   width={460}
   onclose={cancel}
@@ -66,11 +68,25 @@
     {/if}
   {:else if prompt.kind === 'spindle'}
     <p>
-      {t('confirmMotion.spindleContext')}
-      {#if prompt.rpm}
+      {prompt.liveLevel7
+        ? 'Broche HSD réelle · OUT1/OUT4 + COM7 (LEVEL 7 — M15 · rotation non mesurée)'
+        : t('confirmMotion.spindleContext')}
+      {#if !prompt.liveLevel7 && prompt.rpm}
         · <strong>{prompt.rpm} tr/min</strong>
       {/if}
     </p>
+    {#if prompt.liveLevel7}
+      <label class="rpm-field">
+        <span>Consigne COM7 (tr/min, 6 000–18 000)</span>
+        <input
+          type="number"
+          min="6000"
+          max="18000"
+          step="500"
+          bind:value={prompt.rpm}
+        />
+      </label>
+    {/if}
     <label class="check">
       <input type="checkbox" bind:checked={prompt.clearZone} />
       {t('confirmMotion.spindleClearZone')}
@@ -83,8 +99,43 @@
       <input type="checkbox" bind:checked={prompt.emergencyStop} />
       {t('confirmMotion.emergencyStop')}
     </label>
+    {#if prompt.liveLevel7}
+      <label class="check">
+        <input type="checkbox" bind:checked={prompt.spindleKey} />
+        {t('confirmMotion.spindleKeyOn')}
+      </label>
+      <p class="note">{t('confirmMotion.spindleKeyNote')}</p>
+    {/if}
+  {:else if prompt.kind === 'unlock_l7'}
+    <p>{t('confirmMotion.unlockLevel7Desc')}</p>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.m14Validated} />
+      {t('confirmMotion.unlockLevel7M14')}
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.noCutter} />
+      {t('confirmMotion.unlockLevel7NoCutter')}
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.supervision} />
+      {t('confirmMotion.unlockLevel7Supervision')}
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.emergencyStop} />
+      {t('confirmMotion.emergencyStop')}
+    </label>
   {:else}
-    <p>{t(mock.liveMode ? 'confirmMotion.dryRun' : 'confirmMotion.simulation')} · <strong>{prompt.file}</strong></p>
+    <p>
+      {t(
+        prompt.executionMode === 'live_spindle_l7'
+          ? 'confirmMotion.liveSpindleL7'
+          : prompt.executionMode === 'guided_recovery_l6'
+            ? 'confirmMotion.guidedRecoveryL6'
+            : prompt.executionMode === 'live_dry_run_l6'
+              ? 'confirmMotion.dryRun'
+              : 'confirmMotion.simulation',
+      )} · <strong>{prompt.file}</strong>
+    </p>
     <label class="check">
       <input type="checkbox" bind:checked={prompt.protection} />
       {t('confirmMotion.protection')}
@@ -116,9 +167,15 @@
           ? 'confirmMotion.probeAction'
           : prompt.kind === 'spindle'
             ? 'confirmMotion.spindleAction'
-            : mock.liveMode
-              ? 'confirmMotion.startDryRun'
-              : 'confirmMotion.startSim',
+            : prompt.kind === 'unlock_l7'
+              ? 'confirmMotion.unlockLevel7Action'
+              : prompt.executionMode === 'live_spindle_l7'
+                ? 'confirmMotion.startLevel7'
+                : prompt.executionMode === 'guided_recovery_l6'
+                  ? 'confirmMotion.startGuidedRecovery'
+                  : prompt.executionMode === 'live_dry_run_l6'
+                    ? 'confirmMotion.startDryRun'
+                    : 'confirmMotion.startSim',
       )}
     </button>
   {/snippet}
@@ -143,5 +200,22 @@
   }
   .warning :global(svg) { align-self: flex-start; flex: none; color: var(--warning); }
   .note { font-size: var(--fs-sm); color: var(--text-secondary); }
+  .rpm-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+    font-size: var(--fs-sm);
+  }
+  .rpm-field input {
+    width: 110px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
   .stop { margin-right: auto; }
 </style>

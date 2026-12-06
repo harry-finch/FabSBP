@@ -1,9 +1,9 @@
 # Protocole d’essai atelier — `M15` (`R-019`) : Intégration broche HSD & sorties
 
-> **Date** : 2026-12-06  
-> **Jalon** : `M15` / `R-019`  
-> **Porte d’entrée obligatoire** :  
-> - **Phase 0 (`LEVEL 2` lecture seule)** : exécutable dès maintenant sans risque (**clé broche `OFF`**, zéro écriture, zéro mouvement).  
+> **Date** : 2026-12-06
+> **Jalon** : `M15` / `R-019`
+> **Porte d’entrée obligatoire** :
+> - **Phase 0 (`LEVEL 2` lecture seule)** : exécutable dès maintenant sans risque (**clé broche `OFF`**, zéro écriture, zéro mouvement).
 > - **Phases 1 à 4 (`LEVEL 7 — SPINDLE & OUTPUTS`)** : **VERROUILLÉES** jusqu’à validation explicite de `M14` (`R-018`) **et** accord explicite de l’opérateur pour ouvrir `LEVEL 7`.
 
 ---
