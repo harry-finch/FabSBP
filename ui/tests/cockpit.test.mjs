@@ -628,6 +628,70 @@ test('AUD-003/AUD-008/AUD-009: L7 unlock confirmation, unambiguous active-origin
     await mock.applyWorkOriginPreset(idA);
     assert.equal(mock.originOffsetX, 0);
     assert.equal(mock.originOffsetY, 0);
+
+    // 4. Action 7: controllerConnected reflects controller_state.connection even while live_mode is true.
+    mock.syncFromDaemon(
+      {
+        live_mode: true,
+        live_dry_run_unlocked: true,
+        live_spindle_unlocked: true,
+        controller_state: { connection: 'ConnectedActive', reported_inputs: {}, reported_outputs: {} },
+        machine_state: { homed_axes: { X: 'Trusted', Y: 'Trusted' }, xy_work_origin_trust: 'Trusted', z_reference_trust: 'Trusted' },
+        resolved_requirements: mock.resolvedRequirements,
+        workflow: mock.workflow,
+        execution_state: { lifecycle: 'Idle' },
+      },
+      null,
+    );
+    assert.equal(mock.controllerConnected, true);
+    mock.syncFromDaemon(
+      {
+        live_mode: true,
+        live_dry_run_unlocked: true,
+        live_spindle_unlocked: true,
+        controller_state: { connection: 'Faulted', reported_inputs: {}, reported_outputs: {} },
+        machine_state: { homed_axes: {}, xy_work_origin_trust: 'Unknown', z_reference_trust: 'Unknown' },
+        resolved_requirements: mock.resolvedRequirements,
+        workflow: mock.workflow,
+        execution_state: { lifecycle: 'Faulted' },
+      },
+      null,
+    );
+    assert.equal(mock.controllerConnected, false);
+
+    // 5. Actions 8 & 9: same-name live & sim presets coexist, and legacy / cross-profile preset requires explicit confirmation!
+    mock.liveMode = false;
+    mock.situation = 'ready';
+    mock.xyHomed = true;
+    mock.xOriginTrusted = true;
+    mock.yOriginTrusted = true;
+    mock.workOriginPresets = [
+      {
+        id: 'legacy-ancien',
+        name: 'Ancien',
+        source_file: null,
+        machine_x_mm: 55,
+        machine_y_mm: 66,
+        preferred_z_surface: null,
+        saved_at_epoch_ms: 1,
+        note: null,
+        provenance: 'legacy_unverified',
+        profile_id: null,
+        profile_revision: null,
+      },
+    ];
+    mock.originOffsetX = 0;
+    mock.originOffsetY = 0;
+    const applyLegacy = mock.applyWorkOriginPreset('legacy-ancien');
+    assert.equal(mock.confirmation.kind, 'apply_preset');
+    assert.equal(mock.confirmation.isLegacy, true);
+    assert.equal(mock.confirmationReady, false);
+    mock.confirmation.confirmed = true;
+    assert.equal(mock.confirmationReady, true);
+    mock.finishConfirmation(true);
+    await applyLegacy;
+    assert.equal(mock.originOffsetX, 55);
+    assert.equal(mock.originOffsetY, 66);
   } finally {
     mock.finishConfirmation(false);
     mock.liveMode = false;

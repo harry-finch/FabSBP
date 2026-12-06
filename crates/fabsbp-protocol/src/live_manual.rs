@@ -32,7 +32,7 @@ use crate::{ensure_authority, ControllerTransport, ProtocolError};
 use fabsbp_core::{HardwareAuthorityLevel, Point3Mm};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -436,6 +436,19 @@ enum WorkerCommand {
         authority: HardwareAuthorityLevel,
         outputs_low: u8,
         outputs_high: u8,
+        expected_stop_epoch: Option<u64>,
+        deadline: Instant,
+        cancelled: Arc<AtomicBool>,
+        reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
+    },
+    /// Atomically sets ONLY the requested output bit(s) on top of fresh live `ST50[49]` (`Action 3`).
+    SetOutputBits {
+        authority: HardwareAuthorityLevel,
+        set_mask_low: u8,
+        set_mask_high: u8,
+        expected_stop_epoch: Option<u64>,
+        deadline: Instant,
+        cancelled: Arc<AtomicBool>,
         reply: mpsc::SyncSender<Result<u8, ProtocolError>>,
     },
     /// Clears only the masked output bits without ever enabling a new bit (`AUD-002`).
@@ -489,6 +502,7 @@ pub struct LiveStopHandle {
     stop_flag: Arc<AtomicBool>,
     abort_retract_stop_flag: Arc<AtomicBool>,
     disarm_outputs_flag: Arc<AtomicBool>,
+    stop_epoch: Arc<AtomicU64>,
     arbitration: Arc<Mutex<WorkerArbitration>>,
     jog_lease: Arc<Mutex<JogLeaseState>>,
 }
@@ -506,14 +520,17 @@ impl LiveStopHandle {
             stop_flag,
             abort_retract_stop_flag,
             disarm_outputs_flag: Arc::new(AtomicBool::new(false)),
+            stop_epoch: Arc::new(AtomicU64::new(0)),
             arbitration,
             jog_lease,
         }
     }
 
     /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping),
+    /// increments `stop_epoch` to invalidate any in-flight `COM7` / queued output activation,
     /// AND flags priority output disarm so a manual spindle at idle is cut immediately (`AUD-002`).
     pub fn trigger_stop(&self) {
+        self.stop_epoch.fetch_add(1, Ordering::SeqCst);
         let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
         if already_stopping {
             self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
@@ -536,6 +553,8 @@ pub struct LiveV2xxManualSession {
     abort_retract_stop_flag: Arc<AtomicBool>,
     /// Priority output disarm trigger picked up by the worker even when idle (`AUD-002`).
     disarm_outputs_flag: Arc<AtomicBool>,
+    /// Monotonic counter incremented on every Stop to invalidate concurrent `COM7` / output requests (`Action 1`).
+    stop_epoch: Arc<AtomicU64>,
     /// Live runtime gate preventing any late queued output activation after L7 re-lock (`AUD-003`).
     spindle_outputs_allowed: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
@@ -669,6 +688,7 @@ impl LiveV2xxManualSession {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let abort_retract_stop_flag = Arc::new(AtomicBool::new(false));
         let disarm_outputs_flag = Arc::new(AtomicBool::new(false));
+        let stop_epoch = Arc::new(AtomicU64::new(0));
         let spindle_outputs_allowed = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let resume_flag = Arc::new(AtomicBool::new(false));
@@ -682,6 +702,7 @@ impl LiveV2xxManualSession {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_abort_retract_stop = Arc::clone(&abort_retract_stop_flag);
         let worker_disarm_outputs = Arc::clone(&disarm_outputs_flag);
+        let worker_stop_epoch = Arc::clone(&stop_epoch);
         let worker_spindle_allowed = Arc::clone(&spindle_outputs_allowed);
         let worker_pause = Arc::clone(&pause_flag);
         let worker_resume = Arc::clone(&resume_flag);
@@ -700,6 +721,7 @@ impl LiveV2xxManualSession {
                     &worker_stop,
                     &worker_abort_retract_stop,
                     &worker_disarm_outputs,
+                    &worker_stop_epoch,
                     &worker_spindle_allowed,
                     &worker_pause,
                     &worker_resume,
@@ -717,6 +739,7 @@ impl LiveV2xxManualSession {
             stop_flag,
             abort_retract_stop_flag,
             disarm_outputs_flag,
+            stop_epoch,
             spindle_outputs_allowed,
             pause_flag,
             resume_flag,
@@ -754,6 +777,12 @@ impl LiveV2xxManualSession {
             .is_ok_and(|mut g| g.renew(lease_id, Instant::now(), CONTINUOUS_JOG_LEASE_TTL))
     }
 
+    /// Returns the current monotonic `stop_epoch` counter (incremented on every Stop).
+    #[must_use]
+    pub fn stop_epoch(&self) -> u64 {
+        self.stop_epoch.load(Ordering::SeqCst)
+    }
+
     /// Returns a cloneable lock-free handle capable of firing immediate stop from outside the daemon mutex.
     #[must_use]
     pub fn stop_handle(&self) -> LiveStopHandle {
@@ -761,19 +790,17 @@ impl LiveV2xxManualSession {
             stop_flag: Arc::clone(&self.stop_flag),
             abort_retract_stop_flag: Arc::clone(&self.abort_retract_stop_flag),
             disarm_outputs_flag: Arc::clone(&self.disarm_outputs_flag),
+            stop_epoch: Arc::clone(&self.stop_epoch),
             arbitration: Arc::clone(&self.arbitration),
             jog_lease: Arc::clone(&self.jog_lease),
         }
     }
 
     /// Immediately signals any active motion or continuous jog to decelerate cleanly (`0x78`),
+    /// increments `stop_epoch` to cancel concurrent `COM7` / queued output activations,
     /// AND requests immediate digital output disarm (`0xF0 00 00`) even when idle (`AUD-002`).
-    ///
-    /// - 1st Stop: triggers controlled abort (with `SafeZ` retract), cancels any admitted op,
-    ///   and cuts active outputs (including a manually started spindle at idle).
-    /// - 2nd Stop (while `stop_flag` is already set): also sets `abort_retract_stop_flag` so an
-    ///   ongoing abort `SafeZ` retract halts immediately (`INT-AUDIT-02.2`).
     pub fn stop_motion(&self) {
+        self.stop_epoch.fetch_add(1, Ordering::SeqCst);
         let already_stopping = self.stop_flag.swap(true, Ordering::SeqCst);
         if already_stopping {
             self.abort_retract_stop_flag.store(true, Ordering::SeqCst);
@@ -1260,12 +1287,31 @@ impl LiveV2xxManualSession {
     ///
     /// - Clearing outputs (`0x00, 0x00`) is ALWAYS permitted at any authority level for safety.
     /// - Activating any new output bit requires `HardwareAuthorityLevel::Level7SpindleOutputControl`
-    ///   AND `spindle_outputs_allowed == true` (`AUD-003`).
+    ///   AND `spindle_outputs_allowed == true` (`AUD-003`), and is cancelled automatically if the
+    ///   caller times out or a Stop fires before worker execution (`Actions 1-2`).
     pub fn set_outputs(
         &self,
         authority: HardwareAuthorityLevel,
         outputs_low: u8,
         outputs_high: u8,
+    ) -> Result<u8, ProtocolError> {
+        self.set_outputs_with_timeout(
+            authority,
+            outputs_low,
+            outputs_high,
+            None,
+            Duration::from_secs(3),
+        )
+    }
+
+    /// Like [`Self::set_outputs`] with explicit `expected_stop_epoch` and timeout (`Actions 1-2`).
+    pub fn set_outputs_with_timeout(
+        &self,
+        authority: HardwareAuthorityLevel,
+        outputs_low: u8,
+        outputs_high: u8,
+        expected_stop_epoch: Option<u64>,
+        timeout: Duration,
     ) -> Result<u8, ProtocolError> {
         let cur_low = self.telemetry().outputs_low;
         let enables_new_bits = (outputs_low & !cur_low) != 0 || outputs_high != 0;
@@ -1279,22 +1325,112 @@ impl LiveV2xxManualSession {
                     "LEVEL 7 verrouillé — activation de sortie refusée".to_owned(),
                 ));
             }
+            if expected_stop_epoch.is_some_and(|e| self.stop_epoch.load(Ordering::SeqCst) != e) {
+                return Err(ProtocolError::PreFlightSafetyBlocked(
+                    "activation de sortie annulée : Stop reçu entre-temps".to_owned(),
+                ));
+            }
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(WorkerCommand::SetOutputs {
                 authority,
                 outputs_low,
                 outputs_high,
+                expected_stop_epoch,
+                deadline,
+                cancelled: Arc::clone(&cancelled),
                 reply: reply_tx,
             })
             .map_err(|_| ProtocolError::Disconnected)?;
-        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+        match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
-            Err(RecvTimeoutError::Timeout) => Err(ProtocolError::Io(
-                "délai dépassé (3 s) en attente de confirmation sorties ST50[49]".to_owned(),
-            )),
-            Err(RecvTimeoutError::Disconnected) => Err(ProtocolError::Disconnected),
+            Err(RecvTimeoutError::Timeout) => {
+                // Immediately cancel so an expired activation can NEVER fire late (`Action 2`).
+                cancelled.store(true, Ordering::SeqCst);
+                Err(ProtocolError::Io(
+                    "délai dépassé en attente de confirmation sorties ST50[49] (demande annulée)"
+                        .to_owned(),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err(ProtocolError::Disconnected)
+            }
+        }
+    }
+
+    /// Atomically sets ONLY the requested output bit(s) on top of the controller's fresh live
+    /// `ST50[49]` state, NEVER copying stale bits from other peripherals (`Actions 1-3`).
+    pub fn set_output_bits(
+        &self,
+        authority: HardwareAuthorityLevel,
+        set_mask_low: u8,
+        set_mask_high: u8,
+        expected_stop_epoch: Option<u64>,
+    ) -> Result<u8, ProtocolError> {
+        self.set_output_bits_with_timeout(
+            authority,
+            set_mask_low,
+            set_mask_high,
+            expected_stop_epoch,
+            Duration::from_secs(3),
+        )
+    }
+
+    /// Like [`Self::set_output_bits`] with an explicit timeout (`Actions 1-3`).
+    pub fn set_output_bits_with_timeout(
+        &self,
+        authority: HardwareAuthorityLevel,
+        set_mask_low: u8,
+        set_mask_high: u8,
+        expected_stop_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<u8, ProtocolError> {
+        ensure_authority(
+            authority,
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+        )?;
+        if !self.spindle_outputs_allowed.load(Ordering::SeqCst) {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "LEVEL 7 verrouillé — activation de sortie refusée".to_owned(),
+            ));
+        }
+        if expected_stop_epoch.is_some_and(|e| self.stop_epoch.load(Ordering::SeqCst) != e) {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "activation de sortie annulée : Stop reçu pendant la préparation".to_owned(),
+            ));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerCommand::SetOutputBits {
+                authority,
+                set_mask_low,
+                set_mask_high,
+                expected_stop_epoch,
+                deadline,
+                cancelled: Arc::clone(&cancelled),
+                reply: reply_tx,
+            })
+            .map_err(|_| ProtocolError::Disconnected)?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => {
+                // Immediately cancel so an expired activation can NEVER fire late (`Action 2`).
+                cancelled.store(true, Ordering::SeqCst);
+                Err(ProtocolError::Io(
+                    "délai dépassé en attente d'activation de sortie ST50[49] (demande annulée)"
+                        .to_owned(),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err(ProtocolError::Disconnected)
+            }
         }
     }
 
@@ -1723,6 +1859,7 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
     stop_flag: &Arc<AtomicBool>,
     abort_retract_stop_flag: &Arc<AtomicBool>,
     disarm_outputs_flag: &Arc<AtomicBool>,
+    stop_epoch: &Arc<AtomicU64>,
     spindle_outputs_allowed: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
     resume_flag: &Arc<AtomicBool>,
@@ -1864,11 +2001,27 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                 authority,
                 outputs_low,
                 outputs_high,
+                expected_stop_epoch,
+                deadline,
+                cancelled,
                 reply,
             }) => {
                 let cur_low = telemetry.lock().map_or(0, |g| g.outputs_low);
                 let enables_new_bits = (outputs_low & !cur_low) != 0 || outputs_high != 0;
                 if enables_new_bits {
+                    // Drop expired/cancelled activations silently before touching USB (`Action 2`).
+                    if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                            "activation de sortie expirée avant exécution".to_owned(),
+                        )));
+                        continue;
+                    }
+                    if expected_stop_epoch.is_some_and(|e| stop_epoch.load(Ordering::SeqCst) != e) {
+                        let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                            "activation de sortie annulée : Stop reçu entre-temps".to_owned(),
+                        )));
+                        continue;
+                    }
                     if ensure_authority(
                         authority,
                         HardwareAuthorityLevel::Level7SpindleOutputControl,
@@ -1920,6 +2073,107 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                                 guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
                             }
                         }
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Ok(WorkerCommand::SetOutputBits {
+                authority,
+                set_mask_low,
+                set_mask_high,
+                expected_stop_epoch,
+                deadline,
+                cancelled,
+                reply,
+            }) => {
+                // Reject expired, cancelled, post-Stop, or unauthorized activations BEFORE touching USB (`Actions 1-3`).
+                if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "activation de sortie expirée avant exécution".to_owned(),
+                    )));
+                    continue;
+                }
+                if expected_stop_epoch.is_some_and(|e| stop_epoch.load(Ordering::SeqCst) != e) {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "activation de sortie annulée : Stop reçu pendant la préparation"
+                            .to_owned(),
+                    )));
+                    continue;
+                }
+                if ensure_authority(
+                    authority,
+                    HardwareAuthorityLevel::Level7SpindleOutputControl,
+                )
+                .is_err()
+                {
+                    let _ = reply.send(Err(ProtocolError::AuthorityDenied {
+                        active: authority,
+                        required: HardwareAuthorityLevel::Level7SpindleOutputControl,
+                    }));
+                    continue;
+                }
+                if !spindle_outputs_allowed.load(Ordering::SeqCst) {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "LEVEL 7 reverrouillé — activation tardive de sortie refusée".to_owned(),
+                    )));
+                    continue;
+                }
+                // Poll FRESH live ST50 so we ONLY set our own bit(s) and NEVER copy stale bits from another output (`Action 3`).
+                let st_now = match exchange_st50(&mut link, &V2xxControlCommand::PollStatus) {
+                    Ok(st) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                        }
+                        st
+                    }
+                    Err(err) => {
+                        record_error(telemetry, err.to_string());
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                };
+                if st_now.in4_stop_triggered() {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "bouton Stop (IN4) actif — activation de sortie refusée".to_owned(),
+                    )));
+                    continue;
+                }
+                // Re-check Stop/cancellation right at the write boundary (`Action 1`).
+                if cancelled.load(Ordering::SeqCst)
+                    || Instant::now() >= deadline
+                    || expected_stop_epoch.is_some_and(|e| stop_epoch.load(Ordering::SeqCst) != e)
+                    || !spindle_outputs_allowed.load(Ordering::SeqCst)
+                {
+                    let _ = reply.send(Err(ProtocolError::PreFlightSafetyBlocked(
+                        "activation de sortie annulée juste avant écriture".to_owned(),
+                    )));
+                    continue;
+                }
+                let target_low = st_now.outputs_low | set_mask_low;
+                match exchange_st50(
+                    &mut link,
+                    &V2xxControlCommand::SetOutputs {
+                        low: target_low,
+                        high: set_mask_high,
+                    },
+                ) {
+                    Ok(st) => {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                        }
+                        if st.outputs_low == target_low {
+                            let _ = reply.send(Ok(st.outputs_low));
+                        } else {
+                            let err = ProtocolError::PreFlightSafetyBlocked(format!(
+                                "miroir sorties ST50[49] incohérent : commandé 0x{target_low:02X}, relu 0x{:02X}",
+                                st.outputs_low
+                            ));
+                            record_error(telemetry, err.to_string());
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                    Err(err) => {
                         record_error(telemetry, err.to_string());
                         let _ = reply.send(Err(err));
                     }
@@ -2097,12 +2351,22 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                     }
                     Err(err) => {
                         let had_outputs = telemetry.lock().is_ok_and(|g| g.outputs_low != 0);
-                        record_error(telemetry, format!("perte sondage 0xE0 : {err}"));
+                        let msg = if had_outputs {
+                            // Always attempt `0xF0 00 00` disarm on idle read error while outputs were active (`Action 5`).
+                            match disarm_outputs_on_link(&mut link, telemetry) {
+                                Ok(_) => format!(
+                                    "perte sondage 0xE0 : {err} ; coupure sorties OUT=0x00 confirmée"
+                                ),
+                                Err(disarm_err) => format!(
+                                    "perte sondage 0xE0 : {err} ; COUPURE SORTIES NON CONFIRMÉE ({disarm_err})"
+                                ),
+                            }
+                        } else {
+                            format!("perte sondage 0xE0 : {err}")
+                        };
+                        record_error(telemetry, msg);
                         if let Ok(mut guard) = telemetry.lock() {
                             guard.connected = false;
-                            if had_outputs {
-                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
-                            }
                         }
                         break;
                     }
@@ -2132,6 +2396,7 @@ fn record_error(telemetry: &Arc<Mutex<LiveV2xxTelemetry>>, msg: String) {
 pub(crate) fn prepare_stream_192<L: V2xxByteLink>(
     link: &mut L,
     allowed_outputs_mask: u8,
+    required_outputs_mask: u8,
 ) -> Result<V2xxStatus50, ProtocolError> {
     let st_f9 = exchange_st50(
         link,
@@ -2140,6 +2405,12 @@ pub(crate) fn prepare_stream_192<L: V2xxByteLink>(
     if (st_f9.outputs_low & !allowed_outputs_mask) != 0 {
         return Err(ProtocolError::PreFlightSafetyBlocked(format!(
             "sorties non autorisées après 0xF9 : OUT=0x{:02X} (masque autorisé 0x{allowed_outputs_mask:02X})",
+            st_f9.outputs_low
+        )));
+    }
+    if (st_f9.outputs_low & required_outputs_mask) != required_outputs_mask {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "perte des sorties broche requises avant mouvement : attendu 0x{required_outputs_mask:02X}, ST50[49]=0x{:02X}",
             st_f9.outputs_low
         )));
     }
@@ -2174,13 +2445,14 @@ pub(crate) fn execute_move_segments<L: V2xxByteLink>(
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
-    execute_move_segments_with_outputs(link, segments, 0, stop_flag, telemetry)
+    execute_move_segments_with_outputs(link, segments, 0, 0, stop_flag, telemetry)
 }
 
 pub(crate) fn execute_move_segments_with_outputs<L: V2xxByteLink>(
     link: &mut L,
     segments: &[ManualMoveSegment],
     allowed_outputs_mask: u8,
+    required_outputs_mask: u8,
     stop_flag: &Arc<AtomicBool>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
 ) -> Result<(), ProtocolError> {
@@ -2202,7 +2474,7 @@ pub(crate) fn execute_move_segments_with_outputs<L: V2xxByteLink>(
             continue;
         }
 
-        let _ = prepare_stream_192(link, allowed_outputs_mask)?;
+        let _ = prepare_stream_192(link, allowed_outputs_mask, required_outputs_mask)?;
         let total = blocks.len();
         let mut aborted_mid_stream = false;
 
@@ -2306,7 +2578,7 @@ fn execute_continuous_jog<L: V2xxByteLink>(
         guard.last_error = None;
     }
 
-    let _ = prepare_stream_192(link, 0)?;
+    let _ = prepare_stream_192(link, 0, 0)?;
 
     let mut steps_emitted = 0_u32;
     let mut block_index = 0_u32;

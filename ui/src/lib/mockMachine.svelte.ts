@@ -68,6 +68,15 @@ type SafetyChecks =
       noCutter: boolean;
       supervision: boolean;
       emergencyStop: boolean;
+    }
+  | {
+      kind: 'apply_preset';
+      presetName: string;
+      machineX: number;
+      machineY: number;
+      isLegacy: boolean;
+      otherProfileId: string | null;
+      confirmed: boolean;
     };
 
 export type SafetyConfirmation = SafetyChecks & {
@@ -272,6 +281,12 @@ class MockMachine {
 
   // État liaison V2xx réelle (`M12.1` / `M12.2` / `M13` / `M15`).
   liveMode = $state(false);
+  controllerConnection = $state<string>('Disconnected');
+  controllerConnected = $derived(
+    this.liveMode
+      ? this.controllerConnection === 'ConnectedActive'
+      : daemon.isTauri && daemon.v2xxOnline,
+  );
   liveDryRunUnlocked = $state(false);
   liveSpindleUnlocked = $state(false);
   liveOutputsDisarmState = $state<OutputsDisarmStateDto>('confirmed_off');
@@ -821,6 +836,9 @@ class MockMachine {
         prompt.emergencyStop
       );
     }
+    if (prompt.kind === 'apply_preset') {
+      return prompt.confirmed;
+    }
     return prompt.plateAndClip && prompt.observed === prompt.surface &&
       (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
   });
@@ -915,6 +933,28 @@ class MockMachine {
     );
   }
 
+  private confirmApplyPreset(
+    presetName: string,
+    machineX: number,
+    machineY: number,
+    isLegacy: boolean,
+    otherProfileId: string | null,
+    eligible: () => boolean,
+  ) {
+    return this.askForConfirmation(
+      {
+        kind: 'apply_preset',
+        presetName,
+        machineX,
+        machineY,
+        isLegacy,
+        otherProfileId,
+        confirmed: false,
+      },
+      eligible,
+    );
+  }
+
   private async confirmSpindleStart(eligible: () => boolean): Promise<{ accepted: boolean; rpm: number | null }> {
     const liveLevel7 = this.liveMode && this.liveSpindleUnlocked;
     const defaultRpm = this.spindleRpmConfirmed ?? this.livePreview?.spindle_rpm_programmed ?? (liveLevel7 ? 10000 : null);
@@ -942,6 +982,7 @@ class MockMachine {
   // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
   syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
     this.liveMode = snap.live_mode;
+    this.controllerConnection = snap.controller_state?.connection ?? 'Disconnected';
     this.liveDryRunUnlocked = snap.live_dry_run_unlocked;
     this.liveSpindleUnlocked = Boolean(snap.live_spindle_unlocked);
     this.liveOutputsDisarmState = snap.live_outputs_disarm_state ?? 'confirmed_off';
@@ -1615,7 +1656,9 @@ class MockMachine {
       }
       return;
     }
-    const id = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'repere-xy';
+    const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'repere-xy';
+    const provPrefix = this.liveMode ? 'live' : 'sim';
+    const id = `${provPrefix}-${slug}`;
     const preset: WorkOriginPresetDto = {
       id,
       name: clean,
@@ -1648,9 +1691,28 @@ class MockMachine {
       ui.toast(`Restauration refusée sur machine réelle : le repère « ${preset.name} » provient d’une simulation.`);
       return;
     }
+    const isLegacy = !preset.provenance || preset.provenance === 'legacy_unverified';
+    const otherProfileId =
+      preset.profile_id && preset.profile_id !== this.activeProfileId ? preset.profile_id : null;
+    const needsRevalidation = isLegacy || otherProfileId !== null;
+    if (needsRevalidation) {
+      const accepted = await this.confirmApplyPreset(
+        preset.name,
+        preset.machine_x_mm,
+        preset.machine_y_mm,
+        isLegacy,
+        otherProfileId,
+        () => this.xyHomed && this.situation !== 'running' && this.situation !== 'paused',
+      );
+      if (!accepted) return;
+    }
     if (daemon.isTauri) {
       try {
-        await daemon.sendAction({ kind: 'apply_work_origin_preset', id });
+        await daemon.sendAction({
+          kind: 'apply_work_origin_preset',
+          id,
+          confirm_unverified_or_other_profile: needsRevalidation,
+        });
         ui.toast(`Origine XY « ${preset.name} » restaurée (Z0 inchangé).`);
       } catch (err) {
         ui.toast(String(err));

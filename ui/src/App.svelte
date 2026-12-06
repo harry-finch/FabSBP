@@ -34,7 +34,7 @@
 
   onMount(() => daemon.startPolling((snap, prev) => mock.syncFromDaemon(snap, prev)));
 
-  const controllerConnected = $derived(mock.liveMode || (daemon.isTauri && daemon.v2xxOnline));
+  const controllerConnected = $derived(mock.controllerConnected);
 
   const connectionStatusLabel = $derived(
     controllerConnected ? t('status.controllerConnected') : t('status.controllerOffline'),

@@ -29,7 +29,9 @@
         ? 'confirmMotion.spindleTitle'
         : prompt.kind === 'unlock_l7'
           ? 'confirmMotion.unlockLevel7Title'
-          : 'confirmMotion.startTitle',
+          : prompt.kind === 'apply_preset'
+            ? 'confirmMotion.applyPresetTitle'
+            : 'confirmMotion.startTitle',
   )}
   width={460}
   onclose={cancel}
@@ -124,6 +126,27 @@
       <input type="checkbox" bind:checked={prompt.emergencyStop} />
       {t('confirmMotion.emergencyStop')}
     </label>
+  {:else if prompt.kind === 'apply_preset'}
+    <p><strong>{prompt.presetName}</strong> · X = {prompt.machineX.toFixed(2)} mm, Y = {prompt.machineY.toFixed(2)} mm</p>
+    {#if prompt.isLegacy}
+      <p class="warning" role="alert">
+        <AlertTriangle size={16} aria-hidden="true" />
+        {t('confirmMotion.applyPresetLegacy')}
+      </p>
+    {/if}
+    {#if prompt.otherProfileId}
+      <p class="warning" role="alert">
+        <AlertTriangle size={16} aria-hidden="true" />
+        {t('confirmMotion.applyPresetOtherProfile', { profile: prompt.otherProfileId })}
+      </p>
+    {/if}
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.confirmed} />
+      {t('confirmMotion.applyPresetCheck', {
+        x: prompt.machineX.toFixed(2),
+        y: prompt.machineY.toFixed(2),
+      })}
+    </label>
   {:else}
     <p>
       {t(
@@ -169,7 +192,9 @@
             ? 'confirmMotion.spindleAction'
             : prompt.kind === 'unlock_l7'
               ? 'confirmMotion.unlockLevel7Action'
-              : prompt.executionMode === 'live_spindle_l7'
+              : prompt.kind === 'apply_preset'
+                ? 'confirmMotion.applyPresetAction'
+                : prompt.executionMode === 'live_spindle_l7'
                 ? 'confirmMotion.startLevel7'
                 : prompt.executionMode === 'guided_recovery_l6'
                   ? 'confirmMotion.startGuidedRecovery'

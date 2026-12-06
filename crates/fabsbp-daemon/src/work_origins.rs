@@ -140,7 +140,14 @@ impl WorkOriginStore {
                 "coordonnées d'origine XY non finies".to_owned(),
             ));
         }
-        let id = slugify_id(clean_name);
+        let slug = slugify_id(clean_name);
+        // Scope ID by provenance so a simulated preset never overwrites a real-machine homonym (`Action 8`).
+        let prov_prefix = match provenance {
+            WorkOriginProvenance::LiveMachine => "live",
+            WorkOriginProvenance::Simulated => "sim",
+            WorkOriginProvenance::LegacyUnverified => "legacy",
+        };
+        let id = format!("{prov_prefix}-{slug}");
         let saved_at_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));

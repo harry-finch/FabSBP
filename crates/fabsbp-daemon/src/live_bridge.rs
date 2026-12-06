@@ -454,7 +454,16 @@ impl LiveManualBridge {
     pub fn connect() -> Result<Self, DaemonError> {
         let session = LiveV2xxManualSession::connect(HardwareAuthorityLevel::Level5ManualMotion)
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
-        let journal = Arc::new(Mutex::new(LiveJournalState::new(default_journal_dir())));
+        Self::from_session(session, default_journal_dir())
+    }
+
+    /// Wraps an already-established [`LiveV2xxManualSession`] (used for end-to-end daemon+worker
+    /// integration tests against a fake wire transport without USB hardware).
+    pub fn from_session(
+        session: LiveV2xxManualSession,
+        journals_dir: PathBuf,
+    ) -> Result<Self, DaemonError> {
+        let journal = Arc::new(Mutex::new(LiveJournalState::new(journals_dir)));
         let (tx, rx) = mpsc::channel();
         let writer = spawn_live_journal_writer(Arc::clone(&journal), rx)?;
         Ok(Self {
@@ -470,6 +479,12 @@ impl LiveManualBridge {
             default_jog_speed_xy_mm_s: 35.0,
             default_jog_speed_z_mm_s: 20.0,
         })
+    }
+
+    /// Returns a snapshot of the underlying live V2xx telemetry.
+    #[must_use]
+    pub fn telemetry(&self) -> LiveV2xxTelemetry {
+        self.session.telemetry()
     }
 
     /// Returns active live authority (`Level5` by default, `Level6` dry-run, `Level7` spindle/outputs).
@@ -657,6 +672,9 @@ impl LiveManualBridge {
         }
         let min_rpm = u16::try_from(profile.capabilities.spindle.min_rpm.value()).unwrap_or(6_000);
         let max_rpm = u16::try_from(profile.capabilities.spindle.max_rpm.value()).unwrap_or(18_000);
+        // Capture `stop_epoch` BEFORE blocking on `COM7` so any Stop received during Modbus I/O
+        // cancels `OUT1|OUT4` before it can ever be written (`Action 1`).
+        let stop_epoch = self.session.stop_epoch();
         let confirmed_rpm = if let Some(rpm) = target_rpm {
             set_and_verify_spindle_rpm(self.authority(), rpm, min_rpm, max_rpm)
                 .map_err(|e| DaemonError::Ipc(e.to_string()))?
@@ -664,10 +682,16 @@ impl LiveManualBridge {
             read_and_verify_spindle_rpm(self.authority(), min_rpm, max_rpm)
                 .map_err(|e| DaemonError::Ipc(e.to_string()))?
         };
+        if self.session.stop_epoch() != stop_epoch {
+            return Err(DaemonError::Ipc(
+                "démarrage broche annulé : Stop reçu pendant la vérification COM7".to_owned(),
+            ));
+        }
         self.session.set_confirmed_spindle_rpm(Some(confirmed_rpm));
-        let next_low = tel.outputs_low | spindle_mask;
-        self.session
-            .set_outputs(self.authority(), next_low, 0)
+        // Atomically set ONLY `spindle_mask` on top of fresh live `ST50[49]` (`Actions 1 & 3`).
+        let next_low = self
+            .session
+            .set_output_bits(self.authority(), spindle_mask, 0, Some(stop_epoch))
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
         self.record_journal(
             JournalRecordKind::WorkflowStepExecuted {
@@ -742,9 +766,13 @@ impl LiveManualBridge {
                 "bouton Stop (IN4) actif — activation aspiration refusée".to_owned(),
             ));
         }
-        let next_low = tel.outputs_low | bit_mask;
-        self.session
-            .set_outputs(self.authority(), next_low, 0)
+        // Strictly set ONLY the dust relay bit against fresh live `ST50[49]` (`Action 3`) so a
+        // dust request can NEVER copy or revive a previous spindle bit, and automatically cancels
+        // on timeout or Stop (`Actions 1-2`).
+        let stop_epoch = self.session.stop_epoch();
+        let _ = self
+            .session
+            .set_output_bits(self.authority(), bit_mask, 0, Some(stop_epoch))
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
         Ok(())
     }

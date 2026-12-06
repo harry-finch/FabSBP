@@ -101,6 +101,7 @@ fn r029_save_requires_homed_xy_and_persists_across_daemon_restart_without_touchi
             6,
             DaemonRequest::ApplyWorkOriginPreset {
                 id: preset_id.clone(),
+                confirm_unverified_or_other_profile: false,
             },
         ))
         .expect_err("must refuse apply before XY homing");
@@ -114,6 +115,7 @@ fn r029_save_requires_homed_xy_and_persists_across_daemon_restart_without_touchi
             8,
             DaemonRequest::ApplyWorkOriginPreset {
                 id: preset_id.clone(),
+                confirm_unverified_or_other_profile: false,
             },
         ))
         .unwrap();
@@ -237,4 +239,145 @@ fn r029_aud009_provenance_legacy_compat_atomic_persistence_and_corrupt_json() {
     assert!(save_err.to_string().contains("illisible"));
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{corrupt json");
     let _ = std::fs::remove_file(&corrupt_path);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r029_actions8_and_9_same_name_live_and_sim_coexist_and_legacy_or_other_profile_requires_confirm()
+{
+    use fabsbp_daemon::work_origins::{WorkOriginProvenance, WorkOriginStore};
+
+    // Action 8: Real-machine preset and simulated homonym MUST coexist cleanly across restarts.
+    let path = temp_file("coexist");
+    {
+        let mut store = WorkOriginStore::open(path.clone());
+        let p_live = store
+            .upsert(
+                "Gabarit A",
+                None,
+                150.0,
+                250.0,
+                None,
+                None,
+                WorkOriginProvenance::LiveMachine,
+                Some("shopbot-prs-atelier".to_owned()),
+                Some(3),
+            )
+            .unwrap();
+        let p_sim = store
+            .upsert(
+                "Gabarit A",
+                None,
+                10.0,
+                20.0,
+                None,
+                None,
+                WorkOriginProvenance::Simulated,
+                Some("shopbot-prs-atelier".to_owned()),
+                Some(3),
+            )
+            .unwrap();
+        assert_ne!(p_live.id, p_sim.id);
+    }
+    let reloaded = WorkOriginStore::open(path.clone());
+    assert_eq!(reloaded.presets().len(), 2);
+    assert!(reloaded
+        .presets()
+        .iter()
+        .any(|p| p.provenance == WorkOriginProvenance::LiveMachine
+            && (p.machine_x_mm - 150.0).abs() < 1e-6));
+    assert!(reloaded
+        .presets()
+        .iter()
+        .any(|p| p.provenance == WorkOriginProvenance::Simulated
+            && (p.machine_x_mm - 10.0).abs() < 1e-6));
+    let _ = std::fs::remove_file(&path);
+
+    // Action 9: Legacy unverified preset AND cross-profile preset MUST require explicit confirmation.
+    let path_confirm = temp_file("confirm-legacy-profile");
+    std::fs::write(
+        &path_confirm,
+        r#"[
+            {
+                "id": "ancien-repere",
+                "name": "Ancien repère",
+                "source_file": null,
+                "machine_x_mm": 60.0,
+                "machine_y_mm": 90.0,
+                "preferred_z_surface": null,
+                "saved_at_epoch_ms": 1700000000000,
+                "note": null
+            },
+            {
+                "id": "sim-autre-profil",
+                "name": "Autre profil",
+                "source_file": null,
+                "machine_x_mm": 75.0,
+                "machine_y_mm": 115.0,
+                "preferred_z_surface": null,
+                "saved_at_epoch_ms": 1700000001000,
+                "note": null,
+                "provenance": "simulated",
+                "profile_id": "autre-machine-cnc",
+                "profile_revision": 1
+            }
+        ]"#,
+    )
+    .unwrap();
+
+    let profiles_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let mut d = MachineDaemon::new_offline_with_profiles_dir(profiles_dir);
+    d.set_work_origins_path(path_confirm.clone());
+    d.handle_request(&req(1, DaemonRequest::SimHomeXy)).unwrap();
+
+    // Without explicit confirmation -> BOTH must be refused!
+    let err_legacy = d
+        .handle_request(&req(
+            2,
+            DaemonRequest::ApplyWorkOriginPreset {
+                id: "ancien-repere".to_owned(),
+                confirm_unverified_or_other_profile: false,
+            },
+        ))
+        .expect_err("legacy preset must require explicit confirmation");
+    assert!(err_legacy.to_string().contains("revalidation explicite"));
+
+    let err_profile = d
+        .handle_request(&req(
+            3,
+            DaemonRequest::ApplyWorkOriginPreset {
+                id: "sim-autre-profil".to_owned(),
+                confirm_unverified_or_other_profile: false,
+            },
+        ))
+        .expect_err("cross-profile preset must require explicit confirmation");
+    assert!(err_profile.to_string().contains("autre profil"));
+
+    // With explicit confirmation -> BOTH succeed and restore exact XY without trusting Z0!
+    d.handle_request(&req(
+        4,
+        DaemonRequest::ApplyWorkOriginPreset {
+            id: "ancien-repere".to_owned(),
+            confirm_unverified_or_other_profile: true,
+        },
+    ))
+    .expect("confirmed legacy preset restore must succeed");
+    let ok_prof = d
+        .handle_request(&req(
+            5,
+            DaemonRequest::ApplyWorkOriginPreset {
+                id: "sim-autre-profil".to_owned(),
+                confirm_unverified_or_other_profile: true,
+            },
+        ))
+        .expect("confirmed cross-profile restore must succeed");
+    let DaemonResponse::Snapshot(snap) = ok_prof else {
+        panic!("expected Snapshot");
+    };
+    let tel = snap.engine_telemetry.unwrap();
+    assert!((tel.work_origin_machine_mm.x - 75.0).abs() < 1e-6);
+    assert!((tel.work_origin_machine_mm.y - 115.0).abs() < 1e-6);
+    assert_ne!(snap.machine_state.z_reference_trust, TrustLevel::Trusted);
+
+    let _ = std::fs::remove_file(&path_confirm);
 }

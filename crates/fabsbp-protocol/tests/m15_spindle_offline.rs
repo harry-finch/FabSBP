@@ -150,6 +150,7 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct WireState {
     outputs_low: u8,
@@ -160,6 +161,8 @@ struct WireState {
     f0_history: Vec<u8>,
     fail_next_f9: bool,
     fail_all_f0_zero: bool,
+    fail_next_poll: bool,
+    drop_outputs_on_next_f9: bool,
     trigger_in4_on_poll_count: Option<usize>,
     poll_count: usize,
 }
@@ -213,6 +216,10 @@ impl V2xxByteLink for MockV2xxWire {
                 }
                 V2xxControlCommand::PollStatus => {
                     st.poll_count += 1;
+                    if st.fail_next_poll {
+                        st.fail_next_poll = false;
+                        return Err(ProtocolError::Io("erreur lecture 0xE0 injectée".into()));
+                    }
                     if let Some(n) = st.trigger_in4_on_poll_count {
                         if st.poll_count >= n {
                             st.inputs_low |= input_bits::IN4_STOP;
@@ -239,6 +246,10 @@ impl V2xxByteLink for MockV2xxWire {
                             "défaut injecté sur 0xF9 après activation broche".into(),
                         ));
                     }
+                    if st.drop_outputs_on_next_f9 {
+                        st.drop_outputs_on_next_f9 = false;
+                        st.outputs_low = 0;
+                    }
                     st.stream_buf.clear();
                     let frame = st.encode_st50();
                     st.reply_queue.push_back(frame);
@@ -255,15 +266,15 @@ impl V2xxByteLink for MockV2xxWire {
             st.stream_buf.extend_from_slice(payload);
             let ack = st.encode_ack6();
             st.reply_queue.push_back(ack);
-            if payload.contains(&0x78) {
-                if let Ok(decoded) = decode_step_stream(&st.stream_buf) {
+            if let Ok(decoded) = decode_step_stream(&st.stream_buf) {
+                if decoded.ended_cleanly {
                     for ax in 0..3 {
                         st.axis_steps[ax] += decoded.delta_steps[ax];
                     }
+                    st.stream_buf.clear();
+                    let complete = st.encode_st50();
+                    st.reply_queue.push_back(complete);
                 }
-                st.stream_buf.clear();
-                let complete = st.encode_st50();
-                st.reply_queue.push_back(complete);
             }
             return Ok(());
         }
@@ -294,6 +305,18 @@ impl V2xxByteLink for MockV2xxWire {
 
 struct MockSpindlePort {
     rpm: u16,
+    read_delay_ms: u64,
+    on_read_started: Option<mpsc::Sender<()>>,
+}
+
+impl MockSpindlePort {
+    fn new(rpm: u16) -> Self {
+        Self {
+            rpm,
+            read_delay_ms: 0,
+            on_read_started: None,
+        }
+    }
 }
 
 impl SpindleRpmPort for MockSpindlePort {
@@ -320,6 +343,12 @@ impl SpindleRpmPort for MockSpindlePort {
         min_rpm: u16,
         max_rpm: u16,
     ) -> Result<u16, ProtocolError> {
+        if let Some(ref tx) = self.on_read_started {
+            let _ = tx.send(());
+        }
+        if self.read_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.read_delay_ms));
+        }
         fabsbp_protocol::live_spindle::verify_spindle_start_guard_from_readback(
             self.rpm, min_rpm, max_rpm, None, None,
         )
@@ -434,7 +463,7 @@ fn m15_aud001_worker_runs_l6_and_l7_spindle_job_and_disarms_on_fault() {
     let sess_l6 = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
         wire_l6,
-        MockSpindlePort { rpm: 12_000 },
+        MockSpindlePort::new(12_000),
         mock_device(),
     )
     .unwrap();
@@ -457,7 +486,7 @@ fn m15_aud001_worker_runs_l6_and_l7_spindle_job_and_disarms_on_fault() {
     let sess_l7 = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         wire_l7,
-        MockSpindlePort { rpm: 12_000 },
+        MockSpindlePort::new(12_000),
         mock_device(),
     )
     .unwrap();
@@ -488,7 +517,7 @@ fn m15_aud001_worker_runs_l6_and_l7_spindle_job_and_disarms_on_fault() {
     let sess_fault = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         wire_fault,
-        MockSpindlePort { rpm: 12_000 },
+        MockSpindlePort::new(12_000),
         mock_device(),
     )
     .unwrap();
@@ -524,7 +553,7 @@ fn m15_aud001_worker_runs_l6_and_l7_spindle_job_and_disarms_on_fault() {
     let sess_unc = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         wire_unc,
-        MockSpindlePort { rpm: 12_000 },
+        MockSpindlePort::new(12_000),
         mock_device(),
     )
     .unwrap();
@@ -557,7 +586,7 @@ fn m15_aud002_idle_stop_disarms_spindle_partial_clear_preserves_dust_and_dwell_d
     let sess = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         wire,
-        MockSpindlePort { rpm: 14_000 },
+        MockSpindlePort::new(14_000),
         mock_device(),
     )
     .unwrap();
@@ -657,7 +686,7 @@ fn m15_aud003_relock_blocks_late_activation_and_reports_unconfirmed_disarm() {
     let sess = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         wire,
-        MockSpindlePort { rpm: 14_000 },
+        MockSpindlePort::new(14_000),
         mock_device(),
     )
     .unwrap();
@@ -698,7 +727,7 @@ fn m15_aud005_reentry_moves_never_advance_sbp_event_confirmed_on_interruption() 
     let sess = LiveV2xxManualSession::connect_with_link(
         HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
         wire,
-        MockSpindlePort { rpm: 12_000 },
+        MockSpindlePort::new(12_000),
         mock_device(),
     )
     .unwrap();
@@ -788,4 +817,450 @@ fn m15_aud005_reentry_moves_never_advance_sbp_event_confirmed_on_interruption() 
     );
     assert_eq!(sess.telemetry().job_confirmed_events, 9);
     sess.disconnect();
+}
+
+#[test]
+fn m15_action1_stop_during_com7_read_emits_zero_spindle_on() {
+    let (wire, st) = MockV2xxWire::new();
+    let (read_started_tx, read_started_rx) = mpsc::channel();
+    let spindle = MockSpindlePort {
+        rpm: 14_000,
+        read_delay_ms: 180,
+        on_read_started: Some(read_started_tx),
+    };
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        spindle,
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // Start L7 job; fire Stop WHILE `COM7` read_and_verify_rpm is in flight!
+    sess.start_dry_run_job(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        sample_spindle_job(true),
+    )
+    .unwrap();
+    read_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("COM7 read started");
+    sess.stop_handle().trigger_stop();
+
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Aborted, LiveJobPhase::Faulted]),
+        LiveJobPhase::Aborted
+    );
+    let hist = st.lock().unwrap().f0_history.clone();
+    assert!(
+        hist.iter().all(|&b| b == 0),
+        "ZERO spindle ON (`0x09`) may be emitted after Stop during COM7 read! f0_history={hist:?}"
+    );
+    // Also verify manual `set_output_bits` captured with a pre-Stop epoch is rejected without writing 0xF0!
+    let epoch_before = sess.stop_epoch();
+    sess.stop_handle().trigger_stop();
+    assert!(sess
+        .set_output_bits(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0,
+            Some(epoch_before),
+        )
+        .is_err());
+    assert!(st.lock().unwrap().f0_history.iter().all(|&b| b == 0));
+    sess.disconnect();
+}
+
+#[test]
+fn m15_action2_expired_output_activation_never_executes_after_job() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // Start a 350 ms dwell job that occupies the single worker thread.
+    let job = LiveDryRunJob {
+        run_id: 10,
+        source_file: "busy.sbp".to_owned(),
+        plan_sha256: "busy".to_owned(),
+        total_plan_events: 1,
+        initial_confirmed_events: 0,
+        planned_duration_s: 0.35,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![LiveDryRunStep::Dwell {
+            event_index: 0,
+            source_line: 1,
+            duration_s: 0.35,
+        }],
+    };
+    sess.start_dry_run_job(HardwareAuthorityLevel::Level6AutomatedNonCuttingJob, job)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Queue an output activation with a short 60 ms timeout while worker is busy -> expires!
+    let err = sess
+        .set_output_bits_with_timeout(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            1 << 4, // OUT5 dust
+            0,
+            None,
+            Duration::from_millis(60),
+        )
+        .expect_err("must time out while worker runs job");
+    assert!(err.to_string().contains("délai dépassé"));
+
+    // Wait for job completion + extra idle ticks -> expired request MUST NEVER activate OUT5!
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(st.lock().unwrap().outputs_low, 0);
+    assert!(
+        st.lock().unwrap().f0_history.is_empty(),
+        "expired output activation MUST NEVER emit 0xF0 after job ends"
+    );
+    sess.disconnect();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m15_action4_spindle_output_drop_before_cut_faults_while_spindle_off_move_allowed() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    // Job with: 1) legitimate rapid BEFORE spindle start (OUT == 0x00 OK), 2) SpindleStart (0x09),
+    // 3) cut move — simulate controller dropping OUT back to 0x00 right before the cut's 0xF9!
+    let job = LiveDryRunJob {
+        run_id: 20,
+        source_file: "drop-out.sbp".to_owned(),
+        plan_sha256: "drop".to_owned(),
+        total_plan_events: 4,
+        initial_confirmed_events: 0,
+        planned_duration_s: 1.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: true,
+        allowed_outputs_mask: LEVEL7_SPINDLE_OUTPUT_MASK,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![
+            LiveDryRunStep::Linear {
+                event_index: 0,
+                source_line: 1,
+                target_steps: [0, 0, 50],
+                feed_mm_s: 20.0,
+                is_rapid: true,
+            },
+            LiveDryRunStep::SpindleStart {
+                event_index: 1,
+                source_line: 2,
+            },
+            LiveDryRunStep::Linear {
+                event_index: 2,
+                source_line: 3,
+                target_steps: [100, 0, 50],
+                feed_mm_s: 20.0,
+                is_rapid: false,
+            },
+            LiveDryRunStep::SpindleStop {
+                event_index: 3,
+                source_line: 4,
+            },
+        ],
+    };
+
+    // Wait until after the initial spindle-off rapid by dropping outputs on the 2nd 0xF9?
+    // Even simpler: test both! First verify spindle-off rapid works with drop disabled,
+    // OR here drop outputs right before the cut move via a job starting with SpindleStart!
+    let mut job_cut = job.clone();
+    job_cut.steps.remove(0); // SpindleStart -> Linear(100, 0, 50) -> SpindleStop
+    st.lock().unwrap().drop_outputs_on_next_f9 = true;
+
+    sess.start_dry_run_job(HardwareAuthorityLevel::Level7SpindleOutputControl, job_cut)
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Faulted,
+        "lost spindle output before cut MUST fault, never move!"
+    );
+    assert_eq!(
+        st.lock().unwrap().axis_steps,
+        [0, 0, 0],
+        "zero cutting steps may be executed when spindle outputs dropped"
+    );
+    assert!(sess
+        .telemetry()
+        .last_error
+        .as_deref()
+        .is_some_and(|m| m.contains("perte des sorties broche")));
+    sess.disconnect();
+
+    // Now verify legitimate spindle-off rapid + spindle start + cut + spindle stop + spindle-off park succeeds!
+    let (wire_ok, st_ok) = MockV2xxWire::new();
+    let sess_ok = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_ok,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_ok.set_spindle_outputs_allowed(true);
+    let mut job_ok = job;
+    job_ok.steps.push(LiveDryRunStep::Linear {
+        event_index: 4,
+        source_line: 5,
+        target_steps: [0, 0, 50],
+        feed_mm_s: 20.0,
+        is_rapid: true,
+    });
+    job_ok.total_plan_events = 5;
+    sess_ok
+        .start_dry_run_job(HardwareAuthorityLevel::Level7SpindleOutputControl, job_ok)
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess_ok, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed,
+        "spindle-off rapid before C6 and after C7 must succeed (err={:?})",
+        sess_ok.telemetry().last_error
+    );
+    assert_eq!(st_ok.lock().unwrap().axis_steps, [0, 0, 50]);
+    assert_eq!(st_ok.lock().unwrap().outputs_low, 0);
+    sess_ok.disconnect();
+}
+
+#[test]
+fn m15_action5_idle_read_error_attempts_disarm_and_reports_both_outcomes() {
+    // Outcome A: idle PollStatus fails, but subsequent `0xF0 00 00` write succeeds -> ConfirmedOff!
+    let (wire_a, st_a) = MockV2xxWire::new();
+    let sess_a = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_a,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_a.set_spindle_outputs_allowed(true);
+    sess_a
+        .set_output_bits(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0,
+            None,
+        )
+        .unwrap();
+    st_a.lock().unwrap().fail_next_poll = true;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && sess_a.telemetry().connected {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let tel_a = sess_a.telemetry();
+    assert!(!tel_a.connected);
+    assert_eq!(st_a.lock().unwrap().outputs_low, 0);
+    assert_eq!(tel_a.outputs_disarm_state, OutputsDisarmState::ConfirmedOff);
+    assert_eq!(st_a.lock().unwrap().f0_history, vec![0x09, 0x00]);
+    sess_a.disconnect();
+
+    // Outcome B: idle PollStatus fails AND subsequent `0xF0 00 00` fails -> UnconfirmedUnknown!
+    let (wire_b, st_b) = MockV2xxWire::new();
+    let sess_b = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire_b,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_b.set_spindle_outputs_allowed(true);
+    sess_b
+        .set_output_bits(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            0,
+            None,
+        )
+        .unwrap();
+    {
+        let mut g = st_b.lock().unwrap();
+        g.fail_all_f0_zero = true;
+        g.fail_next_poll = true;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && sess_b.telemetry().connected {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let tel_b = sess_b.telemetry();
+    assert!(!tel_b.connected);
+    assert_eq!(
+        tel_b.outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown
+    );
+    assert_eq!(st_b.lock().unwrap().f0_history, vec![0x09, 0x00]);
+    sess_b.disconnect();
+}
+
+#[test]
+fn m15_action6_pause_during_spindle_warmup_cuts_outputs_promptly_and_restarts_on_resume() {
+    let (wire, st) = MockV2xxWire::new();
+    let sess = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level7SpindleOutputControl,
+        wire,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess.set_spindle_outputs_allowed(true);
+
+    let mut job = sample_spindle_job(true);
+    job.spindle_warmup_s = 2; // 2-second warmup like workshop profile
+    sess.start_dry_run_job(HardwareAuthorityLevel::Level7SpindleOutputControl, job)
+        .unwrap();
+
+    // Wait until OUT1|OUT4 is active during warmup, then press Pause!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && st.lock().unwrap().outputs_low == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(st.lock().unwrap().outputs_low, LEVEL7_SPINDLE_OUTPUT_MASK);
+
+    let t_pause = Instant::now();
+    sess.pause_job();
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Paused, LiveJobPhase::Faulted]),
+        LiveJobPhase::Paused
+    );
+    assert!(
+        t_pause.elapsed() < Duration::from_millis(500),
+        "Pause during 2s warmup must cut outputs & confirm pause promptly, took {:?}",
+        t_pause.elapsed()
+    );
+    assert_eq!(
+        st.lock().unwrap().outputs_low,
+        0,
+        "outputs MUST be cut to 0x00 immediately on Pause during warmup"
+    );
+
+    // Now Resume -> spindle restarts cleanly, completes warmup, cuts 100 steps, and finishes with OUT=0x00!
+    sess.resume_job().unwrap();
+    assert_eq!(
+        wait_for_phase(&sess, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed,
+        "resumed job after warmup pause must complete cleanly (err={:?})",
+        sess.telemetry().last_error
+    );
+    assert_eq!(st.lock().unwrap().axis_steps, [100, 0, 0]);
+    assert_eq!(st.lock().unwrap().outputs_low, 0);
+    sess.disconnect();
+}
+
+#[test]
+fn m15_action10_l6_full_trace_never_emits_nonzero_f0_and_disarms_on_abort_and_disconnect() {
+    // 1. Nominal L6 run: zero 0xF0 emitted during job; disconnect emits strictly defensive 0xF0 00 00.
+    let (wire_nom, st_nom) = MockV2xxWire::new();
+    let sess_nom = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        wire_nom,
+        MockSpindlePort::new(12_000),
+        mock_device(),
+    )
+    .unwrap();
+    sess_nom
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            sample_spindle_job(false),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_phase(&sess_nom, &[LiveJobPhase::Completed, LiveJobPhase::Faulted]),
+        LiveJobPhase::Completed
+    );
+    assert!(
+        st_nom.lock().unwrap().f0_history.is_empty(),
+        "nominal L6 run emits zero 0xF0 commands"
+    );
+    sess_nom.disconnect();
+    assert_eq!(
+        st_nom.lock().unwrap().f0_history,
+        vec![0x00],
+        "disconnect emits strictly defensive 0xF0 00 00"
+    );
+
+    // 2. Aborted L6 run: emits strictly defensive 0xF0 00 00 (never any non-zero mask).
+    let (wire_ab, st_ab) = MockV2xxWire::new();
+    let sess_ab = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+        wire_ab,
+        MockSpindlePort::new(12_000),
+        mock_device(),
+    )
+    .unwrap();
+    let dwell_l6 = LiveDryRunJob {
+        run_id: 99,
+        source_file: "abort-l6.sbp".to_owned(),
+        plan_sha256: "abort-l6".to_owned(),
+        total_plan_events: 1,
+        initial_confirmed_events: 0,
+        planned_duration_s: 2.0,
+        safe_z_machine_steps: 500,
+        max_xy_mm_s: 60.0,
+        max_z_mm_s: 30.0,
+        contour_config: ContourConfig::default(),
+        axis_dynamics: AxisDynamics::default(),
+        allow_spindle_outputs: false,
+        allowed_outputs_mask: 0,
+        spindle_warmup_s: 0,
+        min_spindle_rpm: 6_000,
+        max_spindle_rpm: 18_000,
+        steps: vec![LiveDryRunStep::Dwell {
+            event_index: 0,
+            source_line: 1,
+            duration_s: 2.0,
+        }],
+    };
+    sess_ab
+        .start_dry_run_job(
+            HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+            dwell_l6,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    sess_ab.stop_motion();
+    assert_eq!(
+        wait_for_phase(&sess_ab, &[LiveJobPhase::Aborted, LiveJobPhase::Faulted]),
+        LiveJobPhase::Aborted
+    );
+    sess_ab.disconnect();
+    let hist = st_ab.lock().unwrap().f0_history.clone();
+    assert!(!hist.is_empty());
+    assert!(
+        hist.iter().all(|&b| b == 0),
+        "L6 abort & disconnect may ONLY emit defensive 0xF0 00 00, got: {hist:?}"
+    );
 }

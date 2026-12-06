@@ -279,8 +279,13 @@ pub enum DaemonRequest {
         note: Option<String>,
     },
     /// Explicitly restores a saved XY work-origin preset (requires XY homed; never alters Z0, `R-029`).
+    ///
+    /// Restoring a `legacy_unverified` preset or a preset from another machine profile requires
+    /// `confirm_unverified_or_other_profile == true` (`Action 9`).
     ApplyWorkOriginPreset {
         id: String,
+        #[serde(default)]
+        confirm_unverified_or_other_profile: bool,
     },
     /// Deletes a saved XY work-origin preset by ID (`R-029`).
     DeleteWorkOriginPreset {
@@ -906,7 +911,10 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 )?;
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
-            DaemonRequest::ApplyWorkOriginPreset { id } => {
+            DaemonRequest::ApplyWorkOriginPreset {
+                id,
+                confirm_unverified_or_other_profile,
+            } => {
                 if self.has_active_job() {
                     return Err(DaemonError::Ipc(
                         "impossible de restaurer un repère XY pendant qu'un job est actif ou en pause"
@@ -920,6 +928,28 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     return Err(DaemonError::Ipc(format!(
                         "restauration refusée sur machine réelle : le repère « {} » provient d'une simulation (enregistrez-le sur la machine référencée)",
                         preset.name
+                    )));
+                }
+                let active_profile_id = self.sim.engine.profile().id.clone();
+                let is_legacy = preset.provenance == WorkOriginProvenance::LegacyUnverified;
+                let other_profile = preset
+                    .profile_id
+                    .as_deref()
+                    .filter(|pid| *pid != active_profile_id);
+                if (is_legacy || other_profile.is_some()) && !*confirm_unverified_or_other_profile {
+                    let mut reasons = Vec::new();
+                    if is_legacy {
+                        reasons.push("provenance ancienne non confirmée".to_owned());
+                    }
+                    if let Some(pid) = other_profile {
+                        reasons.push(format!(
+                            "enregistré sur un autre profil ({pid} != {active_profile_id})"
+                        ));
+                    }
+                    return Err(DaemonError::Ipc(format!(
+                        "revalidation explicite requise avant de restaurer « {} » : {}",
+                        preset.name,
+                        reasons.join(" ; ")
                     )));
                 }
                 let env = &self.sim.engine.profile().capabilities.envelope_mm;

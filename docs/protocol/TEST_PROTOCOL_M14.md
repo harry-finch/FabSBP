@@ -2,7 +2,7 @@
 
 > **Date** : 2026-12-06
 > **Jalon** : `M14` / `R-018`
-> **Autorité matérielle** : `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (**broche strictement OFF**, **clé broche sur OFF**, **aucune fraise montée**, **sorties `0xF0` strictement inhibées : `OUT == 0x00` en permanence**).
+> **Autorité matérielle** : `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (**broche strictement OFF**, **clé broche sur OFF**, **aucune fraise montée**, **aucune activation de sortie `0xF0` non nulle** : `OUT == 0x00` vérifié en permanence ; en exécution nominale aucune trame `0xF0` n’est émise, et sur `Stop` / `Abandon` / `Défaut` / `Déconnexion` le pilote émet explicitement une trame défensive de coupure totale `0xF0 00 00` et relit `ST50[49] == 0x00`).
 > **Prérequis** : `M13` validé (`OUT == 0x00`), binaire `fabsbp-daemon` recompilé et aucun ancien démon résiduel en arrière-plan (`pkill -f fabsbp-daemon` avant de lancer `cd ui && npm run tauri dev`).
 
 ---

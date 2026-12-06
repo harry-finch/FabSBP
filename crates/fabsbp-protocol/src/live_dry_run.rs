@@ -1,14 +1,18 @@
-//! `LEVEL 6 — AUTOMATED NON-CUTTING JOB` dry-run `.sbp` executor for `M13` (`R-017`).
+//! `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`M13` / `M14`) and `LEVEL 7 — SPINDLE & OUTPUTS` (`M15`) `.sbp` executor.
 //!
 //! Safety guarantees enforced by construction:
-//! - Requires `HardwareAuthorityLevel::Level6AutomatedNonCuttingJob` via `ensure_authority`.
-//! - Structurally **impossible** to emit `0xF0` digital output writes or any Modbus spindle
-//!   command (`OUT == 0x00` verified before starting, during pauses, and after completion).
+//! - Requires `HardwareAuthorityLevel::Level6AutomatedNonCuttingJob` (or `Level7SpindleOutputControl` when
+//!   `allow_spindle_outputs == true`) via `ensure_authority`.
+//! - In `LEVEL 6` (`allow_spindle_outputs == false`), it is structurally **impossible** to activate
+//!   any digital output (`allowed_outputs_mask == 0x00`, `OUT == 0x00` verified before starting,
+//!   before every motion stream, during pauses, and after completion). On nominal completion, zero
+//!   `0xF0` write is emitted; on Abort / Stop / Fault / Disconnect, a defensive `0xF0 00 00`
+//!   (all-OFF) disarm frame is sent and verified against `ST50[49] == 0x00`.
 //! - Any spindle (`C6`/`TR`) or output (`SO`) step in the compiled plan is explicitly recorded
-//!   as inhibited (`inhibited_outputs_count`) and never sent to USB.
+//!   as inhibited (`inhibited_outputs_count`) in `LEVEL 6` and never activates an output.
 //! - Supports live lock-free `Feed override` (`25..=150 %`, cutting segments only, rapids
 //!   unchanged), clean `Pause` (`0x78` + `SafeZ` retract) / `Resume` (exact `±0 pas`), and
-//!   clean `Stop / Abort` (`0x78` + `SafeZ` + `0xC0` session disarm).
+//!   clean `Stop / Abort` (`0xF0 00 00` + `0x78` + `SafeZ` + `0xC0` session disarm).
 
 use crate::live_manual::{
     await_completion_and_idle, encode_ramped_linear_steps, exchange_st50, execute_move_segments,
@@ -1464,17 +1468,19 @@ fn check_contour_position(
     telemetry: &Mutex<LiveV2xxTelemetry>,
     expected: [i32; 3],
     allowed_outputs_mask: u8,
+    required_outputs_mask: u8,
 ) -> Result<(), ProtocolError> {
     if telemetry.lock().is_ok_and(|tel| {
         tel.position_provenance == PositionProvenance::ControllerSt50
             && tel.axis_steps == expected
             && !tel.in4_stop
             && (tel.outputs_low & !allowed_outputs_mask) == 0
+            && (tel.outputs_low & required_outputs_mask) == required_outputs_mask
     }) {
         return Ok(());
     }
     Err(ProtocolError::PreFlightSafetyBlocked(format!(
-        "reprise du contour refusée : position ST50 attendue {expected:?} non confirmée"
+        "reprise du contour refusée : position ST50 attendue {expected:?} ou sorties broche non confirmées"
     )))
 }
 
@@ -1500,7 +1506,7 @@ fn interrupt_end_block(next_block: &[u8], continuation: usize) -> Result<Vec<u8>
     frame_motion_block(&tail, V2XX_CUT_BLOCK_LEN)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn stream_blocks_interruptible<L: V2xxByteLink>(
     link: &mut L,
     start_steps: [i32; 3],
@@ -1508,6 +1514,7 @@ fn stream_blocks_interruptible<L: V2xxByteLink>(
     cum_steps: &[[i32; 3]],
     block_event_indices: Option<&[usize]>,
     allowed_outputs_mask: u8,
+    required_outputs_mask: u8,
     job_start: Instant,
     paused_total_s: f64,
     controls: &DryRunControls<'_>,
@@ -1517,7 +1524,7 @@ fn stream_blocks_interruptible<L: V2xxByteLink>(
         return Ok(StreamOutcome::Finished);
     }
 
-    let _ = prepare_stream_192(link, allowed_outputs_mask)?;
+    let _ = prepare_stream_192(link, allowed_outputs_mask, required_outputs_mask)?;
     let total = blocks.len();
     let mut outcome = StreamOutcome::Finished;
     let mut continuation = 0;
@@ -1616,6 +1623,14 @@ fn stream_blocks_interruptible<L: V2xxByteLink>(
         controls.stop_flag.store(true, Ordering::SeqCst);
         return Ok(StreamOutcome::In4Fault);
     }
+    if matches!(outcome, StreamOutcome::Finished)
+        && (st_complete.outputs_low & required_outputs_mask) != required_outputs_mask
+    {
+        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+            "perte des sorties broche pendant l'exécution : attendu 0x{required_outputs_mask:02X}, ST50[49]=0x{:02X}",
+            st_complete.outputs_low
+        )));
+    }
     if let Ok(mut guard) = telemetry.lock() {
         guard.blocks_confirmed_total = guard.blocks_confirmed_total.saturating_add(1);
     }
@@ -1689,13 +1704,19 @@ fn set_spindle_outputs_checked<L: V2xxByteLink>(
     Ok(())
 }
 
+enum SpindleWarmupOutcome {
+    Ready,
+    Paused,
+    Stopped,
+}
+
 fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
     link: &mut L,
     spindle: &mut S,
     job: &LiveDryRunJob,
     controls: &DryRunControls<'_>,
     telemetry: &Arc<Mutex<LiveV2xxTelemetry>>,
-) -> Result<bool, ProtocolError> {
+) -> Result<SpindleWarmupOutcome, ProtocolError> {
     let mask = job.effective_allowed_outputs_mask();
     if !job.allow_spindle_outputs || mask == 0 {
         return Err(ProtocolError::AuthorityDenied {
@@ -1708,14 +1729,46 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
             "LEVEL 7 reverrouillé — démarrage broche refusé".to_owned(),
         ));
     }
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Stopped);
+    }
+    if controls.pause_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Paused);
+    }
     let confirmed_rpm = spindle.read_and_verify_rpm(
         HardwareAuthorityLevel::Level7SpindleOutputControl,
         job.min_spindle_rpm,
         job.max_spindle_rpm,
     )?;
+    // CRITICAL (`Action 1` / `Action 6`): re-check Stop, Pause, L7 gate, and hardware IN4
+    // AFTER `COM7` returns and BEFORE emitting ANY `0xF0` ON frame!
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Stopped);
+    }
+    if controls.pause_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Paused);
+    }
+    if !controls.spindle_outputs_allowed.load(Ordering::SeqCst) {
+        return Err(ProtocolError::PreFlightSafetyBlocked(
+            "LEVEL 7 reverrouillé pendant la lecture COM7 — démarrage broche annulé".to_owned(),
+        ));
+    }
+    let st_pre_on = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
     if let Ok(mut guard) = telemetry.lock() {
+        guard.apply_st50(&st_pre_on);
         guard.spindle_rpm_confirmed = Some(confirmed_rpm);
     }
+    if st_pre_on.in4_stop_triggered() {
+        controls.stop_flag.store(true, Ordering::SeqCst);
+        return Ok(SpindleWarmupOutcome::Stopped);
+    }
+    if controls.stop_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Stopped);
+    }
+    if controls.pause_flag.load(Ordering::SeqCst) {
+        return Ok(SpindleWarmupOutcome::Paused);
+    }
+
     set_spindle_outputs_checked(link, mask, telemetry)?;
     set_active_op(
         telemetry,
@@ -1725,6 +1778,7 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
         )),
     );
     let end_at = Instant::now() + Duration::from_secs(u64::from(job.spindle_warmup_s));
+    let mut last_poll = Instant::now();
     while Instant::now() < end_at {
         if controls.stop_flag.load(Ordering::SeqCst) {
             if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
@@ -1732,24 +1786,38 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
                     "Stop pendant montée broche — coupure sorties non confirmée : {err}"
                 )));
             }
-            return Ok(false);
+            return Ok(SpindleWarmupOutcome::Stopped);
         }
-        let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
-        if let Ok(mut guard) = telemetry.lock() {
-            guard.apply_st50(&st);
+        // Immediately cut outputs and enter Pause during spindle warmup (`Action 6`).
+        if controls.pause_flag.load(Ordering::SeqCst) {
+            set_spindle_outputs_checked(link, 0, telemetry)?;
+            return Ok(SpindleWarmupOutcome::Paused);
         }
-        if st.in4_stop_triggered() {
-            controls.stop_flag.store(true, Ordering::SeqCst);
-            if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
+        if last_poll.elapsed() >= Duration::from_millis(80) {
+            let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+            if let Ok(mut guard) = telemetry.lock() {
+                guard.apply_st50(&st);
+            }
+            if st.in4_stop_triggered() {
+                controls.stop_flag.store(true, Ordering::SeqCst);
+                if let Err(err) = set_spindle_outputs_checked(link, 0, telemetry) {
+                    return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                        "IN4 Stop pendant montée broche — coupure sorties non confirmée : {err}"
+                    )));
+                }
+                return Ok(SpindleWarmupOutcome::Stopped);
+            }
+            if (st.outputs_low & mask) != mask {
                 return Err(ProtocolError::PreFlightSafetyBlocked(format!(
-                    "IN4 Stop pendant montée broche — coupure sorties non confirmée : {err}"
+                    "perte des sorties broche pendant la montée en régime : attendu 0x{mask:02X}, ST50[49]=0x{:02X}",
+                    st.outputs_low
                 )));
             }
-            return Ok(false);
+            last_poll = Instant::now();
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
-    Ok(true)
+    Ok(SpindleWarmupOutcome::Ready)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2002,12 +2070,57 @@ fn wait_while_paused<L: V2xxByteLink, S: SpindleRpmPort>(
     if controls.stop_flag.load(Ordering::SeqCst) {
         return Ok(PauseWaitOutcome::Aborted);
     }
-    if was_spindle_on && !start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
-        return if telemetry.lock().is_ok_and(|g| g.in4_stop) {
-            Ok(PauseWaitOutcome::In4Fault)
-        } else {
-            Ok(PauseWaitOutcome::Aborted)
-        };
+    if was_spindle_on {
+        loop {
+            match start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
+                SpindleWarmupOutcome::Ready => break,
+                SpindleWarmupOutcome::Stopped => {
+                    return if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+                        Ok(PauseWaitOutcome::In4Fault)
+                    } else {
+                        Ok(PauseWaitOutcome::Aborted)
+                    };
+                }
+                SpindleWarmupOutcome::Paused => {
+                    // Pause pressed during post-resume spindle warmup (`Action 6`):
+                    // outputs are already `0x00`, wait cleanly for next Resume or Stop!
+                    controls.pause_flag.store(false, Ordering::SeqCst);
+                    controls.resume_flag.store(false, Ordering::SeqCst);
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.moving = false;
+                        guard.job_phase = LiveJobPhase::Paused;
+                        guard.active_operation = Some(
+                            "Pause (montée broche interrompue) — Reprendre ou Stop".to_owned(),
+                        );
+                    }
+                    emit_job_event(controls, LiveJobEvent::PauseConfirmed { run_id });
+                    loop {
+                        if controls.stop_flag.load(Ordering::SeqCst) {
+                            return Ok(PauseWaitOutcome::Aborted);
+                        }
+                        if controls.resume_flag.load(Ordering::SeqCst) {
+                            controls.resume_flag.store(false, Ordering::SeqCst);
+                            if let Ok(mut guard) = telemetry.lock() {
+                                guard.moving = true;
+                                guard.job_phase = LiveJobPhase::Running;
+                            }
+                            emit_job_event(controls, LiveJobEvent::Resumed { run_id });
+                            break;
+                        }
+                        let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.apply_st50(&st);
+                            guard.poll_count = guard.poll_count.saturating_add(1);
+                        }
+                        if st.in4_stop_triggered() {
+                            controls.stop_flag.store(true, Ordering::SeqCst);
+                            return Ok(PauseWaitOutcome::In4Fault);
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
     }
     let cur_z = telemetry
         .lock()
@@ -2025,6 +2138,7 @@ fn wait_while_paused<L: V2xxByteLink, S: SpindleRpmPort>(
                 delta_steps: [0, 0, dz],
                 cruise_speed_mm_s: z_reentry_speed,
             }],
+            z_plunge_mask,
             z_plunge_mask,
             controls.stop_flag,
             telemetry,
@@ -2203,7 +2317,13 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
     emit_job_event(controls, LiveJobEvent::Started { run_id: job.run_id });
 
     let mut step_idx = 0_usize;
+    let mut spindle_commanded_active = false;
     while step_idx < job.steps.len() {
+        let required_mask = if spindle_commanded_active {
+            allowed_mask
+        } else {
+            0
+        };
         if controls.stop_flag.load(Ordering::SeqCst) {
             return clean_abort_disarm(link, job, false, controls, telemetry);
         }
@@ -2275,6 +2395,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                         &cumulative,
                         Some(&block_events),
                         allowed_mask,
+                        required_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2282,7 +2403,12 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                     )? {
                         StreamOutcome::Finished => {
                             if let Some(end) = cumulative.last() {
-                                check_contour_position(telemetry, *end, allowed_mask)?;
+                                check_contour_position(
+                                    telemetry,
+                                    *end,
+                                    allowed_mask,
+                                    required_mask,
+                                )?;
                             }
                             break;
                         }
@@ -2297,7 +2423,12 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                             expected,
                         } => {
                             let hold = Instant::now();
-                            check_contour_position(telemetry, expected, allowed_mask)?;
+                            check_contour_position(
+                                telemetry,
+                                expected,
+                                allowed_mask,
+                                required_mask,
+                            )?;
                             match wait_while_paused(
                                 link, spindle, job, expected, None, controls, telemetry,
                             )? {
@@ -2311,7 +2442,12 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                                 }
                                 PauseWaitOutcome::Resumed => {}
                             }
-                            check_contour_position(telemetry, expected, allowed_mask)?;
+                            check_contour_position(
+                                telemetry,
+                                expected,
+                                allowed_mask,
+                                required_mask,
+                            )?;
                             next_segment += encoded.next_segment(consumed_bytes);
                             let requested = controls
                                 .feed_override_pct
@@ -2421,27 +2557,58 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                 step_idx += 1;
             }
             LiveDryRunStep::SpindleStart { event_index, .. } => {
-                if !start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
-                    let in4 = telemetry.lock().is_ok_and(|g| g.in4_stop);
-                    return clean_abort_disarm(link, job, in4, controls, telemetry);
+                match start_spindle_and_warmup(link, spindle, job, controls, telemetry)? {
+                    SpindleWarmupOutcome::Ready => {
+                        spindle_commanded_active = true;
+                        let confirmed = *event_index + 1;
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                            guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                        }
+                        emit_job_event(
+                            controls,
+                            LiveJobEvent::EventConfirmed {
+                                run_id: job.run_id,
+                                completed_count: confirmed,
+                            },
+                        );
+                        step_idx += 1;
+                    }
+                    SpindleWarmupOutcome::Stopped => {
+                        let in4 = telemetry.lock().is_ok_and(|g| g.in4_stop);
+                        return clean_abort_disarm(link, job, in4, controls, telemetry);
+                    }
+                    SpindleWarmupOutcome::Paused => {
+                        // Pause requested during spindle warmup (`Action 6`): outputs are already
+                        // cut to `0x00`; wait cleanly and re-execute `SpindleStart` on Resume.
+                        let cur = telemetry.lock().map_or([0, 0, 0], |g| g.axis_steps);
+                        let p0 = Instant::now();
+                        let pause_res = wait_while_paused(
+                            link,
+                            spindle,
+                            job,
+                            cur,
+                            Some("Pause (montée broche interrompue) — Reprendre ou Stop"),
+                            controls,
+                            telemetry,
+                        )?;
+                        paused_total_s += p0.elapsed().as_secs_f64();
+                        match pause_res {
+                            PauseWaitOutcome::Resumed => {}
+                            PauseWaitOutcome::Aborted => {
+                                return clean_abort_disarm(link, job, false, controls, telemetry);
+                            }
+                            PauseWaitOutcome::In4Fault => {
+                                return clean_abort_disarm(link, job, true, controls, telemetry);
+                            }
+                        }
+                    }
                 }
-                let confirmed = *event_index + 1;
-                if let Ok(mut guard) = telemetry.lock() {
-                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
-                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
-                }
-                emit_job_event(
-                    controls,
-                    LiveJobEvent::EventConfirmed {
-                        run_id: job.run_id,
-                        completed_count: confirmed,
-                    },
-                );
-                step_idx += 1;
             }
             LiveDryRunStep::SpindleStop { event_index, .. } => {
                 set_active_op(telemetry, Some("Arrêt broche (OUT = 0x00)..."));
                 set_spindle_outputs_checked(link, 0, telemetry)?;
+                spindle_commanded_active = false;
                 let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
                     guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
@@ -2487,6 +2654,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                     &blocks,
                     &cum_steps,
                     None,
+                    0,
                     0,
                     job_start,
                     paused_total_s,
@@ -2683,6 +2851,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                         &cum_steps,
                         None,
                         allowed_mask,
+                        required_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2790,6 +2959,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                         &encoded.block_cum_steps,
                         Some(&encoded.block_event_indices),
                         allowed_mask,
+                        required_mask,
                         job_start,
                         paused_total_s,
                         controls,
@@ -2899,6 +3069,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                         &cum_steps,
                         None,
                         allowed_mask,
+                        required_mask,
                         job_start,
                         paused_total_s,
                         controls,
