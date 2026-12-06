@@ -11,18 +11,21 @@
 //!   clean `Stop / Abort` (`0x78` + `SafeZ` + `0xC0` session disarm).
 
 use crate::live_manual::{
-    await_completion_and_idle, build_immediate_end_block, encode_ramped_linear_steps,
-    exchange_st50, execute_move_segments, pack_stream_192, prepare_stream_192,
-    push_interpolated_segment_steps, set_active_op, LiveV2xxTelemetry, ManualMoveSegment,
-    PositionProvenance, MANUAL_MAX_SPEED_XY_MM_S, MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S,
-    V2XX_MIN_ENCODABLE_SPEED_MM_S,
+    await_completion_and_idle, encode_ramped_linear_steps, exchange_st50, execute_move_segments,
+    pack_stream_192, prepare_stream_192, push_interpolated_segment_steps, set_active_op,
+    LiveV2xxTelemetry, ManualMoveSegment, PositionProvenance, MANUAL_MAX_SPEED_XY_MM_S,
+    MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
 use crate::live_readonly::{Cp210xReadOnlyLink, IO_TIMEOUT};
+use crate::motion_planner::{
+    encode_cut_segments, plan_motion_steps, uses_historical_encoder, AxisDynamics, ContourConfig,
+};
 use crate::stepgen::{
     mm_to_steps, steps_to_mm, STEPS_PER_MM_XY, STEPS_PER_MM_Z, V2XX_CUT_BLOCK_LEN,
 };
 use crate::v2xx::{
-    decode_step_stream, input_bits, verify_motion_block, V2xxControlCommand, V2xxMotionAck6,
+    decode_step_stream, frame_motion_block, input_bits, verify_motion_block, V2xxControlCommand,
+    V2xxMotionAck6,
 };
 use crate::ProtocolError;
 use fabsbp_core::Point3Mm;
@@ -60,6 +63,18 @@ pub enum LiveJobPhase {
     Completed,
     Aborted,
     Faulted,
+}
+
+impl LiveJobPhase {
+    pub(crate) fn request_resume(self, signal: &AtomicBool) -> Result<(), ProtocolError> {
+        if self != Self::Paused {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "reprise refusée : pause non confirmée".into(),
+            ));
+        }
+        signal.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// Self-contained motion or control step compiled from `ExecutionPlan` for `LEVEL 6` dry-run.
@@ -115,7 +130,94 @@ pub struct LiveDryRunJob {
     pub max_xy_mm_s: f64,
     /// Effective profile Z velocity ceiling (`mm/s`), strictly enforced AFTER feed override & on `SafeZ` retract (`AUD-108`).
     pub max_z_mm_s: f64,
+    /// Active contour mode & tolerances shared with preview and journal (`R-034`).
+    pub contour_config: ContourConfig,
+    /// Active per-axis velocity/acceleration dynamics resolved from machine profile (`R-035`).
+    pub axis_dynamics: AxisDynamics,
     pub steps: Vec<LiveDryRunStep>,
+}
+
+/// Returns `true` when `job` requires the unified contour/dynamics motion planner (`R-034`, `R-035`)
+/// instead of the historical legacy encoder.
+#[must_use]
+pub fn live_job_uses_unified_planner(job: &LiveDryRunJob) -> bool {
+    !uses_historical_encoder(&job.axis_dynamics, &job.contour_config)
+}
+
+pub(crate) fn cutting_run_len(steps: &[LiveDryRunStep]) -> usize {
+    steps
+        .iter()
+        .take_while(|step| {
+            matches!(
+                step,
+                LiveDryRunStep::Linear {
+                    is_rapid: false,
+                    ..
+                } | LiveDryRunStep::Arc { .. }
+            )
+        })
+        .count()
+}
+
+/// Returns separate streams at the same rapid, pause and inhibited-output barriers as the worker.
+pub fn encode_live_dry_run_job_offline(
+    start_steps: [i32; 3],
+    job: &LiveDryRunJob,
+    override_pct: u16,
+) -> Result<Vec<OfflineEncodedChunk>, ProtocolError> {
+    if !live_job_uses_unified_planner(job) {
+        return encode_dry_run_steps_offline(
+            start_steps,
+            &job.steps,
+            override_pct,
+            job.max_xy_mm_s.min(job.axis_dynamics.max_speed_mm_s[0]),
+            job.max_z_mm_s.min(job.axis_dynamics.max_speed_mm_s[2]),
+        );
+    }
+    let mut chunks = Vec::new();
+    let mut cur = start_steps;
+    let mut rest = job.steps.as_slice();
+    while !rest.is_empty() {
+        let n = cutting_run_len(rest);
+        if n == 0 {
+            let next = encode_dry_run_steps_offline(
+                cur,
+                &rest[..1],
+                override_pct,
+                job.max_xy_mm_s,
+                job.max_z_mm_s,
+            )?;
+            if let Some(chunk) = next.last() {
+                cur = chunk.end_steps;
+            }
+            chunks.extend(next);
+        } else {
+            let plan = plan_motion_steps(
+                steps_to_mm(cur),
+                &rest[..n],
+                override_pct,
+                &job.axis_dynamics,
+                &job.contour_config,
+            );
+            let encoded = encode_cut_segments(cur, &plan.segments, &job.axis_dynamics, false)?;
+            if !encoded.blocks.is_empty() {
+                let end_steps =
+                    mm_to_steps(plan.segments.last().expect("nonempty encoded cut").end_mm);
+                let block_event_indices = encoded.block_events(&plan.segments);
+                chunks.push(OfflineEncodedChunk {
+                    event_indices: plan.segments.iter().map(|s| s.event_index).collect(),
+                    source_lines: plan.segments.iter().map(|s| s.source_line).collect(),
+                    start_steps: cur,
+                    end_steps,
+                    blocks: encoded.blocks,
+                    block_event_indices,
+                });
+                cur = end_steps;
+            }
+        }
+        rest = &rest[n.max(1)..];
+    }
+    Ok(chunks)
 }
 
 /// Applies `feed_override_pct` and strictly re-clamps to the active profile ceiling (`AUD-108`).
@@ -182,6 +284,82 @@ pub fn encode_ramped_arc_steps_with_chord_tol(
     arc_chord_tol_mm: Option<f64>,
     boundary_speeds_mm_s: Option<(f64, f64)>,
 ) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    let end_steps = mm_to_steps(end_machine_mm);
+    let ramps = arc_ramps(
+        start_steps,
+        end_machine_mm,
+        center_offset_xy_mm,
+        clockwise,
+        feed_mm_s,
+        arc_chord_tol_mm,
+        boundary_speeds_mm_s,
+    );
+    if ramps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut raw_stream = vec![0x74, 0x00];
+    let mut has_header = false;
+    let mut last_dir = 0;
+    let mut last_reload = 0;
+    for ramp in ramps {
+        push_interpolated_segment_steps(
+            &mut raw_stream,
+            ramp.delta,
+            ramp.entry,
+            ramp.cruise,
+            ramp.exit,
+            ramp.accel,
+            &mut has_header,
+            &mut last_dir,
+            &mut last_reload,
+        );
+    }
+    raw_stream.push(0x78);
+    let blocks = pack_stream_192(&raw_stream)?;
+
+    // Independently verify every checksum, non-empty motion for non-zero radius, and exact ±0 step decode BEFORE returning.
+    let mut concat = Vec::with_capacity(blocks.len() * (V2XX_CUT_BLOCK_LEN - 1));
+    for block in &blocks {
+        concat.extend_from_slice(verify_motion_block(block)?);
+    }
+    let decoded = decode_step_stream(&concat)?;
+    let expected = [
+        end_steps[0] - start_steps[0],
+        end_steps[1] - start_steps[1],
+        end_steps[2] - start_steps[2],
+    ];
+    if !decoded.ended_cleanly || decoded.delta_steps != expected || decoded.total_step_events == 0 {
+        return Err(ProtocolError::ConstrainedMotionBoundViolation(format!(
+            "vérification arc CG pré-USB échouée : attendu {expected:?}, décodé {:?} ({} pas)",
+            decoded.delta_steps, decoded.total_step_events
+        )));
+    }
+    Ok(blocks)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MotionRamp {
+    pub delta: [i32; 3],
+    pub entry: f64,
+    pub cruise: f64,
+    pub exit: f64,
+    pub accel: f64,
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub(crate) fn arc_ramps(
+    start_steps: [i32; 3],
+    end_machine_mm: Point3Mm,
+    center_offset_xy_mm: (f64, f64),
+    clockwise: bool,
+    feed_mm_s: f64,
+    arc_chord_tol_mm: Option<f64>,
+    boundary_speeds_mm_s: Option<(f64, f64)>,
+) -> Vec<MotionRamp> {
     let start_mm = steps_to_mm(start_steps);
     let end_steps = mm_to_steps(end_machine_mm);
 
@@ -190,14 +368,10 @@ pub fn encode_ramped_arc_steps_with_chord_tol(
     let radius = center_offset_xy_mm.0.hypot(center_offset_xy_mm.1);
     if radius < 1e-4 {
         if start_steps == end_steps {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let delta = [
-            end_steps[0] - start_steps[0],
-            end_steps[1] - start_steps[1],
-            end_steps[2] - start_steps[2],
-        ];
-        return encode_ramped_linear_steps(delta, feed_mm_s);
+        let delta = std::array::from_fn(|axis| end_steps[axis] - start_steps[axis]);
+        return vec![crate::live_manual::linear_ramp(delta, feed_mm_s)];
     }
 
     let a0 = (start_mm.y - cy).atan2(start_mm.x - cx);
@@ -233,12 +407,20 @@ pub fn encode_ramped_arc_steps_with_chord_tol(
         |(vi, vo)| (vi.clamp(3.5, speed), vo.clamp(3.5, speed)),
     );
 
-    let mut raw_stream = Vec::with_capacity(((arc_len * STEPS_PER_MM_XY) as usize) * 2 + 256);
-    raw_stream.extend_from_slice(&[0x74, 0x00]);
+    let speed_at = |distance: f64| {
+        let from_start = v_start_in
+            .mul_add(v_start_in, 2.0 * CHAIN_ACCEL_MM_S2 * distance)
+            .sqrt();
+        let to_end = v_end_out
+            .mul_add(
+                v_end_out,
+                2.0 * CHAIN_ACCEL_MM_S2 * (arc_len - distance).max(0.0),
+            )
+            .sqrt();
+        speed.min(from_start).min(to_end)
+    };
+    let mut ramps = Vec::with_capacity(segments);
     let mut cur_steps = start_steps;
-    let mut has_header = false;
-    let mut last_dir = 0_u8;
-    let mut last_reload = 0_u16;
     let mut s_traveled = 0.0_f64;
 
     for i in 1..=segments {
@@ -271,70 +453,18 @@ pub fn encode_ramped_arc_steps_with_chord_tol(
             .hypot(f64::from(delta[2]) / STEPS_PER_MM_Z)
             .max(1e-6);
         let s_next = (s_traveled + seg_len).min(arc_len);
-        let v_in = speed
-            .min(
-                v_start_in
-                    .mul_add(v_start_in, 2.0 * CHAIN_ACCEL_MM_S2 * s_traveled)
-                    .sqrt(),
-            )
-            .min(
-                v_end_out
-                    .mul_add(
-                        v_end_out,
-                        2.0 * CHAIN_ACCEL_MM_S2 * (arc_len - s_traveled).max(0.0),
-                    )
-                    .sqrt(),
-            );
-        let v_out = speed
-            .min(
-                v_start_in
-                    .mul_add(v_start_in, 2.0 * CHAIN_ACCEL_MM_S2 * s_next)
-                    .sqrt(),
-            )
-            .min(
-                v_end_out
-                    .mul_add(
-                        v_end_out,
-                        2.0 * CHAIN_ACCEL_MM_S2 * (arc_len - s_next).max(0.0),
-                    )
-                    .sqrt(),
-            );
-        push_interpolated_segment_steps(
-            &mut raw_stream,
+        ramps.push(MotionRamp {
             delta,
-            v_in,
-            speed,
-            v_out,
-            CHAIN_ACCEL_MM_S2,
-            &mut has_header,
-            &mut last_dir,
-            &mut last_reload,
-        );
+            entry: speed_at(s_traveled),
+            cruise: speed,
+            exit: speed_at(s_next),
+            accel: CHAIN_ACCEL_MM_S2,
+        });
         s_traveled = s_next;
         cur_steps = next_steps;
     }
 
-    raw_stream.push(0x78);
-    let blocks = pack_stream_192(&raw_stream)?;
-
-    // Independently verify every checksum, non-empty motion for non-zero radius, and exact ±0 step decode BEFORE returning.
-    let mut concat = Vec::with_capacity(blocks.len() * (V2XX_CUT_BLOCK_LEN - 1));
-    for block in &blocks {
-        concat.extend_from_slice(verify_motion_block(block)?);
-    }
-    let decoded = decode_step_stream(&concat)?;
-    let expected = [
-        end_steps[0] - start_steps[0],
-        end_steps[1] - start_steps[1],
-        end_steps[2] - start_steps[2],
-    ];
-    if !decoded.ended_cleanly || decoded.delta_steps != expected || decoded.total_step_events == 0 {
-        return Err(ProtocolError::ConstrainedMotionBoundViolation(format!(
-            "vérification arc CG pré-USB échouée : attendu {expected:?}, décodé {:?} ({} pas)",
-            decoded.delta_steps, decoded.total_step_events
-        )));
-    }
-    Ok(blocks)
+    ramps
 }
 
 /// Encodes only the remaining portion of an arc after an interruption at `paused_at`,
@@ -589,55 +719,26 @@ pub fn encode_dry_run_steps_offline(
             LiveDryRunStep::Linear {
                 is_rapid: false, ..
             } => {
-                let mut chain = Vec::new();
-                let mut ev_indices = Vec::new();
-                let mut src_lines = Vec::new();
-                let mut chain_end = step_idx;
-                let mut prev_pos = cur;
-                let mut prev_delta: Option<[i32; 3]> = None;
-
-                while chain_end < steps.len() {
-                    let LiveDryRunStep::Linear {
-                        event_index: ev_i,
-                        source_line: src_l,
-                        target_steps: tgt,
-                        feed_mm_s: spd,
-                        is_rapid: false,
-                    } = &steps[chain_end]
-                    else {
-                        break;
-                    };
-                    let d = [
-                        tgt[0] - prev_pos[0],
-                        tgt[1] - prev_pos[1],
-                        tgt[2] - prev_pos[2],
-                    ];
-                    if let Some(pd) = prev_delta {
-                        if d != [0, 0, 0] && !segments_are_smoothly_chainable(pd, d) {
-                            break;
-                        }
-                    }
-                    if d != [0, 0, 0] {
-                        prev_delta = Some(d);
-                    }
-                    let seg_is_z = d[0] == 0 && d[1] == 0 && d[2] != 0;
-                    let axis_cap = if seg_is_z { max_z_mm_s } else { max_xy_mm_s };
-                    chain.push(PolylineSegment {
-                        event_index: *ev_i,
-                        target_steps: *tgt,
-                        feed_mm_s: effective_live_feed_mm_s(*spd, override_pct, axis_cap),
-                    });
-                    ev_indices.push(*ev_i);
-                    src_lines.push(*src_l);
-                    prev_pos = *tgt;
-                    chain_end += 1;
-                }
-
+                let chain = historical_chain(
+                    cur,
+                    &steps[step_idx..],
+                    override_pct,
+                    max_xy_mm_s,
+                    max_z_mm_s,
+                );
+                let chain_end = step_idx + chain.len();
+                let prev_pos = chain.last().expect("cutting linear step").target_steps;
                 let encoded = encode_continuous_polyline(cur, &chain)?;
                 if !encoded.blocks.is_empty() {
                     chunks.push(OfflineEncodedChunk {
-                        event_indices: ev_indices,
-                        source_lines: src_lines,
+                        event_indices: chain.iter().map(|s| s.event_index).collect(),
+                        source_lines: steps[step_idx..chain_end]
+                            .iter()
+                            .filter_map(|s| match s {
+                                LiveDryRunStep::Linear { source_line, .. } => Some(*source_line),
+                                _ => None,
+                            })
+                            .collect(),
                         start_steps: cur,
                         end_steps: prev_pos,
                         blocks: encoded.blocks,
@@ -804,7 +905,10 @@ fn emit_job_event(controls: &DryRunControls<'_>, event: LiveJobEvent) {
 
 enum StreamOutcome {
     Finished,
-    Paused,
+    Paused {
+        consumed_bytes: usize,
+        expected: [i32; 3],
+    },
     Aborted,
     In4Fault,
 }
@@ -925,6 +1029,48 @@ fn segments_are_smoothly_chainable(prev_delta: [i32; 3], next_delta: [i32; 3]) -
     cos_theta > 0.15
 }
 
+pub(crate) fn historical_chain(
+    mut pos: [i32; 3],
+    steps: &[LiveDryRunStep],
+    override_pct: u16,
+    max_xy: f64,
+    max_z: f64,
+) -> Vec<PolylineSegment> {
+    let mut chain = Vec::new();
+    let mut previous = None;
+    for step in steps {
+        let LiveDryRunStep::Linear {
+            event_index,
+            target_steps,
+            feed_mm_s,
+            is_rapid: false,
+            ..
+        } = *step
+        else {
+            break;
+        };
+        let delta = std::array::from_fn(|axis| target_steps[axis] - pos[axis]);
+        if delta != [0; 3] {
+            if previous.is_some_and(|prev| !segments_are_smoothly_chainable(prev, delta)) {
+                break;
+            }
+            previous = Some(delta);
+        }
+        let cap = if delta[0] == 0 && delta[1] == 0 && delta[2] != 0 {
+            max_z
+        } else {
+            max_xy
+        };
+        chain.push(PolylineSegment {
+            event_index,
+            target_steps,
+            feed_mm_s: effective_live_feed_mm_s(feed_mm_s, override_pct, cap),
+        });
+        pos = target_steps;
+    }
+    chain
+}
+
 /// Encodes a chain of consecutive cutting linear segments into ONE continuous gap-free `192 B`
 /// V2xx stream with look-ahead corner blending and pre-USB `±0` step verification.
 #[allow(
@@ -937,117 +1083,48 @@ pub fn encode_continuous_polyline(
     start_steps: [i32; 3],
     segments: &[PolylineSegment],
 ) -> Result<EncodedPolylineStream, ProtocolError> {
-    struct SegGeom {
-        event_index: usize,
-        delta: [i32; 3],
-        len_mm: f64,
-        unit: [f64; 3],
-        v_max: f64,
-    }
-
-    let mut geoms = Vec::with_capacity(segments.len());
-    let mut cur = start_steps;
-    for seg in segments {
-        let delta = [
-            seg.target_steps[0] - cur[0],
-            seg.target_steps[1] - cur[1],
-            seg.target_steps[2] - cur[2],
-        ];
-        if delta == [0, 0, 0] {
-            continue;
-        }
-        let dx = f64::from(delta[0]) / STEPS_PER_MM_XY;
-        let dy = f64::from(delta[1]) / STEPS_PER_MM_XY;
-        let dz = f64::from(delta[2]) / STEPS_PER_MM_Z;
-        let len_mm = dx.hypot(dy).hypot(dz).max(1e-6);
-        let z_dom = (dz.abs() / len_mm) > 0.7;
-        let axis_cap = if z_dom {
-            MANUAL_MAX_SPEED_Z_MM_S
-        } else {
-            MANUAL_MAX_SPEED_XY_MM_S
-        };
-        let v_max = seg.feed_mm_s.clamp(3.5, axis_cap);
-        geoms.push(SegGeom {
-            event_index: seg.event_index,
-            delta,
-            len_mm,
-            unit: [dx / len_mm, dy / len_mm, dz / len_mm],
-            v_max,
-        });
-        cur = seg.target_steps;
-    }
-
-    if geoms.is_empty() {
+    let ramps = polyline_ramps(start_steps, segments);
+    if ramps.is_empty() {
         return Ok(EncodedPolylineStream {
             blocks: Vec::new(),
             block_cum_steps: Vec::new(),
             block_event_indices: Vec::new(),
         });
     }
-
-    let n = geoms.len();
-    let mut v_junc = vec![0.0_f64; n + 1];
-    v_junc[0] = MANUAL_START_SPEED_MM_S.min(geoms[0].v_max);
-    v_junc[n] = MANUAL_START_SPEED_MM_S.min(geoms[n - 1].v_max);
-    for i in 1..n {
-        let g0 = &geoms[i - 1];
-        let g1 = &geoms[i];
-        let v_pair = g0.v_max.min(g1.v_max);
-        let cos_t = (g0.unit[0] * g1.unit[0] + g0.unit[1] * g1.unit[1] + g0.unit[2] * g1.unit[2])
-            .clamp(-1.0, 1.0);
-        let v_min_corner = MANUAL_START_SPEED_MM_S.min(v_pair);
-        v_junc[i] = if cos_t >= 0.94 {
-            v_pair
-        } else if cos_t <= 0.15 {
-            v_min_corner
-        } else {
-            (v_pair * cos_t * cos_t).max(v_min_corner)
-        };
-    }
-
-    // Backward + forward trapezoidal acceleration look-ahead (`320 mm/s²`).
-    for i in (0..n).rev() {
-        let max_entry = (v_junc[i + 1]
-            .mul_add(v_junc[i + 1], 2.0 * CHAIN_ACCEL_MM_S2 * geoms[i].len_mm))
-        .sqrt();
-        v_junc[i] = v_junc[i].min(max_entry).min(geoms[i].v_max);
-    }
-    for i in 0..n {
-        let max_exit =
-            (v_junc[i].mul_add(v_junc[i], 2.0 * CHAIN_ACCEL_MM_S2 * geoms[i].len_mm)).sqrt();
-        v_junc[i + 1] = v_junc[i + 1].min(max_exit).min(geoms[i].v_max);
-    }
-
-    let total_steps_est: usize = geoms
+    let cur = segments
+        .last()
+        .expect("nonempty encoded polyline")
+        .target_steps;
+    let total_steps_est: usize = ramps
         .iter()
-        .map(|g| {
+        .map(|(_, g)| {
             g.delta[0]
                 .unsigned_abs()
                 .max(g.delta[1].unsigned_abs())
                 .max(g.delta[2].unsigned_abs()) as usize
         })
         .sum();
-    let mut raw_stream = Vec::with_capacity(total_steps_est + n * 16 + 64);
+    let mut raw_stream = Vec::with_capacity(total_steps_est + ramps.len() * 16 + 64);
     raw_stream.extend_from_slice(&[0x74, 0x00]);
 
     let mut has_header = false;
     let mut last_dir = 0_u8;
     let mut last_reload = 0_u16;
-    let mut seg_byte_marks: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut seg_byte_marks: Vec<(usize, usize)> = Vec::with_capacity(ramps.len());
 
-    for (i, g) in geoms.iter().enumerate() {
+    for (ev, ramp) in &ramps {
         push_interpolated_segment_steps(
             &mut raw_stream,
-            g.delta,
-            v_junc[i],
-            g.v_max,
-            v_junc[i + 1],
-            CHAIN_ACCEL_MM_S2,
+            ramp.delta,
+            ramp.entry,
+            ramp.cruise,
+            ramp.exit,
+            ramp.accel,
             &mut has_header,
             &mut last_dir,
             &mut last_reload,
         );
-        seg_byte_marks.push((raw_stream.len(), g.event_index));
+        seg_byte_marks.push((raw_stream.len(), *ev));
     }
 
     raw_stream.push(0x78);
@@ -1089,6 +1166,105 @@ pub fn encode_continuous_polyline(
         block_cum_steps,
         block_event_indices,
     })
+}
+
+pub(crate) fn polyline_ramps(
+    start_steps: [i32; 3],
+    segments: &[PolylineSegment],
+) -> Vec<(usize, MotionRamp)> {
+    struct SegGeom {
+        event_index: usize,
+        delta: [i32; 3],
+        len_mm: f64,
+        unit: [f64; 3],
+        v_max: f64,
+    }
+
+    let mut geoms = Vec::with_capacity(segments.len());
+    let mut cur = start_steps;
+    for seg in segments {
+        let delta = [
+            seg.target_steps[0] - cur[0],
+            seg.target_steps[1] - cur[1],
+            seg.target_steps[2] - cur[2],
+        ];
+        if delta == [0, 0, 0] {
+            continue;
+        }
+        let dx = f64::from(delta[0]) / STEPS_PER_MM_XY;
+        let dy = f64::from(delta[1]) / STEPS_PER_MM_XY;
+        let dz = f64::from(delta[2]) / STEPS_PER_MM_Z;
+        let len_mm = dx.hypot(dy).hypot(dz).max(1e-6);
+        let z_dom = (dz.abs() / len_mm) > 0.7;
+        let axis_cap = if z_dom {
+            MANUAL_MAX_SPEED_Z_MM_S
+        } else {
+            MANUAL_MAX_SPEED_XY_MM_S
+        };
+        let v_max = seg.feed_mm_s.clamp(3.5, axis_cap);
+        geoms.push(SegGeom {
+            event_index: seg.event_index,
+            delta,
+            len_mm,
+            unit: [dx / len_mm, dy / len_mm, dz / len_mm],
+            v_max,
+        });
+        cur = seg.target_steps;
+    }
+
+    if geoms.is_empty() {
+        return Vec::new();
+    }
+
+    let n = geoms.len();
+    let mut v_junc = vec![0.0_f64; n + 1];
+    v_junc[0] = MANUAL_START_SPEED_MM_S.min(geoms[0].v_max);
+    v_junc[n] = MANUAL_START_SPEED_MM_S.min(geoms[n - 1].v_max);
+    for i in 1..n {
+        let g0 = &geoms[i - 1];
+        let g1 = &geoms[i];
+        let v_pair = g0.v_max.min(g1.v_max);
+        let cos_t = (g0.unit[0] * g1.unit[0] + g0.unit[1] * g1.unit[1] + g0.unit[2] * g1.unit[2])
+            .clamp(-1.0, 1.0);
+        let v_min_corner = MANUAL_START_SPEED_MM_S.min(v_pair);
+        v_junc[i] = if cos_t >= 0.94 {
+            v_pair
+        } else if cos_t <= 0.15 {
+            v_min_corner
+        } else {
+            (v_pair * cos_t * cos_t).max(v_min_corner)
+        };
+    }
+
+    // Backward + forward trapezoidal acceleration look-ahead (`320 mm/s²`).
+    for i in (0..n).rev() {
+        let max_entry = (v_junc[i + 1]
+            .mul_add(v_junc[i + 1], 2.0 * CHAIN_ACCEL_MM_S2 * geoms[i].len_mm))
+        .sqrt();
+        v_junc[i] = v_junc[i].min(max_entry).min(geoms[i].v_max);
+    }
+    for i in 0..n {
+        let max_exit =
+            (v_junc[i].mul_add(v_junc[i], 2.0 * CHAIN_ACCEL_MM_S2 * geoms[i].len_mm)).sqrt();
+        v_junc[i + 1] = v_junc[i + 1].min(max_exit).min(geoms[i].v_max);
+    }
+
+    geoms
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| {
+            (
+                g.event_index,
+                MotionRamp {
+                    delta: g.delta,
+                    entry: v_junc[i],
+                    cruise: g.v_max,
+                    exit: v_junc[i + 1],
+                    accel: CHAIN_ACCEL_MM_S2,
+                },
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::similar_names)]
@@ -1133,6 +1309,45 @@ fn find_nearest_segment_index(
     best_idx
 }
 
+fn check_contour_position(
+    telemetry: &Mutex<LiveV2xxTelemetry>,
+    expected: [i32; 3],
+) -> Result<(), ProtocolError> {
+    if telemetry.lock().is_ok_and(|tel| {
+        tel.position_provenance == PositionProvenance::ControllerSt50
+            && tel.axis_steps == expected
+            && !tel.in4_stop
+            && tel.outputs_low == 0
+    }) {
+        return Ok(());
+    }
+    Err(ProtocolError::PreFlightSafetyBlocked(format!(
+        "reprise du contour refusée : position ST50 attendue {expected:?} non confirmée"
+    )))
+}
+
+// A timer, direction header or interpolated step may straddle a 191-byte payload.
+// Track only the bytes needed to finish it, so Pause and Stop cost at most one packet.
+fn trailing_opcode_bytes(payload: &[u8], mut offset: usize) -> usize {
+    while offset < payload.len() {
+        let op = payload[offset];
+        offset += match op {
+            0x40 => 8,
+            0x74 | 0x60..=0x6f => 2,
+            0x01..=0x3f if op & 1 != 0 => 2,
+            0x78 => return 0,
+            _ => 1,
+        };
+    }
+    offset - payload.len()
+}
+
+fn interrupt_end_block(next_block: &[u8], continuation: usize) -> Result<Vec<u8>, ProtocolError> {
+    let mut tail = verify_motion_block(next_block)?[..continuation].to_vec();
+    tail.push(0x78);
+    frame_motion_block(&tail, V2XX_CUT_BLOCK_LEN)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_blocks_interruptible(
     link: &mut Cp210xReadOnlyLink,
@@ -1152,25 +1367,31 @@ fn stream_blocks_interruptible(
     let _ = prepare_stream_192(link)?;
     let total = blocks.len();
     let mut outcome = StreamOutcome::Finished;
+    let mut continuation = 0;
 
     for (idx, block) in blocks.iter().enumerate() {
-        if idx > 0 && controls.stop_flag.load(Ordering::SeqCst) {
-            let end_blk = build_immediate_end_block()?;
+        let stop = controls.stop_flag.load(Ordering::SeqCst);
+        if idx > 0 && (stop || controls.pause_flag.load(Ordering::SeqCst)) {
+            let end_blk = interrupt_end_block(block, continuation)?;
+            let expected = cum_steps[idx - 1];
+            let consumed_bytes = idx * (V2XX_CUT_BLOCK_LEN - 1) + continuation;
             link.bulk_write(&end_blk)?;
             let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
-            let _ = V2xxMotionAck6::decode(&ack_raw)?;
-            outcome = StreamOutcome::Aborted;
-            break;
-        }
-        if idx > 0 && controls.pause_flag.load(Ordering::SeqCst) {
-            let end_blk = build_immediate_end_block()?;
-            link.bulk_write(&end_blk)?;
-            let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
-            let _ = V2xxMotionAck6::decode(&ack_raw)?;
-            outcome = StreamOutcome::Paused;
+            let ack = V2xxMotionAck6::decode(&ack_raw)?;
+            outcome = if ack.inputs_low & input_bits::IN4_STOP != 0 {
+                StreamOutcome::In4Fault
+            } else if stop {
+                StreamOutcome::Aborted
+            } else {
+                StreamOutcome::Paused {
+                    consumed_bytes,
+                    expected,
+                }
+            };
             break;
         }
 
+        continuation = trailing_opcode_bytes(verify_motion_block(block)?, continuation);
         link.bulk_write(block)?;
         let ack_raw = link.bulk_read_exact(6, IO_TIMEOUT)?;
         let ack = V2xxMotionAck6::decode(&ack_raw)?;
@@ -1208,7 +1429,7 @@ fn stream_blocks_interruptible(
         if in4 {
             controls.stop_flag.store(true, Ordering::SeqCst);
             if idx + 1 < total {
-                let end_blk = build_immediate_end_block()?;
+                let end_blk = interrupt_end_block(&blocks[idx + 1], continuation)?;
                 let _ = link.bulk_write(&end_blk);
                 let _ = link.bulk_read_exact(6, IO_TIMEOUT);
             }
@@ -1237,6 +1458,10 @@ fn stream_blocks_interruptible(
             "alerte sécurité LEVEL 6 : OUT=0x{:02X} non nul pendant l'exécution",
             st_complete.outputs_low
         )));
+    }
+    if st_complete.in4_stop_triggered() || telemetry.lock().is_ok_and(|tel| tel.in4_stop) {
+        controls.stop_flag.store(true, Ordering::SeqCst);
+        return Ok(StreamOutcome::In4Fault);
     }
     if let Ok(mut guard) = telemetry.lock() {
         guard.blocks_confirmed_total = guard.blocks_confirmed_total.saturating_add(1);
@@ -1544,6 +1769,135 @@ pub(crate) fn execute_dry_run_job(
             .clamp(25, 150);
 
         let step = &job.steps[step_idx];
+        if live_job_uses_unified_planner(job) {
+            let n = cutting_run_len(&job.steps[step_idx..]);
+            if n > 0 {
+                let cur = telemetry
+                    .lock()
+                    .map_err(|_| {
+                        ProtocolError::PreFlightSafetyBlocked("télémétrie indisponible".into())
+                    })?
+                    .axis_steps;
+                let run_steps = &job.steps[step_idx..step_idx + n];
+                let plan_at = |pct| {
+                    plan_motion_steps(
+                        steps_to_mm(cur),
+                        run_steps,
+                        pct,
+                        &job.axis_dynamics,
+                        &job.contour_config,
+                    )
+                };
+                let mut pct = override_pct;
+                let mut planned = plan_at(pct);
+                let mut next_segment = 0;
+                let mut start = cur;
+                let mut from_hold = false;
+                set_active_op(
+                    telemetry,
+                    Some(&format!(
+                        "Contour {} (avance {}%)",
+                        job.contour_config.mode.journal_tag(),
+                        override_pct
+                    )),
+                );
+                loop {
+                    let remaining = &planned.segments[next_segment..];
+                    let encoded =
+                        encode_cut_segments(start, remaining, &job.axis_dynamics, from_hold)?;
+                    let cumulative = compute_cumulative_block_steps(start, &encoded.blocks);
+                    let block_events = encoded.block_events(remaining);
+                    match stream_blocks_interruptible(
+                        link,
+                        start,
+                        &encoded.blocks,
+                        &cumulative,
+                        Some(&block_events),
+                        job_start,
+                        paused_total_s,
+                        controls,
+                        telemetry,
+                    )? {
+                        StreamOutcome::Finished => {
+                            if let Some(end) = cumulative.last() {
+                                check_contour_position(telemetry, *end)?;
+                            }
+                            break;
+                        }
+                        StreamOutcome::Aborted => {
+                            return clean_abort_disarm(link, job, false, controls, telemetry)
+                        }
+                        StreamOutcome::In4Fault => {
+                            return clean_abort_disarm(link, job, true, controls, telemetry)
+                        }
+                        StreamOutcome::Paused {
+                            consumed_bytes,
+                            expected,
+                        } => {
+                            let hold = Instant::now();
+                            check_contour_position(telemetry, expected)?;
+                            match wait_while_paused(link, job, expected, None, controls, telemetry)?
+                            {
+                                PauseWaitOutcome::Aborted => {
+                                    return clean_abort_disarm(
+                                        link, job, false, controls, telemetry,
+                                    )
+                                }
+                                PauseWaitOutcome::In4Fault => {
+                                    return clean_abort_disarm(link, job, true, controls, telemetry)
+                                }
+                                PauseWaitOutcome::Resumed => {}
+                            }
+                            check_contour_position(telemetry, expected)?;
+                            next_segment += encoded.next_segment(consumed_bytes);
+                            let requested = controls
+                                .feed_override_pct
+                                .load(Ordering::Relaxed)
+                                .clamp(25, 150);
+                            if requested != pct {
+                                // Feed affects timing only. Keep the original geometry and ordinal cursor.
+                                let updated = plan_at(requested);
+                                if updated.segments.len() != planned.segments.len()
+                                    || updated.segments.iter().zip(&planned.segments).any(
+                                        |(a, b)| {
+                                            a.end_mm != b.end_mm || a.event_index != b.event_index
+                                        },
+                                    )
+                                {
+                                    return Err(ProtocolError::PreFlightSafetyBlocked(
+                                        "trajectoire modifiée pendant la pause".into(),
+                                    ));
+                                }
+                                planned = updated;
+                                pct = requested;
+                            }
+                            start = expected;
+                            from_hold = true;
+                            paused_total_s += hold.elapsed().as_secs_f64();
+                        }
+                    }
+                }
+                let confirmed = match run_steps[n - 1] {
+                    LiveDryRunStep::Linear { event_index, .. }
+                    | LiveDryRunStep::Arc { event_index, .. } => event_index + 1,
+                    _ => unreachable!("cutting run"),
+                };
+                if let Ok(mut guard) = telemetry.lock() {
+                    guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
+                    guard.job_projected_events = guard.job_projected_events.max(confirmed);
+                }
+                emit_job_event(
+                    controls,
+                    LiveJobEvent::EventConfirmed {
+                        run_id: job.run_id,
+                        completed_count: confirmed,
+                    },
+                );
+                step_idx += n;
+                continue;
+            }
+        }
+
         match step {
             LiveDryRunStep::InhibitedOutput {
                 event_index, label, ..
@@ -1726,7 +2080,7 @@ pub(crate) fn execute_dry_run_job(
                             );
                             step_idx += 1;
                         }
-                        StreamOutcome::Paused => {
+                        StreamOutcome::Paused { .. } => {
                             let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
                             let p0 = Instant::now();
                             let pause_res =
@@ -1756,50 +2110,14 @@ pub(crate) fn execute_dry_run_job(
                 } else {
                     // Look-ahead continuous chaining across smooth cutting linear segments
                     // (e.g. 60+ chord circles in VCarve/PartWorks `.sbp` files like `trophee.sbp`).
-                    let mut chain = Vec::new();
-                    let mut chain_end = step_idx;
-                    let mut prev_pos = cur;
-                    let mut prev_delta: Option<[i32; 3]> = None;
-
-                    while chain_end < job.steps.len() {
-                        let LiveDryRunStep::Linear {
-                            event_index: ev_i,
-                            target_steps: tgt,
-                            feed_mm_s: spd,
-                            is_rapid: false,
-                            ..
-                        } = &job.steps[chain_end]
-                        else {
-                            break;
-                        };
-                        let d = [
-                            tgt[0] - prev_pos[0],
-                            tgt[1] - prev_pos[1],
-                            tgt[2] - prev_pos[2],
-                        ];
-                        if let Some(pd) = prev_delta {
-                            if d != [0, 0, 0] && !segments_are_smoothly_chainable(pd, d) {
-                                break;
-                            }
-                        }
-                        if d != [0, 0, 0] {
-                            prev_delta = Some(d);
-                        }
-                        let seg_is_z = d[0] == 0 && d[1] == 0 && d[2] != 0;
-                        let axis_cap = if seg_is_z {
-                            job.max_z_mm_s
-                        } else {
-                            job.max_xy_mm_s
-                        };
-                        chain.push(PolylineSegment {
-                            event_index: *ev_i,
-                            target_steps: *tgt,
-                            feed_mm_s: effective_live_feed_mm_s(*spd, override_pct, axis_cap),
-                        });
-                        prev_pos = *tgt;
-                        chain_end += 1;
-                    }
-
+                    let chain = historical_chain(
+                        cur,
+                        &job.steps[step_idx..],
+                        override_pct,
+                        job.max_xy_mm_s.min(job.axis_dynamics.max_speed_mm_s[0]),
+                        job.max_z_mm_s.min(job.axis_dynamics.max_speed_mm_s[2]),
+                    );
+                    let chain_end = step_idx + chain.len();
                     if chain.is_empty() {
                         step_idx += 1;
                         continue;
@@ -1867,7 +2185,7 @@ pub(crate) fn execute_dry_run_job(
                             );
                             step_idx = chain_end;
                         }
-                        StreamOutcome::Paused => {
+                        StreamOutcome::Paused { .. } => {
                             let paused_at = telemetry.lock().map_or(cur, |g| g.axis_steps);
                             let resume_offset = find_nearest_segment_index(cur, &chain, paused_at);
                             let p0 = Instant::now();
@@ -1920,7 +2238,11 @@ pub(crate) fn execute_dry_run_job(
                         .feed_override_pct
                         .load(Ordering::Relaxed)
                         .clamp(25, 150);
-                    let eff_speed = effective_live_feed_mm_s(*feed_mm_s, ov_now, job.max_xy_mm_s);
+                    let eff_speed = effective_live_feed_mm_s(
+                        *feed_mm_s,
+                        ov_now,
+                        job.max_xy_mm_s.min(job.axis_dynamics.max_speed_mm_s[0]),
+                    );
                     set_active_op(
                         telemetry,
                         Some(&format!(
@@ -1971,7 +2293,7 @@ pub(crate) fn execute_dry_run_job(
                             step_idx += 1;
                             break;
                         }
-                        StreamOutcome::Paused => {
+                        StreamOutcome::Paused { .. } => {
                             let paused_at = telemetry.lock().map_or(arc_start, |g| g.axis_steps);
                             let p0 = Instant::now();
                             let pause_res =
@@ -2042,4 +2364,114 @@ pub(crate) fn execute_dry_run_job(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod contour_hold_tests {
+    use super::*;
+    use crate::motion_planner::ContourMode;
+
+    #[test]
+    fn only_a_confirmed_hold_can_signal_resume() {
+        let signal = AtomicBool::new(false);
+        for phase in [
+            LiveJobPhase::Running,
+            LiveJobPhase::Idle,
+            LiveJobPhase::Completed,
+            LiveJobPhase::Aborted,
+            LiveJobPhase::Faulted,
+        ] {
+            assert!(phase.request_resume(&signal).is_err());
+            assert!(!signal.load(Ordering::SeqCst));
+        }
+        LiveJobPhase::Paused.request_resume(&signal).unwrap();
+        assert!(signal.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interruption_completes_each_kind_of_split_instruction_before_end() {
+        let cap = V2XX_CUT_BLOCK_LEN - 1;
+        for opcode in [
+            &[0x40, 7, 0, 0, 0, 0, 0xfa, 0x78][..],
+            &[0x63, 0x78],
+            &[0x03, 0x78],
+            &[0x74, 0],
+        ] {
+            for split in 1..opcode.len() {
+                let mut raw = vec![0x02; cap - split];
+                raw.extend_from_slice(opcode);
+                let mut reference = raw.clone();
+                reference.push(0x78);
+                raw.extend_from_slice(&[0x04, 0x78]);
+                let blocks = pack_stream_192(&raw).unwrap();
+                let first = verify_motion_block(&blocks[0]).unwrap();
+                let tail = trailing_opcode_bytes(first, 0);
+                assert_eq!(tail, opcode.len() - split);
+                let stop = interrupt_end_block(&blocks[1], tail).unwrap();
+                let interrupted = [first, verify_motion_block(&stop).unwrap()].concat();
+                assert_eq!(
+                    decode_step_stream(&interrupted).unwrap(),
+                    decode_step_stream(&reference).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_holds_inside_coincident_circles_resume_only_unfinished_chords() {
+        let start = [0; 3];
+        let circles = [0, 1].map(|event_index| LiveDryRunStep::Arc {
+            event_index,
+            source_line: event_index + 1,
+            target_machine_mm: steps_to_mm(start),
+            center_offset_xy_mm: (4.0, 0.0),
+            clockwise: true,
+            feed_mm_s: 25.0,
+        });
+        let dynamics = AxisDynamics::default();
+        let config = ContourConfig {
+            mode: ContourMode::Blended {
+                max_deviation_mm: 0.05,
+            },
+            ..ContourConfig::default()
+        };
+        let plan = plan_motion_steps(steps_to_mm(start), &circles, 100, &dynamics, &config);
+        let mut segments = plan.segments.as_slice();
+        let mut position = start;
+        let mut consumed_events = 0;
+        let mut original_events = 0;
+        for hold in 0..2 {
+            let encoded = encode_cut_segments(position, segments, &dynamics, hold != 0).unwrap();
+            let block_events = encoded.block_events(segments);
+            if hold == 0 {
+                original_events = reconstruct_trajectory_from_blocks(start, &encoded.blocks)
+                    .unwrap()
+                    .total_step_events;
+            }
+            let submitted = if hold == 0 {
+                block_events.iter().position(|ev| *ev == 1).unwrap() + 2
+            } else {
+                encoded.blocks.len() / 2
+            };
+            let mut continuation = 0;
+            let mut prefix = encoded.blocks[..submitted].to_vec();
+            for block in &prefix {
+                continuation =
+                    trailing_opcode_bytes(verify_motion_block(block).unwrap(), continuation);
+            }
+            prefix.push(interrupt_end_block(&encoded.blocks[submitted], continuation).unwrap());
+            let actual = reconstruct_trajectory_from_blocks(position, &prefix).unwrap();
+            let expected = compute_cumulative_block_steps(position, &encoded.blocks)[submitted - 1];
+            assert_eq!(actual.samples.last().unwrap().steps, expected);
+            consumed_events += actual.total_step_events;
+            position = expected;
+            segments = &segments
+                [encoded.next_segment(submitted * (V2XX_CUT_BLOCK_LEN - 1) + continuation)..];
+            assert_eq!(segments.first().unwrap().event_index, 1);
+        }
+        let suffix = encode_cut_segments(position, segments, &dynamics, true).unwrap();
+        let actual = reconstruct_trajectory_from_blocks(position, &suffix.blocks).unwrap();
+        assert_eq!(actual.samples.last().unwrap().steps, start);
+        assert_eq!(consumed_events + actual.total_step_events, original_events);
+    }
 }

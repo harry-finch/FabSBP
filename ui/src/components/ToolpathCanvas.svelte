@@ -6,14 +6,15 @@
   import { Activity, AlertTriangle } from '@lucide/svelte';
   import { mock, TABLE_X_MM, TABLE_Y_MM } from '../lib/mockMachine.svelte';
   import type { PreviewSegmentDto } from '../lib/daemonClient.svelte';
+  import { chipLoad as chipLoadPerTooth, segmentRpm } from '../lib/chipLoad';
   import { t } from '../lib/i18n.svelte';
 
   let viewMode = $state<'2d' | '3d'>('2d');
   let showFeedMap = $state(false);
   let selectedSegIndex = $state<number | null>(null);
-  let flutesInput = $state<number>(2);
-  let customRpmInput = $state<string>('');
-  let blendTolInput = $state<number>(0.05);
+  let flutesInput = $state<number | null>(2);
+  let customRpmInput = $state<number | null>(null);
+  let blendTolInput = $state<number | null>(0.05);
 
   // Plateau X=600 × Y=1200 mm mappé proprement dans un viewBox portrait 440×680.
   const X0 = 60;
@@ -152,27 +153,10 @@
     return notableSegments[0] ?? { idx: 0, seg: preview.segments[0] };
   });
 
-  const effectiveRpm = $derived.by<{ value: number | null; source: string }>(() => {
-    const manual = Number(customRpmInput.trim());
-    if (customRpmInput.trim() !== '' && Number.isFinite(manual) && manual > 0) {
-      return { value: manual, source: t('feedMap.rpmSourceOperator') };
-    }
-    if (preview?.spindle_rpm_programmed && preview.spindle_rpm_programmed > 0) {
-      return { value: preview.spindle_rpm_programmed, source: t('feedMap.rpmSourceProgrammed') };
-    }
-    return { value: null, source: t('feedMap.rpmSourceUnavailable') };
-  });
-
-  function computeChipLoad(seg: PreviewSegmentDto): number | null {
-    if (seg.kind !== 'cut' || !seg.planned_feed_mm_min || seg.planned_feed_mm_min <= 0) return null;
-    const rpm = effectiveRpm.value;
-    if (!rpm || !Number.isFinite(rpm) || rpm <= 0) return null;
-    if (!Number.isFinite(flutesInput) || flutesInput <= 0) return null;
-    return seg.planned_feed_mm_min / (rpm * flutesInput);
-  }
+  const effectiveRpm = $derived(segmentRpm(customRpmInput, activeInspected?.seg.programmed_rpm));
 
   function applyContourMode(mode: 'legacy' | 'exact_stop' | 'blended') {
-    const tol = mode === 'blended' ? blendTolInput : undefined;
+    const tol = mode === 'blended' ? (blendTolInput ?? 0.05) : undefined;
     void mock.setContourConfig(mode, tol, preview?.arc_chord_tolerance_mm ?? 0.02);
   }
 </script>
@@ -380,7 +364,7 @@
 
   {#if showFeedMap && preview}
     {@const curSeg = activeInspected?.seg ?? null}
-    {@const chipLoad = curSeg ? computeChipLoad(curSeg) : null}
+    {@const chipLoad = curSeg?.kind === 'cut' ? chipLoadPerTooth(curSeg.planned_feed_mm_min, effectiveRpm.value, flutesInput) : null}
     <div class="feed-inspector">
       <div class="fi-top">
         <div class="fi-meta">
@@ -441,11 +425,11 @@
                 min="0"
                 max="30000"
                 step="500"
-                placeholder={preview.spindle_rpm_programmed ? String(preview.spindle_rpm_programmed) : 'tr/min'}
+                placeholder={String(activeInspected?.seg.programmed_rpm ?? 'tr/min')}
                 bind:value={customRpmInput}
               />
             </label>
-            <span class="rpm-src">{effectiveRpm.source}</span>
+            <span class="rpm-src">{t(effectiveRpm.source)}</span>
           </div>
         </div>
       </div>

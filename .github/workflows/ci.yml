@@ -48,6 +48,9 @@ jobs:
       - name: Svelte type & accessibility check
         working-directory: ui
         run: npm run check
+      - name: Test cockpit interactions offline
+        working-directory: ui
+        run: npm test
       - name: Build Svelte bundle
         working-directory: ui
         run: npm run build

@@ -92,6 +92,17 @@ pub fn verify_job_identity(
             ));
         }
     }
+    // Before configurable contours, live jobs used the historical mode and default 0.02 mm setting.
+    if journal_id.contour_mode.as_deref().unwrap_or("legacy")
+        != current_id.contour_mode.as_deref().unwrap_or("legacy")
+        || journal_id.contour_tolerance_um != current_id.contour_tolerance_um
+        || journal_id.arc_chord_tolerance_um.unwrap_or(20)
+            != current_id.arc_chord_tolerance_um.unwrap_or(20)
+    {
+        return Err(JournalError::IdentityMismatch(
+            "mode ou tolérance de contour modifié".to_owned(),
+        ));
+    }
     Ok(())
 }
 

@@ -9,6 +9,7 @@
   import Section from './components/Section.svelte';
   import Alerts from './components/Alerts.svelte';
   import Dialog from './components/Dialog.svelte';
+  import MotionConfirmation from './components/MotionConfirmation.svelte';
   import SafetyCluster from './components/SafetyCluster.svelte';
   import CoordinatesReadout from './components/CoordinatesReadout.svelte';
   import TrustStrip from './components/TrustStrip.svelte';
@@ -48,8 +49,8 @@
 
   const readinessState = $derived.by<'ready' | 'warning' | 'failed' | 'loading'>(() => {
     if (mock.hasActiveAlarm) return 'failed';
-    if (mock.situation === 'running') return 'ready';
     if (mock.pauseStatus === 'requested' || mock.situation === 'paused') return 'warning';
+    if (mock.situation === 'running') return 'ready';
     if (mock.canStart && mock.situation === 'ready') return 'ready';
     if (mock.loadedJob !== null) return 'warning';
     return 'loading';
@@ -57,8 +58,8 @@
 
   const readinessLabel = $derived.by(() => {
     if (mock.hasActiveAlarm) return t('status.alarm');
-    if (mock.situation === 'running') return t('status.running');
     if (mock.pauseStatus === 'requested') return t('status.pauseRequested');
+    if (mock.situation === 'running') return t('status.running');
     if (mock.situation === 'paused') return t('status.paused');
     if (mock.canStart && mock.situation === 'ready') return t('status.readyToStart');
     if (mock.loadedJob !== null) return t('status.startBlocked');
@@ -107,7 +108,7 @@
   function onKeydown(e: KeyboardEvent) {
     const el = e.target as HTMLElement | null;
     if (
-      ui.help ||
+      mock.confirmation || ui.help ||
       openDiagram !== null ||
       (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable))
     ) {
@@ -439,6 +440,10 @@
   </StatusBar>
 </div>
 
+{#if mock.confirmation}
+  <MotionConfirmation prompt={mock.confirmation} />
+{/if}
+
 {#if openDiagram !== null}
   <Dialog title={t('diagrams.title')} onclose={() => (openDiagram = null)}>
     <div class="diag-tabs" role="tablist" aria-label={t('diagrams.title')}>
@@ -456,7 +461,7 @@
     </div>
     <TechnicalDiagram
       kind={openDiagram}
-      activeZSurface={mock.establishedZSurface}
+      activeZSurface={mock.selectedZSurface}
       declaredZSurface={mock.loadedJob?.declaredZSurface ?? 'spoilboard'}
     />
   </Dialog>

@@ -258,11 +258,22 @@ impl SimSession {
                 )));
             }
         };
-        self.contour_config.mode = parsed_mode;
+        let mut config = self.contour_config;
+        config.mode = parsed_mode;
         if let Some(arc_tol) = arc_chord_tolerance_mm {
-            self.contour_config.arc_chord_tolerance_mm = arc_tol;
+            config.arc_chord_tolerance_mm = arc_tol;
         }
+        let next_journal = allocate_unique_journal_path(&self.journals_dir, "sim-job");
+        if self
+            .engine
+            .set_contour_config(config, &next_journal)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?
+        {
+            self.journal_path = next_journal;
+        }
+        self.contour_config = config;
         self.rebuild_preview();
+        self.refresh_preflight();
         Ok(())
     }
 
@@ -576,6 +587,18 @@ impl SimSession {
                 "séquence avant tâche incomplète : {}",
                 missing.join(" ; ")
             )));
+        }
+        if self.engine.needs_fresh_run() {
+            let plan = self
+                .engine
+                .plan()
+                .ok_or_else(|| DaemonError::Ipc("plan absent".into()))?
+                .clone();
+            let path = allocate_unique_journal_path(&self.journals_dir, "sim-job");
+            self.engine
+                .load_job(plan.source_file.clone(), plan, Some(&path))
+                .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+            self.journal_path = path;
         }
         self.engine
             .start_job(self.active_job_override.as_ref())

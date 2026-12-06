@@ -63,7 +63,7 @@
   }
 
   function onWindowKeydown(e: KeyboardEvent) {
-    if (!mock.jogContinuous || disabled || ui.help) return;
+    if (!mock.jogContinuous || disabled || ui.help || mock.confirmation) return;
     const el = e.target as HTMLElement | null;
     if (
       el &&

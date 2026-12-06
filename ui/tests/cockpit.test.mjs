@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { resolve } from 'node:path';
+import { build } from 'vite';
+
+// Compile the same client-side Svelte runes as the desktop UI, without a WebView or a daemon.
+async function loadClientModule(file, instance = '') {
+  const result = await build({
+    logLevel: 'error',
+    build: { write: false, lib: { entry: resolve(file), formats: ['es'] } },
+  });
+  const bundle = (Array.isArray(result) ? result[0] : result).output.find(chunk => chunk.isEntry);
+  return import('data:text/javascript;base64,' + Buffer.from(bundle.code).toString('base64') + '#' + instance);
+}
+
+const { mock } = await loadClientModule('src/lib/mockMachine.svelte.ts');
+const { segmentRpm, chipLoad } = await loadClientModule('src/lib/chipLoad.ts');
+
+test('Resume stays unavailable until the simulated hold is confirmed', async () => {
+  mock.selectScenario('running');
+  try {
+    mock.requestPause();
+    assert.equal(mock.pauseStatus, 'requested');
+    assert.equal(mock.canStart, false);
+    assert.ok(mock.blockingIssues.some(issue => issue.id === 'pause_requested_pending'));
+    mock.requestStartOrResume();
+    assert.equal(mock.executionLifecycle, 'PauseRequested');
+    await wait(400);
+    assert.equal(mock.pauseStatus, 'confirmed');
+    assert.equal(mock.canStart, true);
+    mock.requestStartOrResume();
+    assert.equal(mock.executionLifecycle, 'Running');
+  } finally {
+    mock.selectScenario('empty');
+  }
+});
+
+test('Z surface guidance and Start agree in simulation and in an unlocked air run', () => {
+  mock.selectScenario('setup');
+  try {
+    mock.establishedZSurface = 'spoilboard';
+    assert.ok(mock.blockingIssues.some(issue => issue.id === 'z_surface_mismatch'));
+    assert.equal(mock.canStart, false);
+    mock.liveMode = true;
+    assert.equal(mock.canStart, false);
+    mock.liveDryRunUnlocked = true;
+    assert.deepEqual(mock.blockingIssues.map(issue => issue.id), []);
+    assert.equal(mock.canStart, true);
+    mock.zRefTrusted = false;
+    assert.equal(mock.canStart, false);
+    assert.ok(mock.blockingIssues.some(issue => issue.id === 'z_ref_missing'));
+  } finally {
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.selectScenario('empty');
+  }
+});
+
+test('An older Running snapshot cannot cancel a locally requested pause', () => {
+  mock.selectScenario('running');
+  const snapshot = {
+    live_mode: true, live_dry_run_unlocked: true, controller_state: {},
+    machine_state: { homed_axes: { X: 'Trusted', Y: 'Trusted' }, xy_work_origin_trust: 'Trusted', z_reference_trust: 'Trusted' },
+    resolved_requirements: mock.resolvedRequirements, workflow: mock.workflow,
+    execution_state: { lifecycle: 'Running' },
+  };
+  try {
+    mock.pauseRequestPending = true;
+    mock.syncFromDaemon(snapshot, null);
+    assert.equal(mock.pauseStatus, 'requested');
+    assert.equal(mock.canStart, false);
+    assert.equal(mock.canPause, false);
+    snapshot.execution_state.lifecycle = 'PauseConfirmed';
+    mock.syncFromDaemon(snapshot, null);
+    assert.equal(mock.pauseStatus, 'confirmed');
+    assert.equal(mock.canStart, true);
+  } finally {
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.selectScenario('empty');
+  }
+});
+
+test('Clearing a numeric override restores only the inspected segment RPM', () => {
+  assert.equal(segmentRpm(undefined, null).value, null);
+  assert.equal(segmentRpm(null, 6000).value, 6000);
+  assert.equal(segmentRpm(12000, 6000).value, 12000);
+  assert.equal(segmentRpm(0, 6000).value, null);
+  assert.equal(chipLoad(2400, segmentRpm(12000, null).value, 2), 0.1);
+  assert.equal(chipLoad(2400, segmentRpm(undefined, 6000).value, 2), 0.2);
+  assert.equal(chipLoad(2400, 6000, undefined), null);
+  assert.equal(chipLoad(2400, 6000, 1.5), null);
+});
+
+test('Starting a file requires fresh PPE and emergency-stop checks; cancel and double clicks send no extra start', async () => {
+  mock.selectScenario('setup');
+  try {
+    const cancelled = mock.requestStartOrResume();
+    assert.equal(mock.confirmation.kind, 'start');
+    assert.equal(mock.confirmation.file, mock.loadedJob.name);
+    mock.confirmation.protection = true;
+    mock.finishConfirmation(true);
+    assert.equal(mock.situation, 'ready');
+    assert.equal(mock.confirmationReady, false);
+    await mock.requestStartOrResume(); // second click while the first prompt is open
+    mock.finishConfirmation(false);
+    await cancelled;
+    assert.equal(mock.situation, 'ready');
+
+    const confirmed = mock.requestStartOrResume();
+    assert.equal(mock.confirmation.protection, false);
+    assert.equal(mock.confirmation.emergencyStop, false);
+    mock.confirmation.emergencyStop = true;
+    assert.equal(mock.confirmationReady, false);
+    mock.confirmation.protection = true;
+    assert.equal(mock.confirmationReady, true);
+    mock.finishConfirmation(true);
+    mock.finishConfirmation(true);
+    await confirmed;
+    assert.equal(mock.situation, 'running');
+    assert.equal(mock.confirmation, null);
+  } finally {
+    mock.finishConfirmation(false);
+    mock.selectScenario('empty');
+  }
+});
+
+test('Probe compares the operator’s observed surface, the selection and the job before establishing Z0', async () => {
+  mock.selectScenario('setup');
+  try {
+    for (const [needed, other] of [['stock_top', 'spoilboard'], ['spoilboard', 'stock_top']]) {
+      mock.loadedJob = { ...mock.loadedJob, declaredZSurface: needed };
+      mock.establishedZSurface = other;
+      mock.zRefTrusted = false;
+      mock.setZSurface(other);
+      const mismatch = mock.probeZPlate();
+      assert.equal(mock.confirmation.expected, needed);
+      mock.confirmation.plateAndClip = true;
+      mock.confirmation.observed = other;
+      assert.equal(mock.confirmationReady, false);
+      mock.finishConfirmation(false);
+      await mismatch;
+      mock.setZSurface(needed);
+      assert.equal(mock.establishedZSurface, other);
+      assert.equal(mock.zRefTrusted, false);
+
+      const probe = mock.probeZPlate();
+      assert.equal(mock.confirmation.observed, null);
+      mock.confirmation.observed = needed;
+      assert.equal(mock.confirmationReady, false);
+      mock.confirmation.plateAndClip = true;
+      mock.confirmation.observed = other;
+      mock.finishConfirmation(true);
+      assert.equal(mock.zRefTrusted, false);
+      assert.equal(mock.confirmationReady, false);
+      mock.confirmation.observed = needed;
+      assert.equal(mock.confirmationReady, true);
+      mock.finishConfirmation(true);
+      await probe;
+      assert.equal(mock.zRefTrusted, true);
+      assert.equal(mock.establishedZSurface, needed);
+    }
+  } finally {
+    mock.finishConfirmation(false);
+    mock.selectScenario('empty');
+  }
+});
+
+test('Changed position, file, IN4 or authority invalidates an open confirmation', async () => {
+  mock.selectScenario('setup');
+  try {
+    for (const change of ['position', 'file', 'in4', 'mode']) {
+      mock.liveMode = true;
+      mock.liveDryRunUnlocked = true;
+      mock.in4Stop = false;
+      const start = mock.requestStartOrResume();
+      mock.confirmation.protection = true;
+      mock.confirmation.emergencyStop = true;
+      if (change === 'position') mock.workX += 1;
+      if (change === 'file') mock.loadedJob = { ...mock.loadedJob, name: 'changed.sbp' };
+      if (change === 'in4') mock.in4Stop = true;
+      if (change === 'mode') mock.liveMode = false;
+      mock.finishConfirmation(true);
+      await start;
+      assert.equal(mock.situation, 'ready');
+      assert.equal(mock.confirmation, null);
+    }
+    mock.liveMode = true;
+    mock.in1ZPlateHigh = false;
+    await mock.probeZPlate();
+    assert.equal(mock.confirmation, null);
+  } finally {
+    mock.finishConfirmation(false);
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.in4Stop = false;
+    mock.in1ZPlateHigh = true;
+    mock.selectScenario('empty');
+  }
+});
+
+test('Stop cancels an open dry-run prompt; guided recovery cannot probe after cancellation', async () => {
+  mock.selectScenario('setup');
+  try {
+    mock.liveMode = true;
+    mock.liveDryRunUnlocked = true;
+    const start = mock.requestStartOrResume();
+    assert.equal(mock.confirmation.kind, 'start');
+    mock.requestStop();
+    await start;
+    assert.equal(mock.confirmation, null);
+    assert.equal(mock.situation, 'ready');
+
+    const stopped = mock.requestStartOrResume();
+    mock.confirmation.protection = true;
+    mock.confirmation.emergencyStop = true;
+    mock.finishConfirmation(true);
+    mock.requestStop();
+    await stopped;
+    assert.equal(mock.situation, 'ready');
+
+    mock.liveMode = false;
+    mock.selectScenario('recovery');
+    mock.recoveryChecks = { tool: true, stock: true, rehome: true, clearPath: true };
+    const recovery = mock.completeGuidedRecovery();
+    assert.equal(mock.confirmation.kind, 'probe');
+    mock.finishConfirmation(false);
+    await recovery;
+    assert.equal(mock.zRefTrusted, false);
+    assert.equal(mock.scenario, 'recovery');
+
+    const prepared = mock.completeGuidedRecovery();
+    mock.confirmation.plateAndClip = true;
+    mock.confirmation.observed = mock.confirmation.surface;
+    mock.finishConfirmation(true);
+    await wait(0);
+    assert.equal(mock.confirmation.kind, 'start');
+    assert.equal(mock.confirmationReady, false);
+    mock.finishConfirmation(false);
+    await prepared;
+    assert.equal(mock.zRefTrusted, true);
+    assert.equal(mock.scenario, 'recovery');
+  } finally {
+    mock.finishConfirmation(false);
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.selectScenario('empty');
+  }
+});
+
+test('Desktop command transport receives a single probe or start only after explicit consent', async () => {
+  const preview = {
+    source_file: 'atelier.sbp', bounds_min_mm: [0, 0, 0], bounds_max_mm: [10, 10, 10],
+    total_events: 8, planned_duration_s: 30, declared_z_surface: null,
+  };
+  const snapshot = {
+    daemon_pid: 123, has_job_preview: true, preview_revision: 1, live_mode: true,
+    live_dry_run_unlocked: true, live_moving: false, controller_state: { reported_inputs: { 1: true } },
+    machine_state: { homed_axes: { X: 'Trusted', Y: 'Trusted' }, xy_work_origin_trust: 'Trusted', z_reference_trust: 'Trusted' },
+    resolved_requirements: { ...mock.resolvedRequirements, required_z_surface: 'stock_top' },
+    workflow: mock.workflow, execution_state: { lifecycle: 'Idle' },
+  };
+  const commands = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, { payload }) => {
+    assert.equal(method, 'daemon_request');
+    if (payload.kind === 'load_sbp_file') return { kind: 'job_loaded', data: { snapshot, preview } };
+    commands.push(payload);
+    return { kind: 'snapshot', data: snapshot };
+  } } };
+  try {
+    const { mock: desktop } = await loadClientModule('src/lib/mockMachine.svelte.ts', 'mocked-desktop');
+    await desktop.loadDiskSbpFile('atelier.sbp');
+    desktop.syncFromDaemon(snapshot, preview);
+    desktop.setZSurface('spoilboard');
+    const probe = desktop.probeZPlate();
+    assert.equal(desktop.confirmation.expected, 'stock_top'); // profile fallback
+    desktop.confirmation.plateAndClip = true;
+    desktop.confirmation.observed = 'stock_top';
+    assert.equal(desktop.confirmationReady, false);
+    desktop.confirmation.observed = 'spoilboard';
+    assert.equal(desktop.confirmationReady, true); // explicit surface for a dry run
+    assert.deepEqual(commands, []);
+    desktop.finishConfirmation(true);
+    await probe;
+    assert.deepEqual(commands, [{ kind: 'sim_set_z_reference', surface: 'spoilboard', method: 'motorized_z_plate' }]);
+
+    const cancelled = desktop.requestStartOrResume();
+    desktop.finishConfirmation(false);
+    await cancelled;
+    const start = desktop.requestStartOrResume();
+    desktop.confirmation.protection = true;
+    desktop.confirmation.emergencyStop = true;
+    assert.equal(commands.length, 1);
+    desktop.finishConfirmation(true);
+    await start;
+    assert.deepEqual(commands.slice(1), [{ kind: 'sim_start_job' }]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test('Scenario change and explicit Z0 clear a pending Z surface selection', () => {
+  mock.selectScenario('setup');
+  try {
+    const initial = mock.establishedZSurface;
+    const other = initial === 'stock_top' ? 'spoilboard' : 'stock_top';
+    mock.setZSurface(other);
+    assert.equal(mock.selectedZSurface, other);
+    assert.equal(mock.establishedZSurface, initial);
+
+    mock.selectScenario('setup');
+    assert.equal(mock.selectedZSurface, mock.establishedZSurface);
+
+    mock.setZSurface(other);
+    mock.setManualZero('z');
+    assert.equal(mock.establishedZSurface, other);
+    assert.equal(mock.selectedZSurface, other);
+    mock.establishedZSurface = initial;
+    assert.equal(mock.selectedZSurface, initial);
+  } finally {
+    mock.selectScenario('empty');
+  }
+});

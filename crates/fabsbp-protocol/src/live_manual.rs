@@ -1015,9 +1015,18 @@ impl LiveV2xxManualSession {
         self.pause_flag.store(true, Ordering::SeqCst);
     }
 
-    /// Resumes a paused `LEVEL 6` dry-run job from its exact interrupted coordinates (`±0 pas`).
-    pub fn resume_job(&self) {
-        self.resume_flag.store(true, Ordering::SeqCst);
+    #[must_use]
+    pub fn pause_pending(&self) -> bool {
+        self.pause_flag.load(Ordering::SeqCst)
+    }
+
+    /// Accept Resume only while the worker reports a confirmed hold.
+    pub fn resume_job(&self) -> Result<(), ProtocolError> {
+        let tel = self
+            .telemetry
+            .lock()
+            .map_err(|_| ProtocolError::PreFlightSafetyBlocked("télémétrie indisponible".into()))?;
+        tel.job_phase.request_resume(&self.resume_flag)
     }
 
     /// Updates live feed override percentage (`25..=150 %`, cutting segments only, lock-free).
@@ -1211,6 +1220,28 @@ pub(crate) fn push_interpolated_segment_steps(
     }
 }
 
+pub(crate) fn linear_ramp(
+    delta_steps: [i32; 3],
+    cruise_speed_mm_s: f64,
+) -> crate::live_dry_run::MotionRamp {
+    let z_only = delta_steps[0] == 0 && delta_steps[1] == 0;
+    let max_speed = if z_only {
+        MANUAL_MAX_SPEED_Z_MM_S
+    } else {
+        MANUAL_MAX_SPEED_XY_MM_S
+    };
+    let v_cruise = cruise_speed_mm_s.clamp(3.5, max_speed);
+    let v_start = MANUAL_START_SPEED_MM_S.min(v_cruise);
+
+    crate::live_dry_run::MotionRamp {
+        delta: delta_steps,
+        entry: v_start,
+        cruise: v_cruise,
+        exit: v_start,
+        accel: MANUAL_ACCEL_MM_S2,
+    }
+}
+
 /// Encodes a single bounded linear move with smooth trapezoidal acceleration & deceleration
 /// ramps into `192 B` V2xx motion blocks (`±0` steps verified before returning).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1226,15 +1257,7 @@ pub fn encode_ramped_linear_steps(
         return Ok(Vec::new());
     }
 
-    let z_only = abs_x == 0 && abs_y == 0;
-    let max_speed = if z_only {
-        MANUAL_MAX_SPEED_Z_MM_S
-    } else {
-        MANUAL_MAX_SPEED_XY_MM_S
-    };
-    let v_cruise = cruise_speed_mm_s.clamp(3.5, max_speed);
-    let v_start = MANUAL_START_SPEED_MM_S.min(v_cruise);
-
+    let ramp = linear_ramp(delta_steps, cruise_speed_mm_s);
     let mut raw_stream = Vec::with_capacity((major as usize) * 2 + 128);
     raw_stream.extend_from_slice(&[0x74, 0x00]);
     let mut has_header = false;
@@ -1243,10 +1266,10 @@ pub fn encode_ramped_linear_steps(
     push_interpolated_segment_steps(
         &mut raw_stream,
         delta_steps,
-        v_start,
-        v_cruise,
-        v_start,
-        MANUAL_ACCEL_MM_S2,
+        ramp.entry,
+        ramp.cruise,
+        ramp.exit,
+        ramp.accel,
         &mut has_header,
         &mut last_dir,
         &mut last_reload,

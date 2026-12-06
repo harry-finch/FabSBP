@@ -34,6 +34,15 @@ export type TelemetryMode = 'estimated' | 'measured';
 export type ZSurface = 'stock_top' | 'spoilboard';
 export type PauseStatus = 'none' | 'requested' | 'confirmed';
 
+type SafetyChecks =
+  | { kind: 'probe'; surface: ZSurface; expected: ZSurface | null; plateAndClip: boolean; observed: ZSurface | null }
+  | { kind: 'start'; file: string; protection: boolean; emergencyStop: boolean };
+
+export type SafetyConfirmation = SafetyChecks & {
+  isCurrent: () => boolean;
+  resolve: (accepted: boolean) => void;
+};
+
 export interface BlockingIssue {
   id: string;
   priority: 'alarm' | 'blocking';
@@ -186,6 +195,9 @@ class MockMachine {
   toolFixtureConfirmed = $state(!daemon.isTauri);
   establishedZSurface = $state<ZSurface>('spoilboard');
 
+  // The selector specifies the next zero. Only an explicit zeroing operation establishes it.
+  private nextZSurface = $state<ZSurface | null>(null);
+  selectedZSurface = $derived(this.nextZSurface ?? this.establishedZSurface);
   // Sorties accessoires (aspiration manuelle sur sortie libre OUT5..OUT12).
   dustOutputPin = $state(5);
   dustActive = $state(false);
@@ -222,11 +234,6 @@ class MockMachine {
       this.recoveryChecks.clearPath,
   );
 
-  // Vérification de cohérence Z0 établi vs Z déclaré par le fichier .sbp.
-  zSurfaceMismatch = $derived(
-    this.loadedJob !== null && this.zRefTrusted && this.establishedZSurface !== this.loadedJob.declaredZSurface,
-  );
-
   // État liaison V2xx réelle (`M12.1` / `M12.2` / `M13`).
   liveMode = $state(false);
   liveDryRunUnlocked = $state(false);
@@ -241,6 +248,15 @@ class MockMachine {
   in2XProx = $state(false);
   in3YProx = $state(false);
   in4Stop = $state(false);
+
+  // Vérification de cohérence Z0 établi vs Z déclaré par le fichier .sbp.
+  // En LEVEL 6 (exécution à vide sans fraise, Z0 haut en l'air), la surface matière n'est pas bloquante.
+  zSurfaceMismatch = $derived(
+    !(this.liveMode && this.liveDryRunUnlocked) &&
+      this.loadedJob !== null &&
+      this.zRefTrusted &&
+      this.establishedZSurface !== this.loadedJob.declaredZSurface,
+  );
 
   // Vérification de débordement plateau 600 × 1200 mm selon l'origine travail active.
   envelopeOutOfBounds = $derived.by(() => {
@@ -274,8 +290,7 @@ class MockMachine {
       this.situation === 'paused' &&
       (this.executionLifecycle === 'PauseConfirmed' ||
         this.executionLifecycle === 'ManualIntervention' ||
-        this.executionLifecycle === 'ResumePreparation' ||
-        !daemon.isTauri)
+        this.executionLifecycle === 'ResumePreparation')
     ) {
       return 'confirmed';
     }
@@ -389,6 +404,18 @@ class MockMachine {
         fullExplanation: t('blockers.noFileExplain'),
         actionLabel: t('blockers.noFileAction'),
         target: 'load_file',
+      });
+    }
+
+    if (this.pauseStatus === 'requested') {
+      issues.push({
+        id: 'pause_requested_pending',
+        priority: 'blocking',
+        shortLabel: t('blockers.pausePendingShort'),
+        title: t('blockers.pausePendingTitle'),
+        fullExplanation: t('blockers.pausePendingExplain'),
+        actionLabel: t('blockers.pausePendingAction'),
+        target: 'none',
       });
     }
 
@@ -660,36 +687,88 @@ class MockMachine {
   private jogStartSeq = 0;
 
   canStart = $derived.by(() => {
-    if (this.liveMode) {
-      return (
-        this.liveDryRunUnlocked &&
-        this.loadedJob !== null &&
-        (this.situation === 'ready' || this.situation === 'paused') &&
-        this.xOriginTrusted &&
-        this.yOriginTrusted &&
-        this.zRefTrusted &&
-        !this.envelopeOutOfBounds &&
-        !this.joggedDuringPause
-      );
-    }
-    return (
-      this.loadedJob !== null &&
-      (this.situation === 'ready' || this.situation === 'paused') &&
-      this.xyHomed &&
-      this.xOriginTrusted &&
-      this.yOriginTrusted &&
-      this.zRefTrusted &&
-      !this.zSurfaceMismatch &&
-      !this.envelopeOutOfBounds &&
-      this.preflightBlockers.length === 0 &&
-      (!daemon.isTauri || this.workflow.pre_job_ready) &&
-      !this.joggedDuringPause &&
-      (this.scenario !== 'recovery' || this.recoveryReady)
-    );
+    // Reprendre est strictement réservé à une pause confirmée (jamais pendant `PauseRequested`).
+    const stateAllowsStartOrResume =
+      this.situation === 'ready' ||
+      (this.situation === 'paused' && this.pauseStatus === 'confirmed');
+    if (!stateAllowsStartOrResume || !this.motionAvailable) return false;
+    if (daemon.isTauri && this.situation === 'ready' && !daemon.snapshot?.has_job_preview) return false;
+    if (this.blockingIssues.length > 0) return false;
+    if (!this.liveMode && daemon.isTauri && !this.workflow.pre_job_ready) return false;
+    return true;
   });
 
-  canPause = $derived(this.situation === 'running');
+  canPause = $derived(this.situation === 'running' && this.pauseStatus !== 'requested');
   canStop = $derived(this.liveMode || this.situation === 'running' || this.situation === 'paused');
+
+  confirmation = $state<SafetyConfirmation | null>(null);
+  private stopGeneration = 0;
+  private motionAvailable = $derived(
+    (!daemon.isTauri || daemon.linkState === 'connected') &&
+    !this.liveMoving && !this.jogActiveAxis && !(this.liveMode && this.in4Stop),
+  );
+  canProbeZ = $derived(this.motionAvailable && this.situation !== 'running' &&
+    this.situation !== 'alarm' && (!this.liveMode || (this.in1ZPlateHigh && this.situation !== 'paused')));
+  confirmationReady = $derived.by(() => {
+    const prompt = this.confirmation;
+    if (!prompt || !prompt.isCurrent()) return false;
+    if (prompt.kind === 'start') return prompt.protection && prompt.emergencyStop;
+    return prompt.plateAndClip && prompt.observed === prompt.surface &&
+      (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
+  });
+
+  private async askForConfirmation(checks: SafetyChecks, eligible: () => boolean): Promise<boolean> {
+    if (this.confirmation || !eligible()) return false;
+    const job = this.loadedJob;
+    const preview = this.livePreview;
+    const live = this.liveMode;
+    const dryRun = this.liveDryRunUnlocked;
+    const profile = this.activeProfileId;
+    const revision = this.activeProfileRevision;
+    const pid = daemon.daemonPid;
+    const planRevision = daemon.snapshot?.preview_revision;
+    const hasPlan = daemon.snapshot?.has_job_preview;
+    const generation = this.stopGeneration;
+    const x = this.machineX;
+    const y = this.machineY;
+    const z = this.machineZ;
+    const isCurrent = () => this.loadedJob === job && this.livePreview === preview &&
+      this.liveMode === live && this.liveDryRunUnlocked === dryRun &&
+      this.activeProfileId === profile && this.activeProfileRevision === revision &&
+      daemon.daemonPid === pid && daemon.snapshot?.preview_revision === planRevision &&
+      daemon.snapshot?.has_job_preview === hasPlan &&
+      this.stopGeneration === generation && this.machineX === x && this.machineY === y &&
+      this.machineZ === z && this.motionAvailable && eligible();
+    if (!isCurrent()) return false;
+    const accepted = await new Promise<boolean>((resolve) => {
+      this.confirmation = { ...checks, isCurrent, resolve };
+    });
+    return accepted && isCurrent();
+  }
+
+  finishConfirmation(accept: boolean) {
+    const prompt = this.confirmation;
+    if (!prompt) return;
+    if (accept && !prompt.isCurrent()) accept = false;
+    if (accept && !this.confirmationReady) return;
+    this.confirmation = null;
+    prompt.resolve(accept);
+  }
+
+  private confirmProbe(surface: ZSurface, eligible: () => boolean) {
+    const hasJob = !daemon.isTauri || daemon.snapshot?.has_job_preview;
+    const expected = hasJob ? this.loadedJob?.declaredZSurface ?? null : null;
+    return this.askForConfirmation(
+      { kind: 'probe', surface, expected, plateAndClip: false, observed: null }, eligible,
+    );
+  }
+
+  private confirmStart(eligible: () => boolean) {
+    if (!this.loadedJob) return false;
+    return this.askForConfirmation(
+      { kind: 'start', file: this.loadedJob.name, protection: false, emergencyStop: false }, eligible,
+    );
+  }
 
   // Synchronise le poste de conduite depuis le snapshot autoritaire de `fabsbp-daemon` (M9.2).
   syncFromDaemon(snap: DaemonSnapshotDto, preview: JobPreviewDto | null) {
@@ -729,7 +808,7 @@ class MockMachine {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
       const sizeY = Math.max(0, Math.round(preview.bounds_max_mm[1] - preview.bounds_min_mm[1]));
       const durationStr = formatSecondsHms(preview.planned_duration_s);
-      const declaredZSurface = preview.declared_z_surface ?? 'stock_top';
+      const declaredZSurface = preview.declared_z_surface ?? this.resolvedRequirements.required_z_surface;
       const thicknessMm = preview.declared_material_thickness_mm ?? 18;
       const safeZMm = preview.declared_safe_z_mm ?? 20;
       if (
@@ -791,7 +870,6 @@ class MockMachine {
     const lc = snap.execution_state.lifecycle;
     this.executionLifecycle = lc;
     if (lc === 'Running') {
-      this.pauseRequestPending = false;
       this.situation = 'running';
       if (this.scenario !== 'profile') this.scenario = 'running';
     } else if (lc === 'PauseRequested' || lc === 'PauseConfirmed' || lc === 'ManualIntervention' || lc === 'ResumePreparation') {
@@ -1149,6 +1227,7 @@ class MockMachine {
     this.clearSimPauseTimer();
     this.pauseRequestPending = false;
     this.joggedDuringPause = false;
+    this.nextZSurface = null;
     if (next === 'empty') {
       this.loadedJob = null;
       this.situation = 'idle';
@@ -1288,15 +1367,17 @@ class MockMachine {
           .then(() => ui.toast(axis === 'x' ? t('zero.x0Toast') : t('zero.y0Toast')))
           .catch((err) => ui.toast(String(err)));
       } else {
+        const surface = this.selectedZSurface;
         void daemon
           .sendAction({
             kind: 'sim_set_z_reference',
-            surface: this.establishedZSurface,
+            surface,
             method: 'manual_shim_or_paper',
           })
           .then(() => {
+            if (this.nextZSurface === surface) this.nextZSurface = null;
             const surfaceLabel =
-              this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
+              surface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
             ui.toast(t('zero.z0ManualToast', { surface: surfaceLabel }));
           })
           .catch((err) => ui.toast(String(err)));
@@ -1315,53 +1396,40 @@ class MockMachine {
       this.yOriginTrusted = true;
       ui.toast(t('zero.y0Toast'));
     } else {
+      const surface = this.selectedZSurface;
+      this.establishedZSurface = surface;
+      this.nextZSurface = null;
       this.originOffsetZ = Math.max(0, Math.min(TABLE_Z_MM, this.machineZ));
       this.workZ = 0;
       this.zRefTrusted = true;
       const surfaceLabel =
-        this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
+        surface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
       ui.toast(t('zero.z0ManualToast', { surface: surfaceLabel }));
     }
   }
 
   setZSurface(surface: ZSurface) {
-    this.establishedZSurface = surface;
-    if (daemon.isTauri && this.zRefTrusted) {
-      void daemon
-        .sendAction({
-          kind: 'sim_set_z_reference',
-          surface,
-          method: this.liveMode ? 'manual_shim_or_paper' : 'motorized_z_plate',
-        })
-        .catch((err) => ui.toast(String(err)));
-    }
+    this.nextZSurface = surface;
   }
 
-  probeZPlate() {
-    if (this.situation === 'running') return;
+  async probeZPlate() {
+    const surface = this.selectedZSurface;
+    if (!await this.confirmProbe(surface, () => this.canProbeZ && this.selectedZSurface === surface)) return;
+    const surfaceLabel = surface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
     if (daemon.isTauri) {
-      void daemon
-        .sendAction({
-          kind: 'sim_set_z_reference',
-          surface: this.establishedZSurface,
-          method: 'motorized_z_plate',
-        })
-        .then(() => {
-          const surfaceLabel =
-            this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
-          ui.toast(
-            this.liveMode
-              ? `Double palpage Z lancé sur platine 3,2 mm (IN1) — surface ${surfaceLabel}.`
-              : t('zero.z0ProbeToast', { surface: surfaceLabel }),
-          );
-        })
-        .catch((err) => ui.toast(String(err)));
+      try {
+        await daemon.sendAction({ kind: 'sim_set_z_reference', surface, method: 'motorized_z_plate' });
+        if (this.nextZSurface === surface) this.nextZSurface = null;
+        ui.toast(t(this.liveMode ? 'confirmMotion.probeLaunched' : 'zero.z0ProbeToast', { surface: surfaceLabel }));
+      } catch (err) {
+        ui.toast(String(err));
+      }
       return;
     }
+    this.establishedZSurface = surface;
+    this.nextZSurface = null;
     this.zRefTrusted = true;
     this.workZ = 25.0;
-    const surfaceLabel =
-      this.establishedZSurface === 'spoilboard' ? t('zero.surfaceSpoilboard') : t('zero.surfaceStock');
     ui.toast(t('zero.z0ProbeToast', { surface: surfaceLabel }));
   }
 
@@ -1509,33 +1577,39 @@ class MockMachine {
     ui.toast(t('pause.reentryReadyToast'));
   }
 
-  completeGuidedRecovery() {
-    if (!this.recoveryReady) return;
+  async completeGuidedRecovery() {
+    if (!this.recoveryReady || this.liveMode) return;
+    const job = this.loadedJob;
+    const stillSimulated = () => !this.liveMode && this.loadedJob === job;
+    const surface = this.loadedJob?.declaredZSurface ?? this.resolvedRequirements.required_z_surface;
     if (daemon.isTauri) {
-      void (async () => {
+      try {
         await daemon.sendAction({ kind: 'sim_reset_fault' });
+        if (!stillSimulated()) return;
         await daemon.sendAction({ kind: 'sim_home_xy' });
-        await daemon.sendAction({
-          kind: 'sim_set_work_origin',
-          x_mm: this.originOffsetX,
-          y_mm: this.originOffsetY,
-        });
-        await daemon.sendAction({
-          kind: 'sim_set_z_reference',
-          surface: this.loadedJob?.declaredZSurface ?? 'stock_top',
-          method: 'motorized_z_plate',
-        });
+        if (!stillSimulated()) return;
+        await daemon.sendAction({ kind: 'sim_set_work_origin', x_mm: this.originOffsetX, y_mm: this.originOffsetY });
+        if (!await this.confirmProbe(surface, () => stillSimulated() && this.canProbeZ)) return;
+        await daemon.sendAction({ kind: 'sim_set_z_reference', surface, method: 'motorized_z_plate' });
+        this.nextZSurface = null;
+        if (!stillSimulated()) return;
         await daemon.sendAction({ kind: 'sim_confirm_tool_fixture' });
         this.scenario = 'setup';
         ui.toast(t('recovery.startedToast'));
-      })();
+      } catch (err) {
+        ui.toast(String(err));
+      }
       return;
     }
+    const canRecover = () => stillSimulated() && this.scenario === 'recovery' && this.recoveryReady;
+    if (!await this.confirmProbe(surface, canRecover)) return;
     this.xyHomed = true;
     this.xOriginTrusted = true;
     this.yOriginTrusted = true;
     this.zRefTrusted = true;
-    if (this.loadedJob) this.establishedZSurface = this.loadedJob.declaredZSurface;
+    this.establishedZSurface = surface;
+    this.nextZSurface = null;
+    if (!await this.confirmStart(canRecover)) return;
     this.scenario = 'running';
     this.situation = 'running';
     this.executionLifecycle = 'Running';
@@ -1544,9 +1618,11 @@ class MockMachine {
     ui.toast(t('recovery.startedToast'));
   }
 
-  requestStartOrResume() {
+  async requestStartOrResume() {
     if (!this.canStart) return;
     const wasPaused = this.situation === 'paused';
+    if (wasPaused && this.pauseStatus !== 'confirmed') return;
+    if (!wasPaused && !await this.confirmStart(() => this.situation === 'ready' && this.canStart)) return;
     if (daemon.isTauri) {
       const kind = wasPaused ? 'sim_resume_job' : 'sim_start_job';
       void daemon
@@ -1569,7 +1645,7 @@ class MockMachine {
   }
 
   requestPause() {
-    if (this.situation !== 'running') return;
+    if (this.situation !== 'running' || this.pauseRequestPending) return;
     this.pauseRequestPending = true;
     if (daemon.isTauri) {
       void daemon
@@ -1598,6 +1674,8 @@ class MockMachine {
   }
 
   requestStop() {
+    this.stopGeneration++;
+    this.finishConfirmation(false);
     if (!this.canStop) return;
     if (daemon.isTauri && this.liveMode) {
       // Cancel local jog timers/lease WITHOUT sending a redundant `stopLiveMotion` (`AUD-101`):

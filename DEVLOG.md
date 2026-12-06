@@ -613,3 +613,7 @@ Journal chronologique des étapes significatives de FabSBP (les faits vérifiés
 - Campagne de reprise réelle après incident sans coupe (`M14` / `R-018`, prochain jalon).
 - Qualification broche HSD & sorties (`M15` / `R-019`, `LEVEL 7`).
 - Contrôle final de retour nominal sous Windows SB3 en fin de séance atelier.
+
+## 2026-12-04 — Confirmations avant palpage Z et départ du programme
+
+Le sélecteur brut/martyr prépare la prochaine opération de Z0. Le palpage exige une confirmation de la cale, de la pince et de la surface observée. Le départ exige la confirmation des protections et de l’accès à l’arrêt d’urgence pour le fichier affiché. Les tests hors ligne exercent l’annulation et les commandes envoyées à une passerelle Tauri simulée. La vérification visuelle sur le poste est ouverte dans [A-032](roadmap/actions/A-032-essayer-les-confirmations-de-palpage-et-de.md).

@@ -27,6 +27,7 @@ use fabsbp_profile::{
 use fabsbp_protocol::fake::{
     FakeSpindleModbus, FakeV2xxController, InjectedFault, V2xxByteTransport,
 };
+use fabsbp_protocol::motion_planner::{validate_contour_config, ContourConfig};
 use fabsbp_protocol::spindle_modbus::{
     decode_read_rpm_response, decode_write_rpm_ack, encode_read_rpm_request,
     encode_write_rpm_request, SPINDLE_MODBUS_SLAVE,
@@ -106,6 +107,7 @@ pub struct SimulationEngine {
     pub spindle: FakeSpindleModbus,
     profile: MachineProfile,
     limits: SoftLimitsConfig,
+    contour_config: ContourConfig,
     plan: Option<ExecutionPlan>,
     timeline: Option<JobTimeline>,
     journal: Option<AppendJournal>,
@@ -141,6 +143,7 @@ impl SimulationEngine {
             spindle: FakeSpindleModbus::default(),
             profile,
             limits,
+            contour_config: ContourConfig::default(),
             plan: None,
             timeline: None,
             journal: None,
@@ -169,6 +172,46 @@ impl SimulationEngine {
         engine.refresh_setup_state(None);
         engine.sync_controller_status_from_fake();
         engine
+    }
+
+    /// Re-identifies an unstarted journal before publishing a new contour setting.
+    pub fn set_contour_config(
+        &mut self,
+        config: ContourConfig,
+        journal_path: &Path,
+    ) -> Result<bool, EngineError> {
+        if self.contour_config == config {
+            return Ok(false);
+        }
+        let mut rotated = false;
+        match self.execution_state.lifecycle {
+            ExecutionLifecycle::Loaded | ExecutionLifecycle::PreflightFailed => {
+                if let Some(mut identity) = self.identity.clone() {
+                    identity.contour_mode = Some(config.mode.journal_tag());
+                    identity.contour_tolerance_um = config.mode.tolerance_um();
+                    identity.arc_chord_tolerance_um = config.chord_tolerance_um();
+                    self.journal = Some(AppendJournal::create_exclusive(
+                        journal_path,
+                        &identity,
+                        self.clock_ms,
+                    )?);
+                    self.identity = Some(identity);
+                    rotated = true;
+                }
+            }
+            ExecutionLifecycle::Idle
+            | ExecutionLifecycle::Completed
+            | ExecutionLifecycle::Aborted
+            | ExecutionLifecycle::Faulted => {}
+            lifecycle => {
+                return Err(EngineError::InvalidTransition {
+                    lifecycle,
+                    reason: "contour verrouillé pendant l’exécution".to_owned(),
+                })
+            }
+        }
+        self.contour_config = config;
+        Ok(rotated)
     }
 
     /// Returns a reference to the active `MachineProfile`.
@@ -223,8 +266,9 @@ impl SimulationEngine {
             profile_id: self.profile.id.clone(),
             profile_revision: self.profile.revision,
             profile_sha256: Some(fabsbp_profile::profile_sha256(&self.profile)),
-            contour_mode: Some("legacy".to_owned()),
-            contour_tolerance_um: None,
+            contour_mode: Some(self.contour_config.mode.journal_tag()),
+            contour_tolerance_um: self.contour_config.mode.tolerance_um(),
+            arc_chord_tolerance_um: self.contour_config.chord_tolerance_um(),
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         };
 
@@ -354,7 +398,7 @@ impl SimulationEngine {
         job_override: Option<&JobSetupOverride>,
     ) -> Result<PreflightReport, EngineError> {
         let plan = self.plan.as_ref().ok_or(EngineError::NoJobLoaded)?;
-        let report = evaluate_preflight(
+        let mut report = evaluate_preflight(
             &self.profile,
             plan,
             &self.machine_state,
@@ -362,13 +406,35 @@ impl SimulationEngine {
             job_override,
             self.limits,
         );
+        report
+            .blockers
+            .extend(validate_contour_config(&self.contour_config, None));
+        report.passed = report.blockers.is_empty();
         self.job_setup_state = report.setup_state.clone();
-        if !report.passed {
+        if !report.passed && self.execution_state.lifecycle == ExecutionLifecycle::Loaded {
             self.execution_state.lifecycle = ExecutionLifecycle::PreflightFailed;
-        } else if self.execution_state.lifecycle == ExecutionLifecycle::PreflightFailed {
+        } else if report.passed
+            && self.execution_state.lifecycle == ExecutionLifecycle::PreflightFailed
+        {
             self.execution_state.lifecycle = ExecutionLifecycle::Loaded;
         }
         Ok(report)
+    }
+
+    pub(crate) fn needs_fresh_run(&self) -> bool {
+        let state = &self.execution_state;
+        match state.lifecycle {
+            ExecutionLifecycle::Completed | ExecutionLifecycle::Aborted => true,
+            ExecutionLifecycle::Loaded | ExecutionLifecycle::PreflightFailed => {
+                state.last_sent_event.is_some()
+                    || self.identity.as_ref().is_some_and(|id| {
+                        id.contour_mode != Some(self.contour_config.mode.journal_tag())
+                            || id.contour_tolerance_um != self.contour_config.mode.tolerance_um()
+                            || id.arc_chord_tolerance_um != self.contour_config.chord_tolerance_um()
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Starts execution of the loaded plan only if strict preflight passes completely.
@@ -376,6 +442,18 @@ impl SimulationEngine {
         &mut self,
         job_override: Option<&JobSetupOverride>,
     ) -> Result<(), EngineError> {
+        if self.plan.is_none() {
+            return Err(EngineError::NoJobLoaded);
+        }
+        if !matches!(
+            self.execution_state.lifecycle,
+            ExecutionLifecycle::Loaded | ExecutionLifecycle::PreflightFailed
+        ) {
+            return Err(EngineError::InvalidTransition {
+                lifecycle: self.execution_state.lifecycle,
+                reason: "démarrage réservé à un job chargé".into(),
+            });
+        }
         let report = self.run_preflight(job_override)?;
         if !report.passed {
             return Err(EngineError::PreflightBlocked {

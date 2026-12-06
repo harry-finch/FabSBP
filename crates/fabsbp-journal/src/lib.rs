@@ -89,6 +89,9 @@ pub struct JobIdentity {
     /// Contour blend deviation tolerance in micrometres (`µm`), if applicable (`R-034`).
     #[serde(default)]
     pub contour_tolerance_um: Option<u32>,
+    /// Configured arc chord tolerance in µm, absent in older headers.
+    #[serde(default)]
+    pub arc_chord_tolerance_um: Option<u32>,
     pub authority_at_start: HardwareAuthorityLevel,
 }
 
@@ -151,6 +154,7 @@ mod tests {
             profile_sha256: Some("abc123profilehash".to_owned()),
             contour_mode: Some("legacy".to_owned()),
             contour_tolerance_um: None,
+            arc_chord_tolerance_um: None,
             authority_at_start: HardwareAuthorityLevel::Level0OfflineOnly,
         }
     }

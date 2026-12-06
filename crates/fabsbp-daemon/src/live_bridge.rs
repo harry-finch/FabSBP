@@ -21,6 +21,9 @@ use fabsbp_protocol::live_manual::{
     LiveV2xxTelemetry, ManualMoveSegment, ProbeZConfig, MANUAL_MAX_SPEED_XY_MM_S,
     MANUAL_MAX_SPEED_Z_MM_S, MANUAL_START_SPEED_MM_S, V2XX_MIN_ENCODABLE_SPEED_MM_S,
 };
+use fabsbp_protocol::motion_planner::{
+    validate_contour_config, AxisDynamics, ContourConfig, RampProfile,
+};
 use fabsbp_protocol::stepgen::{STEPS_PER_MM_XY, STEPS_PER_MM_Z};
 use fabsbp_protocol::ControllerTransport;
 use fabsbp_sbp::{
@@ -72,12 +75,24 @@ impl LiveJournalState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn start_job(
         &mut self,
         run_id: u64,
         plan: &ExecutionPlan,
         profile: &MachineProfile,
         authority: HardwareAuthorityLevel,
+    ) -> Result<PathBuf, DaemonError> {
+        self.start_job_with_contour(run_id, plan, profile, authority, ContourConfig::default())
+    }
+
+    pub(crate) fn start_job_with_contour(
+        &mut self,
+        run_id: u64,
+        plan: &ExecutionPlan,
+        profile: &MachineProfile,
+        authority: HardwareAuthorityLevel,
+        contour_config: ContourConfig,
     ) -> Result<PathBuf, DaemonError> {
         let path = allocate_unique_journal_path(&self.journals_dir, "live-m13");
         let identity = JobIdentity {
@@ -88,8 +103,9 @@ impl LiveJournalState {
             profile_id: profile.id.clone(),
             profile_revision: profile.revision,
             profile_sha256: Some(fabsbp_profile::profile_sha256(profile)),
-            contour_mode: Some("legacy".to_owned()),
-            contour_tolerance_um: None,
+            contour_mode: Some(contour_config.mode.journal_tag()),
+            contour_tolerance_um: contour_config.mode.tolerance_um(),
+            arc_chord_tolerance_um: contour_config.chord_tolerance_um(),
             authority_at_start: authority,
         };
         let journal = AppendJournal::create_exclusive(&path, &identity, now_epoch_ms())
@@ -828,6 +844,7 @@ impl LiveManualBridge {
         plan: &ExecutionPlan,
         timeline: Option<&JobTimeline>,
         profile: &MachineProfile,
+        contour_config: ContourConfig,
     ) -> Result<(), DaemonError> {
         if !self.dry_run_unlocked {
             return Err(DaemonError::Ipc(
@@ -881,32 +898,11 @@ impl LiveManualBridge {
             }
         }
 
-        let max_xy = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
-            .min(MANUAL_MAX_SPEED_XY_MM_S);
-        let max_z = (profile.capabilities.motion_limits.max_jog_z.value() / 60.0)
-            .min(MANUAL_MAX_SPEED_Z_MM_S);
-        // Reject profiles whose ceiling is below V2xx's minimum encodable timer rate (`INT-AUDIT-02.3`)
-        // instead of letting the encoder silently raise velocity above the profile ceiling.
-        let _ = checked_profile_speed(max_xy, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy, "plafond XY")?;
-        let _ = checked_profile_speed(max_z, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z, "plafond Z")?;
-
         let start_work = Point3Mm {
             x: tel.position_mm.x - origin.x,
             y: tel.position_mm.y - origin.y,
             z: tel.position_mm.z - origin.z,
         };
-        let steps = compile_plan_to_dry_run_steps(plan, origin, start_work, max_xy, max_z);
-
-        let safe_z_work = plan
-            .metadata_hints
-            .declared_safe_z_mm
-            .unwrap_or(25.0)
-            .max(20.0);
-        let safe_z_machine = (origin.z + safe_z_work)
-            .max(tel.position_mm.z)
-            .min(env.z_travel_mm.value());
-        let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
-        let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
 
         // 1. Reserve the worker FIRST (`INT-AUDIT-02.1`): if another job A is already running,
         //    we fail immediately WITHOUT touching or detaching job A's active journal!
@@ -916,26 +912,31 @@ impl LiveManualBridge {
             .map_err(|e| DaemonError::Ipc(e.to_string()))?;
         let run_id = token.op_id();
 
-        let job = LiveDryRunJob {
+        let job = build_live_dry_run_job(
             run_id,
-            source_file: plan.source_file.clone(),
-            plan_sha256: plan.plan_sha256.clone(),
-            total_plan_events: plan.events.len(),
-            planned_duration_s,
-            safe_z_machine_steps,
-            max_xy_mm_s: max_xy,
-            max_z_mm_s: max_z,
-            steps,
-        };
+            plan,
+            timeline,
+            profile,
+            origin,
+            start_work,
+            tel.position_mm.z,
+            contour_config,
+        )?;
 
-        // 2. Open the exclusive per-run journal bound to `run_id`. If disk creation fails,
-        //    `token` drops automatically and releases the worker reservation with zero motion.
+        // 2. Open the exclusive per-run journal bound to `run_id` and active contour settings (`R-034`).
+        //    If disk creation fails, `token` drops automatically and releases the worker reservation.
         {
             let mut guard = self
                 .journal
                 .lock()
                 .map_err(|_| DaemonError::Ipc("verrou journal durable corrompu".to_owned()))?;
-            guard.start_job(run_id, plan, profile, self.authority())?;
+            guard.start_job_with_contour(
+                run_id,
+                plan,
+                profile,
+                self.authority(),
+                contour_config,
+            )?;
         }
 
         // 3. Dispatch the reserved job along with the worker-driven journal event channel.
@@ -957,9 +958,11 @@ impl LiveManualBridge {
         self.session.pause_job();
     }
 
-    pub fn resume_job(&self) {
-        self.record_journal(JournalRecordKind::Resumed, true);
-        self.session.resume_job();
+    /// Resumes a `LEVEL 6` dry-run job ONLY once pause has been physically confirmed (`R-040`).
+    pub fn resume_job(&self) -> Result<(), DaemonError> {
+        self.session
+            .resume_job()
+            .map_err(|e| DaemonError::Ipc(e.to_string()))
     }
 
     pub fn abort_job(&self) {
@@ -1053,6 +1056,8 @@ impl LiveManualBridge {
             .ok()
             .and_then(|guard| guard.last_journal_error.clone());
         snap.live_mode = true;
+        // PreflightReport describes the fake controller. L6 checks live trust and bounds at admission.
+        snap.preflight = None;
         snap.live_dry_run_unlocked = self.dry_run_unlocked;
         snap.live_inhibited_outputs = tel.inhibited_outputs_count;
         snap.position_provenance = tel.position_provenance;
@@ -1146,6 +1151,9 @@ impl LiveManualBridge {
             }
         } else {
             match tel.job_phase {
+                LiveJobPhase::Running if self.session.pause_pending() => {
+                    ExecutionLifecycle::PauseRequested
+                }
                 LiveJobPhase::Running => ExecutionLifecycle::Running,
                 LiveJobPhase::Paused => ExecutionLifecycle::PauseConfirmed,
                 LiveJobPhase::Completed => ExecutionLifecycle::Completed,
@@ -1320,6 +1328,90 @@ impl LiveManualBridge {
     pub fn has_active_job(&self) -> bool {
         self.session.has_active_job_or_admitted()
     }
+}
+
+pub(crate) fn dry_run_kinematics(profile: &MachineProfile) -> (f64, f64, AxisDynamics) {
+    let kin = profile
+        .capabilities
+        .motion_limits
+        .resolved_axis_kinematics();
+    let max_xy = (profile.capabilities.motion_limits.max_jog_xy.value() / 60.0)
+        .min(MANUAL_MAX_SPEED_XY_MM_S);
+    let max_z =
+        (profile.capabilities.motion_limits.max_jog_z.value() / 60.0).min(MANUAL_MAX_SPEED_Z_MM_S);
+    let axis_dynamics = AxisDynamics {
+        max_speed_mm_s: [
+            kin.max_speed_mm_s[0].min(max_xy),
+            kin.max_speed_mm_s[1].min(max_xy),
+            kin.max_speed_mm_s[2].min(max_z),
+        ],
+        max_accel_mm_s2: kin.max_accel_mm_s2,
+        ramp_profile: RampProfile::Trapezoidal,
+    };
+
+    (max_xy, max_z, axis_dynamics)
+}
+
+/// Pure builder constructing a `LiveDryRunJob` with the active profile kinematics and
+/// contour settings shared identically with preview and journal (`R-034`, `R-035`).
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+pub fn build_live_dry_run_job(
+    run_id: u64,
+    plan: &ExecutionPlan,
+    timeline: Option<&JobTimeline>,
+    profile: &MachineProfile,
+    origin: Point3Mm,
+    start_work: Point3Mm,
+    current_z_machine_mm: f64,
+    contour_config: ContourConfig,
+) -> Result<LiveDryRunJob, DaemonError> {
+    let env = &profile.capabilities.envelope_mm;
+    let (max_xy, max_z, axis_dynamics) = dry_run_kinematics(profile);
+    let _ = checked_profile_speed(max_xy, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy, "plafond XY")?;
+    let _ = checked_profile_speed(max_z, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z, "plafond Z")?;
+
+    for cap in axis_dynamics.max_speed_mm_s {
+        checked_profile_speed(
+            cap,
+            V2XX_MIN_ENCODABLE_SPEED_MM_S,
+            cap,
+            "plafond de coupe par axe",
+        )?;
+    }
+
+    let contour_issues = validate_contour_config(&contour_config, None);
+    if !contour_issues.is_empty() {
+        return Err(DaemonError::Ipc(format!(
+            "configuration de contour invalide avant exécution : {}",
+            contour_issues.join(" ; ")
+        )));
+    }
+
+    let steps = compile_plan_to_dry_run_steps(plan, origin, start_work, max_xy, max_z);
+    let safe_z_work = plan
+        .metadata_hints
+        .declared_safe_z_mm
+        .unwrap_or(25.0)
+        .max(20.0);
+    let safe_z_machine = (origin.z + safe_z_work)
+        .max(current_z_machine_mm)
+        .min(env.z_travel_mm.value());
+    let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
+    let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
+
+    Ok(LiveDryRunJob {
+        run_id,
+        source_file: plan.source_file.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        total_plan_events: plan.events.len(),
+        planned_duration_s,
+        safe_z_machine_steps,
+        max_xy_mm_s: max_xy,
+        max_z_mm_s: max_z,
+        contour_config,
+        axis_dynamics,
+        steps,
+    })
 }
 
 /// Converts a compiled `ExecutionPlan` into `LEVEL 6` dry-run steps exhaustively (`AUD-003`).

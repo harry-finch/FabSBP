@@ -1,6 +1,6 @@
 # Stratégie de test et de validation
 
-> **État actuel (`M13` / `R-017` + `INT-AUDIT-01`..`03`)** : le workspace Rust multi-crates (`Cargo.toml`, 7 crates, 75 tests unitaires, IPC v2), la passerelle bureau Tauri v2 (`ui/src-tauri/`) et l’interface Svelte 5 (`ui/`, `svelte-check` 0 erreur/avertissement) sont vérifiés en continu (`.github/workflows/ci.yml`), et la chaîne matérielle macOS est validée en direct sur la ShopBot PRS jusqu’à `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`OUT == 0x00`). La reprise matérielle (`M14`), la broche/sorties (`M15`, `LEVEL 7`) et l’usinage (`M16`–`M17`, `LEVEL 8`) restent à qualifier.
+> **État actuel (`M13` / `R-017` + `INT-AUDIT-01`..`03`)** : le workspace Rust multi-crates (`Cargo.toml`, 7 crates, IPC v2), la passerelle bureau Tauri v2 (`ui/src-tauri/`) et l’interface Svelte 5 (`ui/`, `svelte-check` 0 erreur/avertissement) sont vérifiés en continu (`.github/workflows/ci.yml`), et la chaîne matérielle macOS est validée en direct sur la ShopBot PRS jusqu’à `LEVEL 6 — AUTOMATED NON-CUTTING JOB` (`OUT == 0x00`). La reprise matérielle (`M14`), la broche/sorties (`M15`, `LEVEL 7`) et l’usinage (`M16`–`M17`, `LEVEL 8`) restent à qualifier.
 
 ## 1. Pyramide de vérification
 
@@ -15,10 +15,18 @@ FabSBP ne passe jamais directement d’un test logiciel à l’usinage. Chaque n
    - Décodage déterministe des trames issues de `M2`.
    - Scénarios d’injection de pannes sur faux contrôleur : coupure USB, timeout, redémarrage UI/démon, arrêt/abandon, pause suivie d’un jog manuel, modification du fichier `.sbp` entre arrêt et reprise, perte de confiance XY ou Z.
 4. **Validation ergonomique, accessibilité et sécurité clavier (`M7B`, `M9`–`M9A`)**
+   - `npm test` dans `ui/` exerce les commandes du poste Svelte, la confirmation de pause, le guidage du Z0 à vide et la saisie des paramètres d’avance par dent.
+   - Les tests des confirmations couvrent les surfaces brut et martyr, la cale et la pince, les EPI et l’arrêt d’urgence, l’annulation, le double clic et les changements de contexte. Une passerelle Tauri simulée vérifie quelles commandes partent effectivement. [Parcours à vérifier au clavier dans le simulateur](../roadmap/actions/A-032-essayer-les-confirmations-de-palpage-et-de.md)
    - `npm run check` (`svelte-check`, 0 erreur et 0 avertissement d’accessibilité) et `npm run build` dans `ui/`.
    - Revue des 7 scénarios sur la maquette interactive (`M7B`) puis en fenêtre native `Tauri v2` (`M9`) : zéro défilement vertical global à `1440×900` et `1280×800`, thèmes sombre et clair (WCAG AA >= 4.5:1), neutralisation des raccourcis quand un champ a le focus, arrêt sur `window.blur` en jog, aucune modale de confirmation sur `Pause`/`Stop`.
 5. **Protocoles matériels supervisés par un opérateur humain (`M4.1`, `M10`–`M17`)**
    - Exécutés d’abord depuis **macOS** selon les niveaux d’autorité de [SAFETY.md](SAFETY.md), avec rapport factuel daté et vérification du retour nominal sur le PC Windows SB3.
+
+### Carte des avances et contours V2xx
+
+`cargo test -p fabsbp-daemon --test r033_r034_r035_motion_quality` compare la prévision aux temporisations des blocs V2xx décodés. Le témoin comprend deux mouvements séparés par un changement de régime, une pause et un profil à plafond Y réduit. Un second témoin conserve l’empreinte des blocs de la version historique `d60dd11` à 50, 100 et 150 % d’avance.
+
+`cargo test -p fabsbp-protocol contour_hold_tests` exerce deux pauses à l’intérieur de cercles superposés et les coupures au milieu d’une instruction répartie sur deux paquets. Pour un contour interrompu, le pilote conserve le rang de la corde en cours et exige les coordonnées ST50 attendues avant de reprendre. La position ST50 provient du contrôleur. La qualification physique du nouveau comportement reste à effectuer en atelier.
 
 ## 2. Classification obligatoire des preuves
 

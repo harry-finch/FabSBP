@@ -19,10 +19,6 @@
   const homeDisabled = $derived(
     disabled || (mock.liveMode && (mock.in2XProx || mock.in3YProx || mock.in4Stop)),
   );
-  const probeZDisabled = $derived(
-    disabled || (mock.liveMode && (!mock.in1ZPlateHigh || mock.in4Stop)),
-  );
-
   $effect(() => {
     void panelPrefs.highlightNonce;
     const target = panelPrefs.highlightTarget;
@@ -100,8 +96,8 @@
         <button
           type="button"
           role="radio"
-          aria-checked={mock.establishedZSurface === val}
-          class:on={mock.establishedZSurface === val}
+          aria-checked={mock.selectedZSurface === val}
+          class:on={mock.selectedZSurface === val}
           onclick={() => mock.setZSurface(val as ZSurface)}
         >
           {lbl}
@@ -116,7 +112,7 @@
       <button
         class="btn"
         type="button"
-        disabled={probeZDisabled}
+        disabled={!mock.canProbeZ}
         onclick={() => mock.probeZPlate()}
         use:tip={mock.liveMode && !mock.in1ZPlateHigh
           ? 'Platine Z (IN1) déjà en contact : vérifiez la platine et la pince crocodile avant de palper.'

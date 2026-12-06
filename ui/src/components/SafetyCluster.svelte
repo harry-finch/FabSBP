@@ -31,11 +31,6 @@
     }
   });
 
-  function onStart(e: MouseEvent) {
-    (e.currentTarget as HTMLButtonElement).blur();
-    mock.requestStartOrResume();
-  }
-
   function onPrimaryReminderClick() {
     if (!primaryBlocker) return;
     if (primaryBlocker.secondaryTarget) {
@@ -99,7 +94,7 @@
     type="button"
     disabled={!mock.canStart}
     use:tip={primaryBlocker ? primaryBlocker.fullExplanation : t('safety.startTip')}
-    onclick={onStart}
+    onclick={() => void mock.requestStartOrResume()}
   >
     <Play size={16} />
     {startLabel}

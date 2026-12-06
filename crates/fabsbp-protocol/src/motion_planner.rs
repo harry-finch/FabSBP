@@ -8,8 +8,9 @@
 //!   projection, and isolated `Trapezoidal` vs `SCurve` jerk-limited plan comparison.
 
 use crate::live_dry_run::{
-    effective_live_feed_mm_s, encode_dry_run_steps_offline, reconstruct_trajectory_from_blocks,
-    DecodedTrajectory, LiveDryRunStep,
+    arc_ramps, cutting_run_len, effective_live_feed_mm_s, encode_dry_run_steps_offline,
+    historical_chain, polyline_ramps, reconstruct_trajectory_from_blocks, DecodedTrajectory,
+    LiveDryRunStep, MotionRamp,
 };
 use crate::live_manual::{
     pack_stream_192, push_interpolated_segment_steps, MANUAL_MAX_SPEED_XY_MM_S,
@@ -106,6 +107,15 @@ impl Default for ContourConfig {
             arc_chord_tolerance_mm: 0.02,
             envelope_mm: None,
         }
+    }
+}
+
+impl ContourConfig {
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn chord_tolerance_um(self) -> Option<u32> {
+        (self.arc_chord_tolerance_mm.is_finite() && self.arc_chord_tolerance_mm > 0.0)
+            .then(|| (self.arc_chord_tolerance_mm * 1000.0).round() as u32)
     }
 }
 
@@ -1108,6 +1118,211 @@ impl SlowdownCause {
     }
 }
 
+/// Builds the feed inspector from the ramps selected by the worker. Keeps motion barriers
+/// and legacy chord geometry, without generating a byte or allocating per motor step.
+#[allow(clippy::too_many_lines)]
+pub fn plan_dry_run_preview(
+    steps: &[LiveDryRunStep],
+    override_pct: u16,
+    dynamics: &AxisDynamics,
+    contour: &ContourConfig,
+) -> (Vec<PlannedSegment>, Option<f64>) {
+    let legacy = uses_historical_encoder(dynamics, contour);
+    let mut segments = Vec::new();
+    let mut minimum: Option<f64> = None;
+    let mut pos = [0; 3];
+    let mut rest = steps;
+    while let Some(step) = rest.first() {
+        let run_len = if legacy { 0 } else { cutting_run_len(rest) };
+        if run_len > 0 {
+            let plan = plan_motion_steps(
+                steps_to_mm(pos),
+                &rest[..run_len],
+                override_pct,
+                dynamics,
+                contour,
+            );
+            if let Some(value) = plan.min_junction_feed_mm_min {
+                minimum = Some(minimum.map_or(value, |m| m.min(value)));
+            }
+            if let Some(last) = plan.segments.last() {
+                pos = mm_to_steps(last.end_mm);
+            }
+            segments.extend(plan.segments);
+            rest = &rest[run_len..];
+            continue;
+        }
+        match *step {
+            LiveDryRunStep::Linear {
+                is_rapid: false, ..
+            } => {
+                let used = preview_historical_chain(
+                    &mut pos,
+                    rest,
+                    override_pct,
+                    dynamics,
+                    &mut segments,
+                    &mut minimum,
+                );
+                rest = &rest[used..];
+                continue;
+            }
+            LiveDryRunStep::Arc {
+                event_index,
+                source_line,
+                target_machine_mm,
+                center_offset_xy_mm,
+                clockwise,
+                feed_mm_s,
+            } => {
+                let speed =
+                    effective_live_feed_mm_s(feed_mm_s, override_pct, dynamics.max_speed_mm_s[0]);
+                for ramp in arc_ramps(
+                    pos,
+                    target_machine_mm,
+                    center_offset_xy_mm,
+                    clockwise,
+                    speed,
+                    None,
+                    None,
+                ) {
+                    segments.push(preview_ramp(
+                        &mut pos,
+                        ramp,
+                        PlannedMoveKind::Cut,
+                        event_index,
+                        source_line,
+                        feed_mm_s,
+                    ));
+                }
+            }
+            LiveDryRunStep::Linear {
+                event_index,
+                source_line,
+                target_steps,
+                feed_mm_s,
+                is_rapid: true,
+            } => {
+                let delta = std::array::from_fn(|i| target_steps[i] - pos[i]);
+                if delta != [0; 3] {
+                    let ramp = crate::live_manual::linear_ramp(delta, feed_mm_s);
+                    segments.push(preview_ramp(
+                        &mut pos,
+                        ramp,
+                        PlannedMoveKind::Rapid,
+                        event_index,
+                        source_line,
+                        feed_mm_s,
+                    ));
+                }
+            }
+            LiveDryRunStep::OperatorPause { .. } | LiveDryRunStep::Dwell { .. } => {
+                segments.extend(
+                    plan_motion_steps(
+                        steps_to_mm(pos),
+                        &rest[..1],
+                        override_pct,
+                        dynamics,
+                        contour,
+                    )
+                    .segments,
+                );
+            }
+            LiveDryRunStep::InhibitedOutput { .. } => {}
+        }
+        rest = &rest[1..];
+    }
+    (segments, minimum)
+}
+
+fn preview_historical_chain(
+    pos: &mut [i32; 3],
+    rest: &[LiveDryRunStep],
+    override_pct: u16,
+    dynamics: &AxisDynamics,
+    segments: &mut Vec<PlannedSegment>,
+    minimum: &mut Option<f64>,
+) -> usize {
+    let chain = historical_chain(
+        *pos,
+        rest,
+        override_pct,
+        dynamics.max_speed_mm_s[0],
+        dynamics.max_speed_mm_s[2],
+    );
+    let ramps = polyline_ramps(*pos, &chain);
+    let mut ramps = ramps.into_iter().peekable();
+    for step in &rest[..chain.len()] {
+        let LiveDryRunStep::Linear {
+            event_index,
+            source_line,
+            feed_mm_s,
+            ..
+        } = *step
+        else {
+            unreachable!()
+        };
+        if let Some((_, ramp)) = ramps.next_if(|(event, _)| *event == event_index) {
+            if ramps.peek().is_some() {
+                let value = ramp.exit * 60.0;
+                *minimum = Some(minimum.map_or(value, |m| m.min(value)));
+            }
+            segments.push(preview_ramp(
+                pos,
+                ramp,
+                PlannedMoveKind::Cut,
+                event_index,
+                source_line,
+                feed_mm_s,
+            ));
+        }
+    }
+    chain.len()
+}
+
+fn preview_ramp(
+    pos: &mut [i32; 3],
+    ramp: MotionRamp,
+    kind: PlannedMoveKind,
+    event_index: usize,
+    source_line: usize,
+    programmed: f64,
+) -> PlannedSegment {
+    let start_mm = steps_to_mm(*pos);
+    *pos = std::array::from_fn(|i| pos[i] + ramp.delta[i]);
+    let end_mm = steps_to_mm(*pos);
+    let (unit, length_mm) = unit3(start_mm, end_mm);
+    let (duration_s, avg, _) = segment_timing(
+        length_mm,
+        ramp.entry,
+        ramp.cruise,
+        ramp.exit,
+        ramp.accel,
+        RampProfile::Trapezoidal,
+    );
+    PlannedSegment {
+        event_index,
+        source_line,
+        kind,
+        start_mm,
+        end_mm,
+        length_mm,
+        programmed_feed_mm_min: Some(programmed * 60.0),
+        entry_feed_mm_min: ramp.entry * 60.0,
+        cruise_feed_mm_min: ramp.cruise * 60.0,
+        exit_feed_mm_min: ramp.exit * 60.0,
+        local_planned_feed_mm_min: Some(avg * 60.0),
+        duration_s,
+        slowdown_cause: if avg < ramp.cruise * 0.97 {
+            SlowdownCause::Ramp
+        } else {
+            SlowdownCause::None
+        },
+        axis_speed_mm_s: unit.map(|u| u.abs() * ramp.cruise),
+        axis_accel_mm_s2: unit.map(|u| u.abs() * ramp.accel),
+    }
+}
+
 /// Encodes a `PlannedMotion` into gap-free `192 B` V2xx motion blocks (`R-034`, `R-035`).
 ///
 /// In `ContourMode::Legacy` with default trapezoidal dynamics, delegates to the legacy encoder
@@ -1123,11 +1338,7 @@ pub fn encode_planned_motion_to_blocks(
     let start_mm = steps_to_mm(start_steps);
     let plan = plan_motion_steps(start_mm, steps, override_pct, dynamics, contour);
 
-    if matches!(contour.mode, ContourMode::Legacy)
-        && matches!(dynamics.ramp_profile, RampProfile::Trapezoidal)
-        && (dynamics.max_accel_mm_s2[0] - 320.0).abs() < 1e-3
-        && (dynamics.max_accel_mm_s2[1] - 320.0).abs() < 1e-3
-    {
+    if uses_historical_encoder(dynamics, contour) {
         let chunks = encode_dry_run_steps_offline(
             start_steps,
             steps,
@@ -1139,7 +1350,54 @@ pub fn encode_planned_motion_to_blocks(
         return Ok((plan, blocks));
     }
 
-    let mut raw_stream = Vec::with_capacity(plan.segments.len() * 64 + 128);
+    let encoded = encode_cut_segments(start_steps, &plan.segments, dynamics, false)?;
+    Ok((plan, encoded.blocks))
+}
+
+// Match the historical configuration exactly. A changed acceleration opts into the planner.
+#[allow(clippy::float_cmp)]
+pub(crate) fn uses_historical_encoder(dynamics: &AxisDynamics, contour: &ContourConfig) -> bool {
+    matches!(contour.mode, ContourMode::Legacy)
+        && contour.arc_chord_tolerance_mm == ContourConfig::default().arc_chord_tolerance_mm
+        && dynamics.ramp_profile == RampProfile::Trapezoidal
+        && dynamics.max_accel_mm_s2 == AxisDynamics::default().max_accel_mm_s2
+        && (dynamics.max_speed_mm_s[0] - dynamics.max_speed_mm_s[1]).abs() < f64::EPSILON
+}
+
+/// Raw byte offsets locate the next unfinished chord even on a self-intersecting contour.
+pub(crate) struct EncodedCut {
+    pub blocks: Vec<Vec<u8>>,
+    pub segment_ends: Vec<usize>,
+}
+
+impl EncodedCut {
+    pub fn next_segment(&self, consumed: usize) -> usize {
+        self.segment_ends.partition_point(|end| *end <= consumed)
+    }
+
+    pub fn block_events(&self, segments: &[PlannedSegment]) -> Vec<usize> {
+        (1..=self.blocks.len())
+            .map(|block| {
+                let i = self.next_segment(block * (V2XX_CUT_BLOCK_LEN - 1) - 1);
+                segments[i.min(segments.len() - 1)].event_index
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn encode_cut_segments(
+    start_steps: [i32; 3],
+    segments: &[PlannedSegment],
+    dynamics: &AxisDynamics,
+    from_hold: bool,
+) -> Result<EncodedCut, ProtocolError> {
+    let mut segment_ends = Vec::with_capacity(segments.len());
+    let mut reachable_speed = if from_hold {
+        V2XX_MIN_ENCODABLE_SPEED_MM_S
+    } else {
+        f64::INFINITY
+    };
+    let mut raw_stream = Vec::with_capacity(segments.len() * 64 + 128);
     raw_stream.extend_from_slice(&[0x74, 0x00]);
     let mut cur_steps = start_steps;
     let mut has_header = false;
@@ -1147,8 +1405,9 @@ pub fn encode_planned_motion_to_blocks(
     let mut last_reload = 0_u16;
     let mut emitted_any = false;
 
-    for seg in &plan.segments {
+    for seg in segments {
         if seg.kind == PlannedMoveKind::Pause {
+            segment_ends.push(raw_stream.len());
             continue;
         }
         let target_steps = mm_to_steps(seg.end_mm);
@@ -1158,9 +1417,10 @@ pub fn encode_planned_motion_to_blocks(
             target_steps[2] - cur_steps[2],
         ];
         if delta == [0, 0, 0] {
+            segment_ends.push(raw_stream.len());
             continue;
         }
-        let (unit, _) = unit3(seg.start_mm, seg.end_mm);
+        let (unit, length) = unit3(steps_to_mm(cur_steps), steps_to_mm(target_steps));
         let a_seg = axis_accel_cap(unit, dynamics.max_accel_mm_s2);
         let v_in = (seg.entry_feed_mm_min / 60.0).max(V2XX_MIN_ENCODABLE_SPEED_MM_S);
         let v_cr = (seg.cruise_feed_mm_min / 60.0).max(V2XX_MIN_ENCODABLE_SPEED_MM_S);
@@ -1170,23 +1430,38 @@ pub fn encode_planned_motion_to_blocks(
         let cap_mm_s = axis_velocity_cap(unit, dynamics.max_speed_mm_s);
         let eff_cr = effective_live_feed_mm_s(v_cr, 100, cap_mm_s);
 
+        let entry = v_in.min(eff_cr).min(reachable_speed);
+        let exit = if from_hold {
+            v_out
+                .min(eff_cr)
+                .min(entry.mul_add(entry, 2.0 * a_seg * length).sqrt())
+        } else {
+            v_out.min(eff_cr)
+        };
         push_interpolated_segment_steps(
             &mut raw_stream,
             delta,
-            v_in.min(eff_cr),
+            entry,
             eff_cr,
-            v_out.min(eff_cr),
+            exit,
             a_seg,
             &mut has_header,
             &mut last_dir,
             &mut last_reload,
         );
+        segment_ends.push(raw_stream.len());
+        if from_hold {
+            reachable_speed = exit;
+        }
         cur_steps = target_steps;
         emitted_any = true;
     }
 
     if !emitted_any {
-        return Ok((plan, Vec::new()));
+        return Ok(EncodedCut {
+            blocks: Vec::new(),
+            segment_ends,
+        });
     }
 
     raw_stream.push(0x78);
@@ -1210,7 +1485,10 @@ pub fn encode_planned_motion_to_blocks(
         )));
     }
 
-    Ok((plan, blocks))
+    Ok(EncodedCut {
+        blocks,
+        segment_ends,
+    })
 }
 
 /// Reference geometric primitive used to measure exact contour deviation (including between samples, `R-034`).

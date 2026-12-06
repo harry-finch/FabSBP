@@ -6,7 +6,7 @@ Chaque élément est spécifié, implémenté puis validé explicitement par l�
 
 Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opensbp-complets-dans-le-flux-v2xx.md) prépare hors ligne le cercle de la première coupe M16. [R-036](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md) réutilise cette éprouvette en M17 pour comparer FabSBP et SB3 sur la même ShopBot. Les mesures serviront à choisir les améliorations de trajectoire à retenir.
 
-**Avancement : 26 livrés sur 39** (67 %)
+**Avancement : 26 livrés sur 40** (65 %)
 
 ## Restant à faire
 
@@ -18,23 +18,25 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Exprimer en millimètres l’écart géométrique autorisé. Vérifier séparément la discrétisation des arcs et les raccordements entre segments.
 4. **[R-035 Anticipation des trajectoires et dynamique par axe](roadmap/items/R-035-anticipation-des-trajectoires-et-dynamique-par.md)** · À tester
    Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible.
-5. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
+5. **[R-041 Confirmer le palpage Z et le départ du programme](roadmap/items/R-041-confirmer-le-palpage-z-et-le-depart-du-programme.md)** · À tester
+   Vérifier la cale, la pince et la surface sous la fraise avant de palper. Confirmer les protections et l’accès à l’arrêt d’urgence avant chaque nouveau départ.
+6. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
    Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
-6. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
+7. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
    Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
-7. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
+8. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
    Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
-8. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
+9. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
    Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
-9. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
+10. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
    Réutiliser l’éprouvette M16, puis comparer en M17 les cotes, les marques et la durée sur au moins trois pièces par logiciel dans les mêmes conditions.
-10. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
+11. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
    Évaluer hors ligne l’effet d’un défaut de planéité sur une gravure de surface, puis décider sur mesures si une compensation Z mérite une qualification atelier.
-11. **[R-029 Origines de travail mémorisées par fichier / gabarit (restaurables après référencement absolu)](roadmap/items/R-029-origines-de-travail-memorisees-par-fichier.md)** · Idée · jalon M12
+12. **[R-029 Origines de travail mémorisées par fichier / gabarit (restaurables après référencement absolu)](roadmap/items/R-029-origines-de-travail-memorisees-par-fichier.md)** · Idée · jalon M12
    Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
-12. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · Idée · jalon M9
+13. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · Idée · jalon M9
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
-13. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
+14. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
    Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
 
 ## Actions à faire
@@ -43,6 +45,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 - [ ] [A-029](roadmap/actions/A-029-tester-la-carte-des-avances-prevues-et-l-avance.md) Tester la carte des avances prévues et l’avance par dent (R-033) (tester, R-033)
 - [ ] [A-030](roadmap/actions/A-030-examiner-les-modes-de-contour-et-l-ecart-annonce.md) Examiner les modes de contour et l’écart annoncé dans l’aperçu (R-034) (tester, R-034)
 - [ ] [A-031](roadmap/actions/A-031-verifier-le-profil-dynamique-par-axe-et-le.md) Vérifier le profil dynamique par axe et le comparateur look-ahead hors ligne (R-035) (tester, R-035)
+- [ ] [A-032](roadmap/actions/A-032-essayer-les-confirmations-de-palpage-et-de.md) Essayer les confirmations de palpage et de départ en simulation (tester, R-041)
 
 ## Livré
 

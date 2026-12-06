@@ -1,13 +1,16 @@
 //! Offline verification suite for `R-033` (planned feed map & chip load),
 //! `R-034` (contour tolerance & corner fidelity), and `R-035` (look-ahead & per-axis dynamics).
 
-use fabsbp_core::Point3Mm;
-use fabsbp_daemon::live_bridge::compile_plan_to_dry_run_steps;
+use fabsbp_core::{ExecutionLifecycle, Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
+use fabsbp_daemon::engine::{EngineError, SimulationEngine};
+use fabsbp_daemon::live_bridge::{build_live_dry_run_job, compile_plan_to_dry_run_steps};
 use fabsbp_daemon::preview::build_job_preview;
 use fabsbp_daemon::sim_bridge::SimSession;
+use fabsbp_journal::load_journal;
 use fabsbp_profile::parse_profile_toml;
 use fabsbp_protocol::live_dry_run::{
-    encode_dry_run_steps_offline, reconstruct_trajectory_from_blocks,
+    encode_dry_run_steps_offline, encode_live_dry_run_job_offline,
+    reconstruct_trajectory_from_blocks,
 };
 use fabsbp_protocol::motion_planner::{
     chip_load_mm_per_tooth, compare_motion_plans, encode_planned_motion_to_blocks,
@@ -139,6 +142,7 @@ M2, 20, 56
     std::fs::write(&sbp_path, src).expect("write fixture");
 
     let mut session = SimSession::new();
+    session.journals_dir = tmp_dir.clone();
     let p1 = session
         .load_sbp_file(sbp_path.to_str().unwrap())
         .expect("load fixture");
@@ -613,5 +617,323 @@ fn r035_collinear_180_vs_181_has_no_batch_boundary_drop_and_pause_stops_at_bound
     assert!(
         comp[2].planned_duration_s >= comp[1].planned_duration_s,
         "jerk-limited S-curve ramp must take >= trapezoidal duration on identical geometry"
+    );
+}
+
+#[test]
+fn r033_multiple_tr_spindle_commands_track_modal_rpm_per_segment() {
+    let src = "\
+VD, , , 1
+SA
+MS, 40, 15
+J2, 10, 10
+TR, 12000
+M2, 60, 10
+TR, 6000
+M2, 60, 60
+";
+    let plan = compile_sbp("r033-multi-tr.sbp", src).expect("valid");
+    let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+    let profile = load_atelier_profile();
+    let preview = build_job_preview(
+        &plan,
+        &timeline,
+        Some("r033-multi-tr.sbp".to_owned()),
+        &profile,
+        100,
+        &ContourConfig::default(),
+    );
+
+    let seg1 = preview
+        .segments
+        .iter()
+        .find(|s| s.source_line == 6)
+        .expect("segment after TR 12000");
+    let seg2 = preview
+        .segments
+        .iter()
+        .find(|s| s.source_line == 8)
+        .expect("segment after TR 6000");
+
+    assert_eq!(preview.segments.first().unwrap().programmed_rpm, None);
+    assert_eq!(seg1.programmed_rpm, Some(12_000));
+    assert_eq!(seg2.programmed_rpm, Some(6_000));
+
+    let cl1 =
+        chip_load_mm_per_tooth(Some(2400.0), seg1.programmed_rpm.map(f64::from), Some(2)).unwrap();
+    let cl2 =
+        chip_load_mm_per_tooth(Some(2400.0), seg2.programmed_rpm.map(f64::from), Some(2)).unwrap();
+    assert!((cl1 - 0.10).abs() < 1e-9);
+    assert!((cl2 - 0.20).abs() < 1e-9);
+}
+
+#[test]
+fn r034_preview_journal_and_live_v2xx_job_share_identical_blended_contour() {
+    let src = "\
+VD, , , 1
+SA
+MS, 30, 15
+J2, 10, 10
+M2, 50, 10
+M2, 50, 50
+";
+    let plan = compile_sbp("r034-unified.sbp", src).expect("valid");
+    let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+    let profile = load_atelier_profile();
+    let blend_cfg = ContourConfig {
+        mode: ContourMode::Blended {
+            max_deviation_mm: 0.5,
+        },
+        arc_chord_tolerance_mm: 0.02,
+        envelope_mm: Some([600.0, 1200.0, 152.4]),
+    };
+
+    // 1. Preview distance to right-angle vertex (50, 10).
+    let preview = build_job_preview(
+        &plan,
+        &timeline,
+        Some("r034-unified.sbp".to_owned()),
+        &profile,
+        100,
+        &blend_cfg,
+    );
+    let preview_corner_dist = preview
+        .segments
+        .iter()
+        .filter(|s| s.kind == PlannedMoveKind::Cut)
+        .map(|s| {
+            let d0 = (f64::from(s.x0) - 50.0).hypot(f64::from(s.y0) - 10.0);
+            let d1 = (f64::from(s.x1) - 50.0).hypot(f64::from(s.y1) - 10.0);
+            d0.min(d1)
+        })
+        .fold(f64::INFINITY, f64::min);
+
+    // 2. Live V2xx job built with the EXACT same `blend_cfg` and decoded offline from 192 B blocks.
+    let live_job = build_live_dry_run_job(
+        42,
+        &plan,
+        Some(&timeline),
+        &profile,
+        Point3Mm::default(),
+        Point3Mm::default(),
+        0.0,
+        blend_cfg,
+    )
+    .expect("build live job");
+    let chunks =
+        encode_live_dry_run_job_offline([0, 0, 0], &live_job, 100).expect("encode live job");
+    assert_eq!(chunks.len(), 2, "rapid and cut have separate streams");
+    let cut = &chunks[1];
+    let live_traj =
+        reconstruct_trajectory_from_blocks(cut.start_steps, &cut.blocks).expect("decode");
+    let live_corner_dist = live_traj
+        .samples
+        .iter()
+        .map(|s| (s.position_mm.x - 50.0).hypot(s.position_mm.y - 10.0))
+        .fold(f64::INFINITY, f64::min);
+
+    assert!(
+        preview_corner_dist > 0.35 && preview_corner_dist <= 0.51,
+        "preview must blend corner (~0.49 mm): got {preview_corner_dist:.4} mm"
+    );
+    assert!(
+        (live_corner_dist - preview_corner_dist).abs() < 0.03,
+        "live V2xx encoded trajectory must match preview blend: preview={preview_corner_dist:.4}, live={live_corner_dist:.4}"
+    );
+
+    // 3. Durable journal records the active contour mode & tolerance (not hardcoded legacy).
+    let tmp_dir = std::env::temp_dir().join(format!("fabsbp-r034-jnl-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let sbp_path = tmp_dir.join("r034-unified.sbp");
+    std::fs::write(&sbp_path, src).expect("write fixture");
+
+    let mut session = SimSession::new();
+    session.journals_dir = tmp_dir.clone();
+    session
+        .load_sbp_file(sbp_path.to_str().unwrap())
+        .expect("load");
+    session
+        .set_contour_config("blended", Some(0.5), Some(0.02))
+        .expect("set contour");
+    let active_path = session.journal_path.clone();
+    let revision = session.preview_revision;
+    // A failed journal creation must preserve the identity, preview and settings together.
+    session.journals_dir = sbp_path.clone();
+    assert!(session
+        .set_contour_config("exact_stop", None, None)
+        .is_err());
+    assert_eq!(session.journal_path, active_path);
+    assert_eq!(session.preview_revision, revision);
+    assert_eq!(session.contour_config.mode, blend_cfg.mode);
+    let summary = load_journal(&session.journal_path).expect("load durable journal");
+    assert_eq!(summary.identity.contour_mode.as_deref(), Some("blended"));
+    assert_eq!(summary.identity.contour_tolerance_um, Some(500));
+    assert_eq!(summary.identity.arc_chord_tolerance_um, Some(20));
+    let mut different = summary.identity.clone();
+    different.arc_chord_tolerance_um = Some(50);
+    assert!(fabsbp_journal::verify_job_identity(&summary.identity, &different).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn r040_simulation_requires_a_confirmed_pause_to_resume() {
+    let src = "\
+VD, , , 1
+SA
+MS, 30, 15
+J2, 10, 10
+M2, 50, 10
+M2, 50, 50
+M2, 10, 50
+";
+    let plan = compile_sbp("r040-pause.sbp", src).expect("valid");
+    let profile = load_atelier_profile();
+    let mut engine = SimulationEngine::new(profile);
+    engine.simulate_machine_homing_xy();
+    engine.set_work_origin_xy(Point3Mm {
+        x: 10.0,
+        y: 10.0,
+        z: 0.0,
+    });
+    engine.set_z_reference(
+        ZReferenceSurface::Spoilboard,
+        ZEstablishmentMethod::MotorizedZPlate,
+    );
+    engine.confirm_tool_and_fixture();
+    engine.load_job("r040-pause", plan, None).expect("load");
+    engine.start_job(None).expect("start");
+
+    assert!(matches!(
+        engine.resume_job(),
+        Err(EngineError::InvalidTransition {
+            lifecycle: ExecutionLifecycle::Running,
+            ..
+        })
+    ));
+    // The fake controller drains synchronously inside request_pause.
+    engine
+        .request_pause()
+        .expect("drain and confirm simulated pause");
+    assert_eq!(
+        engine.telemetry().lifecycle,
+        ExecutionLifecycle::PauseConfirmed
+    );
+    assert!(matches!(
+        engine.start_job(None),
+        Err(EngineError::InvalidTransition {
+            lifecycle: ExecutionLifecycle::PauseConfirmed,
+            ..
+        })
+    ));
+    engine
+        .resume_job()
+        .expect("resume allowed once pause is confirmed");
+    assert_eq!(engine.telemetry().lifecycle, ExecutionLifecycle::Running);
+}
+
+#[test]
+fn preview_feed_matches_decoded_timers_and_respects_output_and_pause_boundaries() {
+    use fabsbp_profile::MeasuredValue;
+    let source =
+        "VD, , , 1\nSA\nMS, 50, 20\nM2, 60, 0\nTR, 12000\nM2, 60, 60\nPAUSE 1\nM2, 0, 60\n";
+    let plan = compile_sbp("feed-timers.sbp", source).unwrap();
+    let timeline = estimate_plan_timeline(&plan, TimingAssumptions::default());
+    for (mode, custom_axis) in [
+        (ContourMode::Legacy, false),
+        (ContourMode::Legacy, true),
+        (ContourMode::ExactStop, false),
+        (
+            ContourMode::Blended {
+                max_deviation_mm: 0.1,
+            },
+            false,
+        ),
+    ] {
+        let config = ContourConfig {
+            mode,
+            ..ContourConfig::default()
+        };
+        let mut profile = load_atelier_profile();
+        if custom_axis {
+            profile.capabilities.motion_limits.max_feed_y_mm_min =
+                Some(MeasuredValue::Confirmed { value: 1200.0 });
+        }
+        let preview = build_job_preview(&plan, &timeline, None, &profile, 75, &config);
+        let job = build_live_dry_run_job(
+            1,
+            &plan,
+            Some(&timeline),
+            &profile,
+            Point3Mm::default(),
+            Point3Mm::default(),
+            0.0,
+            config,
+        )
+        .unwrap();
+        let chunks = encode_live_dry_run_job_offline([0; 3], &job, 75).unwrap();
+        assert_eq!(chunks.len(), 3, "TR and PAUSE each terminate a stream");
+        for (chunk, line) in chunks.iter().zip([4, 6, 8]) {
+            let seg = preview
+                .segments
+                .iter()
+                .find(|s| s.source_line == line)
+                .unwrap();
+            assert_eq!(seg.programmed_feed_mm_min, Some(3000.0));
+            let trajectory =
+                reconstruct_trajectory_from_blocks(chunk.start_steps, &chunk.blocks).unwrap();
+            let wire_feed = 60.0 * trajectory.total_distance_mm / trajectory.total_duration_s;
+            let planned = seg.planned_feed_mm_min.unwrap();
+            assert!(
+                (planned - wire_feed).abs() < 0.01 * planned,
+                "mode={mode:?}, line={line}, preview={planned}, wire={wire_feed}"
+            );
+            if custom_axis && line == 6 {
+                assert!(wire_feed <= 1200.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn historical_line_circle_and_pause_keep_reference_bytes() {
+    use fabsbp_protocol::live_dry_run::LiveDryRunStep;
+    use fabsbp_protocol::stepgen::steps_to_mm;
+    let line = |event_index, target_steps, is_rapid| LiveDryRunStep::Linear {
+        event_index,
+        source_line: event_index + 1,
+        target_steps,
+        feed_mm_s: 43.0,
+        is_rapid,
+    };
+    let steps = [
+        line(0, [100, 200, 30], true),
+        line(1, [500, 300, 30], false),
+        line(2, [900, 388, 30], false),
+        LiveDryRunStep::Arc {
+            event_index: 3,
+            source_line: 4,
+            target_machine_mm: steps_to_mm([900, 388, 30]),
+            center_offset_xy_mm: (-3.0, 0.0),
+            clockwise: false,
+            feed_mm_s: 40.0,
+        },
+        LiveDryRunStep::OperatorPause {
+            event_index: 4,
+            source_line: 5,
+            message: None,
+        },
+        line(5, [111, 213, 3], false),
+    ];
+    let mut bytes = Vec::new();
+    for pct in [50, 100, 150] {
+        for chunk in encode_dry_run_steps_offline([0; 3], &steps, pct, 90.0, 30.0).unwrap() {
+            bytes.extend(chunk.blocks.into_iter().flatten());
+        }
+    }
+    // Generated independently from the historical encoder at d60dd11.
+    assert_eq!(
+        fabsbp_sbp::plan::sha256_hex(&bytes),
+        "e9a42b266e90665fcc292bd091e660ad520dc36f8634b23736f26b53b752e76e"
     );
 }

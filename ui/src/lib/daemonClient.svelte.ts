@@ -46,6 +46,7 @@ export interface PreviewSegmentDto {
   kind: PlannedMoveKindDto;
   programmed_feed_mm_min: number | null;
   planned_feed_mm_min: number | null;
+  programmed_rpm: number | null;
   slowdown_cause: SlowdownCauseDto;
 }
 

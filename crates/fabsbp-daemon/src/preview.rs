@@ -3,12 +3,12 @@
 //! Pure data transformation from `ExecutionPlan` (`M5`) + `JobTimeline` (`M7`) + the V2xx
 //! motion planner (`motion_planner`), with zero GUI or WebGL dependencies in `fabsbp-daemon`.
 
-use crate::live_bridge::compile_plan_to_dry_run_steps;
+use crate::live_bridge::{compile_plan_to_dry_run_steps, dry_run_kinematics};
 use fabsbp_core::{Point3Mm, ZReferenceSurface};
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::motion_planner::{
-    min_resolvable_contour_tolerance_mm, plan_motion_steps, AxisDynamics, ContourConfig,
-    ContourMode, PlannedMoveKind, RampProfile, SlowdownCause,
+    min_resolvable_contour_tolerance_mm, plan_dry_run_preview, validate_contour_config,
+    ContourConfig, ContourMode, PlannedMoveKind, SlowdownCause,
 };
 use fabsbp_sbp::{ExecutionEventKind, ExecutionPlan, JobTimeline, SpindleIntent};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ pub struct PreviewSegment {
     pub kind: PlannedMoveKind,
     pub programmed_feed_mm_min: Option<f64>,
     pub planned_feed_mm_min: Option<f64>,
+    /// Modal programmed spindle speed (`TR`) active at this exact event (`R-033`).
+    pub programmed_rpm: Option<u32>,
     pub slowdown_cause: SlowdownCause,
 }
 
@@ -68,15 +70,47 @@ fn to_f32(v: f64) -> f32 {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn extract_programmed_rpm(plan: &ExecutionPlan) -> Option<u32> {
-    plan.events.iter().find_map(|ev| match &ev.kind {
-        ExecutionEventKind::SpindleIntent(SpindleIntent::SetSpeed { rpm })
-            if rpm.is_finite() && *rpm > 0.0 =>
-        {
-            Some(rpm.round() as u32)
+fn extract_modal_rpm_by_event(plan: &ExecutionPlan) -> (Vec<Option<u32>>, Option<u32>) {
+    let mut by_event = Vec::with_capacity(plan.events.len());
+    let mut current: Option<u32> = None;
+    let mut first_seen: Option<u32> = None;
+    for ev in &plan.events {
+        if let ExecutionEventKind::SpindleIntent(SpindleIntent::SetSpeed { rpm }) = &ev.kind {
+            current = (rpm.is_finite() && rpm.round() >= 1.0).then(|| rpm.round() as u32);
+            first_seen = first_seen.or(current);
+        }
+        by_event.push(current);
+    }
+    (by_event, first_seen)
+}
+
+fn programmed_feed(kind: &ExecutionEventKind, vertical: bool) -> Option<f64> {
+    match kind {
+        ExecutionEventKind::LinearMove {
+            feed_xy_mm_min,
+            feed_z_mm_min,
+            ..
+        } => {
+            if vertical {
+                *feed_z_mm_min
+            } else {
+                *feed_xy_mm_min
+            }
+        }
+        ExecutionEventKind::ArcMove { feed_xy_mm_min, .. } => *feed_xy_mm_min,
+        ExecutionEventKind::RapidMove {
+            jog_xy_mm_min,
+            jog_z_mm_min,
+            ..
+        } => {
+            if vertical {
+                *jog_z_mm_min
+            } else {
+                *jog_xy_mm_min
+            }
         }
         _ => None,
-    })
+    }
 }
 
 /// Builds the 2D/3D preview and V2xx planned feed map from a compiled `ExecutionPlan` (`R-033`, `R-034`).
@@ -88,12 +122,7 @@ pub fn build_job_preview(
     override_pct: u16,
     contour: &ContourConfig,
 ) -> JobPreviewDto {
-    let kin = profile
-        .capabilities
-        .motion_limits
-        .resolved_axis_kinematics();
-    let max_xy = kin.max_speed_mm_s[0].min(kin.max_speed_mm_s[1]);
-    let max_z = kin.max_speed_mm_s[2];
+    let (max_xy, max_z, dynamics) = dry_run_kinematics(profile);
     let steps = compile_plan_to_dry_run_steps(
         plan,
         Point3Mm::default(),
@@ -101,11 +130,6 @@ pub fn build_job_preview(
         max_xy,
         max_z,
     );
-    let dynamics = AxisDynamics {
-        max_speed_mm_s: kin.max_speed_mm_s,
-        max_accel_mm_s2: kin.max_accel_mm_s2,
-        ramp_profile: RampProfile::Trapezoidal,
-    };
     let mut effective_contour = *contour;
     if effective_contour.envelope_mm.is_none() {
         effective_contour.envelope_mm = Some([
@@ -114,16 +138,14 @@ pub fn build_job_preview(
             profile.capabilities.envelope_mm.z_travel_mm.value(),
         ]);
     }
-    let planned = plan_motion_steps(
-        Point3Mm::default(),
-        &steps,
-        override_pct,
-        &dynamics,
-        &effective_contour,
-    );
+    let (planned, min_junction_feed_mm_min) =
+        plan_dry_run_preview(&steps, override_pct, &dynamics, &effective_contour);
+    let bounds = plan.bounds_mm.map(|bounds| (bounds.min, bounds.max));
+    let contour_warnings = validate_contour_config(&effective_contour, bounds);
+
+    let (rpm_by_event, first_programmed_rpm) = extract_modal_rpm_by_event(plan);
 
     let segments = planned
-        .segments
         .iter()
         .map(|seg| PreviewSegment {
             x0: to_f32(seg.start_mm.x),
@@ -136,8 +158,13 @@ pub fn build_job_preview(
             event_index: u32::try_from(seg.event_index).unwrap_or(u32::MAX),
             source_line: u32::try_from(seg.source_line).unwrap_or(u32::MAX),
             kind: seg.kind,
-            programmed_feed_mm_min: seg.programmed_feed_mm_min,
+            programmed_feed_mm_min: programmed_feed(
+                &plan.events[seg.event_index].kind,
+                (seg.start_mm.x - seg.end_mm.x).abs() < 1e-6
+                    && (seg.start_mm.y - seg.end_mm.y).abs() < 1e-6,
+            ),
             planned_feed_mm_min: seg.local_planned_feed_mm_min,
+            programmed_rpm: rpm_by_event.get(seg.event_index).copied().flatten(),
             slowdown_cause: seg.slowdown_cause,
         })
         .collect();
@@ -167,12 +194,12 @@ pub fn build_job_preview(
         feed_map_profile_id: profile.id.clone(),
         feed_map_profile_revision: profile.revision,
         feed_map_override_pct: override_pct.clamp(25, 150),
-        spindle_rpm_programmed: extract_programmed_rpm(plan),
+        spindle_rpm_programmed: first_programmed_rpm,
         contour_mode: effective_contour.mode,
         arc_chord_tolerance_mm: effective_contour.arc_chord_tolerance_mm,
         max_announced_deviation_mm,
-        contour_warnings: planned.warnings,
-        min_junction_feed_mm_min: planned.min_junction_feed_mm_min,
+        contour_warnings,
+        min_junction_feed_mm_min,
         segments,
     }
 }

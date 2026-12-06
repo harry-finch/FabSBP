@@ -884,7 +884,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 live.pause_job();
             }
             DaemonRequest::SimResumeJob => {
-                live.resume_job();
+                live.resume_job()?;
             }
             DaemonRequest::SimAbortJob => {
                 live.abort_job_with_signal(stop_already_triggered);
@@ -916,7 +916,12 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                         "aucun fichier .sbp chargé — ouvrez un .sbp avant de démarrer".to_owned(),
                     )
                 })?;
-                live.start_dry_run_job(plan, self.sim.engine.timeline(), &profile)?;
+                live.start_dry_run_job(
+                    plan,
+                    self.sim.engine.timeline(),
+                    &profile,
+                    self.sim.contour_config,
+                )?;
             }
             DaemonRequest::RunPostJobSequence => {
                 live.run_post_job_park(&profile)?;
@@ -2286,11 +2291,18 @@ mod tests {
         let live_path = journal
             .lock()
             .unwrap()
-            .start_job(
+            .start_job_with_contour(
                 10,
                 &plan,
                 &profile,
                 HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+                fabsbp_protocol::motion_planner::ContourConfig {
+                    mode: fabsbp_protocol::motion_planner::ContourMode::Blended {
+                        max_deviation_mm: 0.1,
+                    },
+                    arc_chord_tolerance_mm: 0.04,
+                    envelope_mm: None,
+                },
             )
             .expect("start live journal run 10");
         assert_eq!(journal.lock().unwrap().last_path(), Some(&live_path));
@@ -2318,6 +2330,12 @@ mod tests {
             "foreign run_id Completed must not close run 10"
         );
         let live_replay = load_journal(&live_path).expect("live journal replays cleanly");
+        assert_eq!(
+            live_replay.identity.contour_mode.as_deref(),
+            Some("blended")
+        );
+        assert_eq!(live_replay.identity.contour_tolerance_um, Some(100));
+        assert_eq!(live_replay.identity.arc_chord_tolerance_um, Some(40));
         assert_eq!(live_replay.last_confirmed_event, Some(plan.events[2].id));
         assert!(live_replay.paused_cleanly);
         assert!(!live_replay.completed);

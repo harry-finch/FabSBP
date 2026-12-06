@@ -166,8 +166,8 @@
               <button
                 type="button"
                 role="radio"
-                aria-checked={mock.establishedZSurface === val}
-                class:on={mock.establishedZSurface === val}
+                aria-checked={mock.selectedZSurface === val}
+                class:on={mock.selectedZSurface === val}
                 onclick={() => mock.setZSurface(val as ZSurface)}
               >
                 {lbl}
