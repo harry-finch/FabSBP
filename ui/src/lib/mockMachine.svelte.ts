@@ -170,6 +170,8 @@ class MockMachine {
   completedEventIndex = $state(0);
   preflightBlockers = $state<string[]>([]);
   recoveryPlan = $state.raw<RecoveryPlanDto | null>(null);
+  recoveryRefusalReason = $state<string | null>(null);
+  recoveryJournalFile = $state<string | null>(null);
   etaSnapshot = $state.raw<RuntimeEtaSnapshotDto | null>(null);
   blocksBuffered = $state(0);
   blocksConfirmed = $state(0);
@@ -733,6 +735,23 @@ class MockMachine {
         this.situation !== 'running' &&
         this.situation !== 'alarm'),
   );
+  // En mode réel (`LEVEL 6`), la reprise guidée exige en plus la confiance physique réconciliée (XY + X0/Y0 + Z0) et aucun refus d'identité.
+  canCompleteGuidedRecovery = $derived.by(() => {
+    if (this.recoveryRefusalReason !== null) return false;
+    if (!this.recoveryReady) return false;
+    if (this.liveMode) {
+      return (
+        this.recoveryPlan !== null &&
+        this.liveDryRunUnlocked &&
+        this.motionAvailable &&
+        this.xyHomed &&
+        this.xOriginTrusted &&
+        this.yOriginTrusted &&
+        this.zRefTrusted
+      );
+    }
+    return true;
+  });
   canProbeZ = $derived(this.motionAvailable && this.situation !== 'running' &&
     this.situation !== 'alarm' && (!this.liveMode || (this.in1ZPlateHigh && this.situation !== 'paused')));
   confirmationReady = $derived.by(() => {
@@ -859,6 +878,8 @@ class MockMachine {
     this.workflow = snap.workflow;
     this.preflightBlockers = snap.preflight?.blockers ?? [];
     this.recoveryPlan = snap.recovery_plan;
+    this.recoveryRefusalReason = snap.recovery_refusal_reason ?? null;
+    this.recoveryJournalFile = snap.recovery_journal_file ?? null;
 
     if (preview) {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
@@ -1585,7 +1606,7 @@ class MockMachine {
   }
 
   nudge(axis: 'x' | 'y' | 'z', sign: 1 | -1) {
-    if (this.situation === 'running' || this.situation === 'alarm') return;
+    if (this.situation === 'running' || this.situation === 'alarm' || this.pauseStatus === 'requested') return;
     const delta = this.jogStepMm * sign;
     if (daemon.isTauri) {
       void daemon
@@ -1659,8 +1680,57 @@ class MockMachine {
     ui.toast(t('pause.reentryReadyToast'));
   }
 
+  async dismissInterruptedJournal() {
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({ kind: 'dismiss_interrupted_journal' });
+      } catch (err) {
+        ui.toast(String(err));
+      }
+    }
+    this.recoveryPlan = null;
+    this.recoveryRefusalReason = null;
+    this.recoveryJournalFile = null;
+    if (this.scenario === 'recovery') {
+      this.scenario = this.loadedJob ? 'setup' : 'empty';
+    }
+    ui.toast('Journal interrompu ignoré — vous pouvez préparer un nouveau départ.');
+  }
+
+  async inspectInterruptedJournal() {
+    if (daemon.isTauri) {
+      try {
+        await daemon.sendAction({ kind: 'inspect_interrupted_journal' });
+      } catch (err) {
+        ui.toast(String(err));
+      }
+    }
+  }
+
   async completeGuidedRecovery() {
-    if (!this.recoveryReady || this.liveMode) return;
+    if (!this.canCompleteGuidedRecovery) return;
+    if (this.liveMode) {
+      if (
+        !(await this.confirmStart(
+          () => this.liveMode && this.canCompleteGuidedRecovery,
+        ))
+      ) {
+        return;
+      }
+      if (daemon.isTauri) {
+        try {
+          await daemon.sendAction({
+            kind: 'live_start_guided_recovery',
+            operator_checks_confirmed: true,
+          });
+          this.scenario = 'running';
+          ui.toast('Reprise guidée à vide (LEVEL 6) lancée : SafeZ → XY → Z reprise.');
+        } catch (err) {
+          ui.toast(String(err));
+        }
+      }
+      return;
+    }
     const job = this.loadedJob;
     const stillSimulated = () => !this.liveMode && this.loadedJob === job;
     const surface = this.loadedJob?.declaredZSurface ?? this.resolvedRequirements.required_z_surface;

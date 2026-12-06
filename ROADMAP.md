@@ -20,7 +20,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Planifier l’avance selon les limites de chaque axe, la courbure et les mouvements à venir. Évaluer les rampes en S sur un défaut de vibration reproductible.
 5. **[R-041 Confirmer le palpage Z et le départ du programme](roadmap/items/R-041-confirmer-le-palpage-z-et-le-depart-du-programme.md)** · À tester
    Vérifier la cale, la pince et la surface sous la fraise avant de palper. Confirmer les protections et l’accès à l’arrêt d’urgence avant chaque nouveau départ.
-6. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · Spécifiée · jalon M14
+6. **[R-018 M14 — Validation de la reprise sans usinage](roadmap/items/R-018-m14-validation-de-la-reprise-sans-usinage.md)** · À tester · jalon M14
    Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable.
 7. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · Spécifiée · jalon M15
    Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
@@ -46,6 +46,7 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 - [ ] [A-030](roadmap/actions/A-030-examiner-les-modes-de-contour-et-l-ecart-annonce.md) Examiner les modes de contour et l’écart annoncé dans l’aperçu (R-034) (tester, R-034)
 - [ ] [A-031](roadmap/actions/A-031-verifier-le-profil-dynamique-par-axe-et-le.md) Vérifier le profil dynamique par axe et le comparateur look-ahead hors ligne (R-035) (tester, R-035)
 - [ ] [A-032](roadmap/actions/A-032-essayer-les-confirmations-de-palpage-et-de.md) Essayer les confirmations de palpage et de départ en simulation (tester, R-041)
+- [ ] [A-033](roadmap/actions/A-033-executer-la-campagne-m14-de-reprise-en-air.md) Exécuter la campagne M14 de reprise en l’air (5 scénarios) sur la ShopBot (tester, R-018)
 
 ## Livré
 

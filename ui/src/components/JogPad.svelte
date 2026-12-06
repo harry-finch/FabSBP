@@ -11,7 +11,10 @@
 
   const steps = [0.1, 1, 10, 50];
   const speeds = [10, 25, 50, 85];
-  const disabled = $derived(mock.situation === 'running' || mock.situation === 'alarm');
+  const disabled = $derived(
+    mock.situation === 'running' || mock.situation === 'alarm' || mock.pauseStatus === 'requested',
+  );
+  const continuousBlocked = $derived(disabled || (mock.liveMode && mock.situation === 'paused'));
   let activeKeyCode = $state<string | null>(null);
 
   function selectStep(s: number) {
@@ -22,10 +25,18 @@
   }
 
   function selectContinuous() {
+    if (continuousBlocked) return;
     activeKeyCode = null;
     mock.stopContinuousJog();
     mock.jogContinuous = true;
   }
+
+  $effect(() => {
+    if (mock.liveMode && mock.situation === 'paused' && mock.jogContinuous) {
+      mock.stopContinuousJog();
+      mock.jogContinuous = false;
+    }
+  });
 
   function blurActiveInput() {
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLInputElement) {
@@ -124,7 +135,11 @@
         role="radio"
         aria-checked={mock.jogContinuous}
         class:on={mock.jogContinuous}
+        disabled={continuousBlocked}
         onclick={selectContinuous}
+        use:tip={mock.liveMode && mock.situation === 'paused'
+          ? 'Pendant une pause LEVEL 6, utilisez uniquement le jog pas-à-pas borné.'
+          : ''}
       >
         Continu
       </button>

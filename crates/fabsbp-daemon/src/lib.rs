@@ -12,7 +12,9 @@ pub mod sim_bridge;
 pub mod workflow;
 
 use crate::engine::EngineTelemetry;
-use crate::live_bridge::LiveManualBridge;
+use crate::live_bridge::{
+    evaluate_latest_interrupted_journal, InterruptedJournalAssessment, LiveManualBridge,
+};
 use crate::preflight::PreflightReport;
 use crate::preview::JobPreviewDto;
 use crate::profile_store::{
@@ -101,6 +103,12 @@ pub struct DaemonSnapshot {
     pub engine_telemetry: Option<EngineTelemetry>,
     pub preflight: Option<PreflightReport>,
     pub recovery_plan: Option<RecoveryPlan>,
+    /// Explicit refusal reason when an interrupted durable journal fails identity verification (`M14`).
+    #[serde(default)]
+    pub recovery_refusal_reason: Option<String>,
+    /// File name of the inspected interrupted durable journal, when present (`M14`).
+    #[serde(default)]
+    pub recovery_journal_file: Option<String>,
 }
 
 /// Versioned request envelope sent by CLI or UI clients over local IPC.
@@ -221,6 +229,14 @@ pub enum DaemonRequest {
     RunPostJobSequence,
     TriggerToolChange,
     SimGoToToolChange,
+    /// Re-evaluates the latest interrupted durable journal against the loaded `.sbp`, profile, and contour (`M14`).
+    InspectInterruptedJournal,
+    /// Explicitly dismisses the currently surfaced interrupted/refused durable journal (`M14`).
+    DismissInterruptedJournal,
+    /// Starts a `LEVEL 6` guided recovery dry-run job from the verified `RecoveryPlan` (`M14`).
+    LiveStartGuidedRecovery {
+        operator_checks_confirmed: bool,
+    },
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -285,6 +301,10 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     live_stop_registry: Arc<Mutex<Option<fabsbp_protocol::live_manual::LiveStopHandle>>>,
     usb_presence_cache: Mutex<Option<(Instant, bool, bool)>>,
     profile_placeholder_cache: Mutex<Option<(String, u32, usize)>>,
+    /// Latest interrupted durable journal assessment (`M14` scenarios 4 & 5).
+    interrupted_recovery: Option<InterruptedJournalAssessment>,
+    /// Journals explicitly dismissed by the operator during this daemon session.
+    dismissed_recovery_journals: Vec<PathBuf>,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -315,6 +335,8 @@ impl MachineDaemon<OfflineNullTransport> {
             live_stop_registry: Arc::new(Mutex::new(None)),
             usb_presence_cache: Mutex::new(None),
             profile_placeholder_cache: Mutex::new(None),
+            interrupted_recovery: None,
+            dismissed_recovery_journals: Vec::new(),
         }
     }
 }
@@ -334,7 +356,50 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_stop_registry: Arc::new(Mutex::new(None)),
             usb_presence_cache: Mutex::new(None),
             profile_placeholder_cache: Mutex::new(None),
+            interrupted_recovery: None,
+            dismissed_recovery_journals: Vec::new(),
         }
+    }
+
+    /// Overrides the journals directory used by offline simulation & `M14` recovery inspection (for isolated tests).
+    pub fn set_journals_dir(&mut self, dir: PathBuf) {
+        self.sim.journals_dir = dir;
+    }
+
+    /// Re-evaluates the latest interrupted durable journal against the currently loaded plan,
+    /// profile, contour configuration, and reconciled physical machine state (`M14`).
+    pub fn refresh_interrupted_recovery(&mut self) {
+        if self.has_active_job() {
+            self.interrupted_recovery = None;
+            return;
+        }
+        let Some(plan) = self.sim.engine.plan() else {
+            self.interrupted_recovery = None;
+            return;
+        };
+        let profile = self.sim.engine.profile();
+        let (journals_dir, machine_state, failure_class) = if let Some(ref live) = self.live {
+            (
+                live.journals_dir(),
+                live.current_machine_state(),
+                fabsbp_journal::FailureClass::HostUsbDisconnect,
+            )
+        } else {
+            (
+                self.sim.journals_dir.clone(),
+                self.sim.telemetry().machine_state,
+                fabsbp_journal::FailureClass::HostUsbDisconnect,
+            )
+        };
+        self.interrupted_recovery = evaluate_latest_interrupted_journal(
+            &journals_dir,
+            plan,
+            profile,
+            self.sim.contour_config,
+            &machine_state,
+            failure_class,
+            &self.dismissed_recovery_journals,
+        );
     }
 
     /// Returns the shared immediate-stop registry for the IPC server fast-path.
@@ -482,6 +547,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             engine_telemetry: Some(tel),
             preflight: self.sim.last_preflight.clone(),
             recovery_plan: self.sim.last_recovery_plan.clone(),
+            recovery_refusal_reason: None,
+            recovery_journal_file: None,
         };
         if let Some(ref live) = self.live {
             live.overlay_snapshot(
@@ -489,6 +556,14 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 self.sim.engine.timeline(),
                 self.sim.engine.plan().map(|p| p.plan_sha256.as_str()),
             );
+        }
+        if snap.recovery_plan.is_none() && !self.has_active_job() {
+            if let Some(ref assessment) = self.interrupted_recovery {
+                snap.recovery_plan.clone_from(&assessment.plan);
+                snap.recovery_refusal_reason
+                    .clone_from(&assessment.refusal_reason);
+                snap.recovery_journal_file = Some(assessment.journal_file_name.clone());
+            }
         }
         snap
     }
@@ -645,10 +720,25 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     ));
                 }
                 let preview = self.sim.load_sbp_file(path)?;
+                self.refresh_interrupted_recovery();
                 Ok(DaemonResponse::JobLoaded {
                     snapshot: Box::new(self.snapshot()),
                     preview: Box::new(preview),
                 })
+            }
+            DaemonRequest::InspectInterruptedJournal => {
+                self.refresh_interrupted_recovery();
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::DismissInterruptedJournal => {
+                if let Some(ref assessment) = self.interrupted_recovery {
+                    self.dismissed_recovery_journals
+                        .push(assessment.journal_path.clone());
+                }
+                self.interrupted_recovery = None;
+                self.sim.last_recovery_plan = None;
+                self.refresh_interrupted_recovery();
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::ListProfiles
             | DaemonRequest::GetActiveProfile
@@ -683,6 +773,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                     ));
                 }
                 let document = self.sim.select_profile(path)?;
+                self.refresh_interrupted_recovery();
                 Ok(DaemonResponse::ProfileSelected {
                     snapshot: Box::new(self.snapshot()),
                     document: Box::new(document),
@@ -804,6 +895,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 }
                 self.sim
                     .set_contour_config(mode, *max_deviation_mm, *arc_chord_tolerance_mm)?;
+                self.refresh_interrupted_recovery();
             }
             DaemonRequest::SimToggleDust { active } => {
                 self.sim.dust_active = *active;
@@ -883,6 +975,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             DaemonRequest::SimRequestPause => {
                 live.pause_job();
             }
+            DaemonRequest::SimPrepareReentry => {
+                live.prepare_reentry()?;
+            }
             DaemonRequest::SimResumeJob => {
                 live.resume_job()?;
             }
@@ -906,9 +1001,55 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 }
                 self.sim
                     .set_contour_config(mode, *max_deviation_mm, *arc_chord_tolerance_mm)?;
+                self.refresh_interrupted_recovery();
             }
             DaemonRequest::SimHomeXy => {
                 live.start_home_xy(&profile)?;
+            }
+            DaemonRequest::LiveStartGuidedRecovery {
+                operator_checks_confirmed,
+            } => {
+                self.refresh_interrupted_recovery();
+                if let Some(ref reason) = self
+                    .interrupted_recovery
+                    .as_ref()
+                    .and_then(|a| a.refusal_reason.clone())
+                {
+                    return Err(DaemonError::Ipc(format!(
+                        "reprise refusée par le journal durable : {reason}"
+                    )));
+                }
+                let recovery = self
+                    .interrupted_recovery
+                    .as_ref()
+                    .and_then(|a| a.plan.clone())
+                    .ok_or_else(|| {
+                        DaemonError::Ipc(
+                            "aucun plan de reprise disponible pour le fichier chargé".to_owned(),
+                        )
+                    })?;
+                let plan = self.sim.engine.plan().ok_or_else(|| {
+                    DaemonError::Ipc(
+                        "aucun fichier .sbp chargé — ouvrez un .sbp avant de reprendre".to_owned(),
+                    )
+                })?;
+                let live = self
+                    .live
+                    .as_mut()
+                    .ok_or_else(|| DaemonError::Ipc("session V2xx réelle inactive".to_owned()))?;
+                live.start_recovery_dry_run_job(
+                    plan,
+                    self.sim.engine.timeline(),
+                    &profile,
+                    self.sim.contour_config,
+                    &recovery,
+                    *operator_checks_confirmed,
+                )?;
+                if let Some(ref assessment) = self.interrupted_recovery {
+                    self.dismissed_recovery_journals
+                        .push(assessment.journal_path.clone());
+                }
+                self.interrupted_recovery = None;
             }
             DaemonRequest::SimStartJob => {
                 let plan = self.sim.engine.plan().ok_or_else(|| {

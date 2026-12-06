@@ -13,7 +13,7 @@
 
 use crate::live_constrained_motion::ConstrainedAxis;
 use crate::live_dry_run::{
-    execute_dry_run_job, DryRunControls, LiveDryRunJob, LiveJobEvent, LiveJobPhase,
+    execute_dry_run_job, DryRunControls, LiveDryRunJob, LiveJobEvent, LiveJobPhase, PauseAction,
 };
 use crate::live_readonly::{
     find_unique_device, sanitize_ascii, Cp210xReadOnlyLink, DiscoveredShopBotUsb, ShopBotUsbRole,
@@ -30,6 +30,7 @@ use crate::v2xx::{
 use crate::{ensure_authority, ControllerTransport, ProtocolError};
 use fabsbp_core::{HardwareAuthorityLevel, Point3Mm};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -111,6 +112,12 @@ pub struct LiveV2xxTelemetry {
     /// Compiled plan SHA-256 of the live job this telemetry belongs to (`AUD-107`).
     pub job_plan_sha256: Option<String>,
     pub job_phase: LiveJobPhase,
+    /// `true` once a manual jog has occurred during a confirmed `LEVEL 6` pause (`M14`).
+    pub pause_manual_jog_occurred: bool,
+    /// `true` once controlled re-entry (`SafeZ -> paused XY`) has been verified by `ST50` (`M14`).
+    pub pause_reentry_verified: bool,
+    /// Exact paused machine pose in steps to restore before resuming (`M14`).
+    pub paused_pose_steps: Option<[i32; 3]>,
     /// Preview-only event progress estimated from `ACK6` queue slots (NEVER written as durable confirmation).
     pub job_projected_events: usize,
     /// Physically confirmed event count (`ST50` idle / completed step boundaries only).
@@ -485,6 +492,7 @@ pub struct LiveV2xxManualSession {
     abort_retract_stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     resume_flag: Arc<AtomicBool>,
+    pause_actions: Arc<Mutex<VecDeque<PauseAction>>>,
     feed_override_pct: Arc<AtomicU16>,
     arbitration: Arc<Mutex<WorkerArbitration>>,
     jog_lease: Arc<Mutex<JogLeaseState>>,
@@ -552,6 +560,9 @@ impl LiveV2xxManualSession {
             job_run_id: None,
             job_plan_sha256: None,
             job_phase: LiveJobPhase::Idle,
+            pause_manual_jog_occurred: false,
+            pause_reentry_verified: false,
+            paused_pose_steps: None,
             job_projected_events: 0,
             job_confirmed_events: 0,
             job_total_events: 0,
@@ -572,6 +583,7 @@ impl LiveV2xxManualSession {
         let abort_retract_stop_flag = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let resume_flag = Arc::new(AtomicBool::new(false));
+        let pause_actions = Arc::new(Mutex::new(VecDeque::new()));
         let feed_override_pct = Arc::new(AtomicU16::new(100));
         let arbitration = Arc::new(Mutex::new(WorkerArbitration::default()));
         let jog_lease = Arc::new(Mutex::new(JogLeaseState::default()));
@@ -582,6 +594,7 @@ impl LiveV2xxManualSession {
         let worker_abort_retract_stop = Arc::clone(&abort_retract_stop_flag);
         let worker_pause = Arc::clone(&pause_flag);
         let worker_resume = Arc::clone(&resume_flag);
+        let worker_pause_actions = Arc::clone(&pause_actions);
         let worker_override = Arc::clone(&feed_override_pct);
         let worker_arb = Arc::clone(&arbitration);
         let worker_lease = Arc::clone(&jog_lease);
@@ -596,6 +609,7 @@ impl LiveV2xxManualSession {
                     &worker_abort_retract_stop,
                     &worker_pause,
                     &worker_resume,
+                    &worker_pause_actions,
                     &worker_override,
                     &worker_arb,
                     &worker_lease,
@@ -610,6 +624,7 @@ impl LiveV2xxManualSession {
             abort_retract_stop_flag,
             pause_flag,
             resume_flag,
+            pause_actions,
             feed_override_pct,
             arbitration,
             jog_lease,
@@ -1020,13 +1035,99 @@ impl LiveV2xxManualSession {
         self.pause_flag.load(Ordering::SeqCst)
     }
 
-    /// Accept Resume only while the worker reports a confirmed hold.
+    /// Accept Resume only while the worker reports a confirmed hold and re-entry is verified (`M14`).
     pub fn resume_job(&self) -> Result<(), ProtocolError> {
         let tel = self
             .telemetry
             .lock()
             .map_err(|_| ProtocolError::PreFlightSafetyBlocked("télémétrie indisponible".into()))?;
-        tel.job_phase.request_resume(&self.resume_flag)
+        tel.job_phase.request_resume_checked(
+            tel.pause_manual_jog_occurred,
+            tel.pause_reentry_verified,
+            &self.resume_flag,
+        )
+    }
+
+    /// Enqueues a bounded finite manual jog while a `LEVEL 6` dry-run job is in confirmed pause (`M14`).
+    pub fn enqueue_pause_manual_jog(
+        &self,
+        delta_steps: [i32; 3],
+        cruise_speed_mm_s: f64,
+    ) -> Result<(), ProtocolError> {
+        let tel = self
+            .telemetry
+            .lock()
+            .map_err(|_| ProtocolError::PreFlightSafetyBlocked("télémétrie indisponible".into()))?;
+        if tel.job_phase != LiveJobPhase::Paused {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "jog pendant pause réservé à une pause confirmée".into(),
+            ));
+        }
+        if tel.moving {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "mouvement de pause déjà en cours — attendez l'arrêt".into(),
+            ));
+        }
+        if tel.in4_stop {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "bouton Stop (IN4) actif — jog manuel refusé".into(),
+            ));
+        }
+        drop(tel);
+        let mut queue = self
+            .pause_actions
+            .lock()
+            .map_err(|_| ProtocolError::PreFlightSafetyBlocked("file pause corrompue".into()))?;
+        if !queue.is_empty() {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "une action de pause est déjà en attente".into(),
+            ));
+        }
+        queue.push_back(PauseAction::ManualJog {
+            delta_steps,
+            cruise_speed_mm_s,
+        });
+        Ok(())
+    }
+
+    /// Enqueues controlled re-entry preparation (`SafeZ -> paused XY`, `ST50` verified) during pause (`M14`).
+    pub fn enqueue_pause_prepare_reentry(&self) -> Result<(), ProtocolError> {
+        let tel = self
+            .telemetry
+            .lock()
+            .map_err(|_| ProtocolError::PreFlightSafetyBlocked("télémétrie indisponible".into()))?;
+        if tel.job_phase != LiveJobPhase::Paused {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "préparation de ré-entrée réservée à une pause confirmée".into(),
+            ));
+        }
+        if !tel.pause_manual_jog_occurred {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "aucun jog manuel en pause — reprise directe déjà autorisée".into(),
+            ));
+        }
+        if tel.moving {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "mouvement de pause déjà en cours — attendez l'arrêt".into(),
+            ));
+        }
+        if tel.in4_stop {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "bouton Stop (IN4) actif — préparation ré-entrée refusée".into(),
+            ));
+        }
+        drop(tel);
+        let mut queue = self
+            .pause_actions
+            .lock()
+            .map_err(|_| ProtocolError::PreFlightSafetyBlocked("file pause corrompue".into()))?;
+        if !queue.is_empty() {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "une action de pause est déjà en attente".into(),
+            ));
+        }
+        queue.push_back(PauseAction::PrepareReentry);
+        Ok(())
     }
 
     /// Updates live feed override percentage (`25..=150 %`, cutting segments only, lock-free).
@@ -1370,6 +1471,7 @@ fn run_worker_loop(
     abort_retract_stop_flag: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
     resume_flag: &Arc<AtomicBool>,
+    pause_actions: &Arc<Mutex<VecDeque<PauseAction>>>,
     feed_override_pct: &Arc<AtomicU16>,
     arbitration: &Arc<Mutex<WorkerArbitration>>,
     jog_lease: &Arc<Mutex<JogLeaseState>>,
@@ -1511,22 +1613,42 @@ fn run_worker_loop(
                     pause_flag,
                     resume_flag,
                     feed_override_pct,
+                    pause_actions,
                     event_tx: event_tx.as_ref(),
                 };
                 if let Err(err) = execute_dry_run_job(&mut link, &job, &controls, telemetry) {
+                    let usb_lost =
+                        matches!(err, ProtocolError::Io(_) | ProtocolError::Disconnected);
                     if let Ok(mut guard) = telemetry.lock() {
                         guard.job_run_id = Some(op_id);
                         guard.job_phase = LiveJobPhase::Faulted;
                         guard.moving = false;
+                        guard.pause_manual_jog_occurred = false;
+                        guard.pause_reentry_verified = false;
+                        guard.paused_pose_steps = None;
                         guard.active_operation = None;
+                        if usb_lost {
+                            guard.connected = false;
+                        }
                     }
                     if let Some(ref tx) = event_tx {
-                        let _ = tx.send(LiveJobEvent::Faulted {
-                            run_id: op_id,
-                            detail: err.to_string(),
-                        });
+                        let ev = if usb_lost {
+                            LiveJobEvent::ControllerLost {
+                                run_id: op_id,
+                                detail: err.to_string(),
+                            }
+                        } else {
+                            LiveJobEvent::Faulted {
+                                run_id: op_id,
+                                detail: err.to_string(),
+                            }
+                        };
+                        let _ = tx.send(ev);
                     }
                     record_error(telemetry, err.to_string());
+                    if usb_lost {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {

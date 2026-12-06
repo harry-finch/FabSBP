@@ -388,3 +388,64 @@ test('Manual spindle start requires confirmation, stops immediately, and stays l
     mock.selectScenario('empty');
   }
 });
+
+test('M14 recovery blocks bypass on identity refusal and requires physical trust + L6 + consent in live mode', async () => {
+  mock.selectScenario('setup');
+  try {
+    mock.liveMode = true;
+    mock.liveDryRunUnlocked = true;
+    mock.recoveryChecks = { tool: true, stock: true, rehome: true, clearPath: true };
+
+    // 1. Identity refusal (`M14` scenario 5) strictly blocks guided recovery.
+    mock.recoveryPlan = null;
+    mock.recoveryRefusalReason = 'empreinte SHA-256 du fichier .sbp modifiée';
+    assert.equal(mock.canCompleteGuidedRecovery, false);
+
+    // 2. Valid guided recovery plan still requires full physical trust (XY + X0/Y0 + Z0) in live mode.
+    mock.recoveryRefusalReason = null;
+    mock.recoveryPlan = {
+      strategy: 'guided_recovery',
+      failure_class: 'host_usb_disconnect',
+      last_confirmed_event: 4,
+      resume_from_event_index: 4,
+      resume_event_id: 5,
+      resume_source_line: 10,
+      safety: 'caution',
+      overlap_mm: 0,
+      skipped_non_replayable_hooks: 2,
+      reentry_steps: [],
+      required_operator_checks: [],
+      warnings: [],
+    };
+    mock.xyHomed = false;
+    assert.equal(mock.canCompleteGuidedRecovery, false);
+    mock.xyHomed = true;
+    mock.zRefTrusted = false;
+    assert.equal(mock.canCompleteGuidedRecovery, false);
+    mock.zRefTrusted = true;
+    mock.liveDryRunUnlocked = false;
+    assert.equal(mock.canCompleteGuidedRecovery, false);
+    mock.liveDryRunUnlocked = true;
+    assert.equal(mock.canCompleteGuidedRecovery, true);
+
+    // 3. Launching live guided recovery requires the fresh start confirmation (PPE + E-stop + spindle key OFF).
+    const launch = mock.completeGuidedRecovery();
+    assert.equal(mock.confirmation.kind, 'start');
+    assert.equal(mock.confirmation.spindleKeyMode, 'off');
+    mock.finishConfirmation(false);
+    await launch;
+    assert.equal(mock.confirmation, null);
+
+    // 4. Dismissal clears the recovery state cleanly.
+    await mock.dismissInterruptedJournal();
+    assert.equal(mock.recoveryPlan, null);
+    assert.equal(mock.recoveryRefusalReason, null);
+  } finally {
+    mock.finishConfirmation(false);
+    mock.liveMode = false;
+    mock.liveDryRunUnlocked = false;
+    mock.recoveryPlan = null;
+    mock.recoveryRefusalReason = null;
+    mock.selectScenario('empty');
+  }
+});

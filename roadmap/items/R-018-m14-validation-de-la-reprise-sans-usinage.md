@@ -2,10 +2,10 @@
 id: R-018
 titre: "M14 — Validation de la reprise sans usinage"
 resume: "Éprouver en conditions réelles sans coupe tous les scénarios d’interruption, de perte de confiance et de reprise (rapide ou guidée) à partir du journal durable."
-statut: specifiee
+statut: a-tester
 jalon: M14
 cree: 2026-11-29
-maj: 2026-12-01
+maj: 2026-12-06
 livree:
 ---
 ## But

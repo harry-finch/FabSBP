@@ -30,6 +30,7 @@ use crate::v2xx::{
 use crate::ProtocolError;
 use fabsbp_core::Point3Mm;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -41,15 +42,30 @@ use std::time::{Duration, Instant};
 ///
 /// `EventConfirmed` is ONLY emitted after `ST50` idle confirmation or a completed non-motion
 /// step boundary — NEVER from `ACK6` ring-buffer projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LiveJobEvent {
     Started { run_id: u64 },
     EventConfirmed { run_id: u64, completed_count: usize },
     PauseConfirmed { run_id: u64 },
+    ManualJogDuringPause { run_id: u64, delta_mm: Point3Mm },
+    ReentryPrepared { run_id: u64 },
     Resumed { run_id: u64 },
     Completed { run_id: u64, total_events: usize },
     Aborted { run_id: u64, detail: Option<String> },
+    ControllerLost { run_id: u64, detail: String },
     Faulted { run_id: u64, detail: String },
+}
+
+/// Operator action queued while a `LEVEL 6` dry-run job is in confirmed pause (`M14`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PauseAction {
+    /// Bounded finite jog requested during confirmed pause (locks direct resume until re-entry).
+    ManualJog {
+        delta_steps: [i32; 3],
+        cruise_speed_mm_s: f64,
+    },
+    /// Controlled re-entry preparation (`SafeZ` -> exact paused `XY`, `ST50` verified).
+    PrepareReentry,
 }
 
 /// Live execution phase of an automated `LEVEL 6` dry-run `.sbp` job.
@@ -66,10 +82,26 @@ pub enum LiveJobPhase {
 }
 
 impl LiveJobPhase {
+    #[cfg(test)]
     pub(crate) fn request_resume(self, signal: &AtomicBool) -> Result<(), ProtocolError> {
+        self.request_resume_checked(false, true, signal)
+    }
+
+    pub(crate) fn request_resume_checked(
+        self,
+        manual_jog_occurred: bool,
+        reentry_verified: bool,
+        signal: &AtomicBool,
+    ) -> Result<(), ProtocolError> {
         if self != Self::Paused {
             return Err(ProtocolError::PreFlightSafetyBlocked(
                 "reprise refusée : pause non confirmée".into(),
+            ));
+        }
+        if manual_jog_occurred && !reentry_verified {
+            return Err(ProtocolError::PreFlightSafetyBlocked(
+                "reprise directe refusée : outil déplacé pendant la pause — exécutez « Préparer la ré-entrée (SafeZ → XY) » avant de reprendre"
+                    .into(),
             ));
         }
         signal.store(true, Ordering::SeqCst);
@@ -797,6 +829,7 @@ pub struct DryRunControls<'a> {
     pub pause_flag: &'a Arc<AtomicBool>,
     pub resume_flag: &'a Arc<AtomicBool>,
     pub feed_override_pct: &'a Arc<AtomicU16>,
+    pub pause_actions: &'a Arc<Mutex<VecDeque<PauseAction>>>,
     pub event_tx: Option<&'a mpsc::Sender<LiveJobEvent>>,
 }
 
@@ -1500,6 +1533,7 @@ enum PauseWaitOutcome {
     In4Fault,
 }
 
+#[allow(clippy::too_many_lines)]
 fn wait_while_paused(
     link: &mut Cp210xReadOnlyLink,
     job: &LiveDryRunJob,
@@ -1528,24 +1562,168 @@ fn wait_while_paused(
 
     controls.pause_flag.store(false, Ordering::SeqCst);
     controls.resume_flag.store(false, Ordering::SeqCst);
+    if let Ok(mut queue) = controls.pause_actions.lock() {
+        queue.clear();
+    }
     let op_text = pause_label.map_or_else(
-        || "En pause (LEVEL 6) — Reprendre ou Stop".to_owned(),
+        || "En pause (LEVEL 6) — Reprendre, Jog manuel ou Stop".to_owned(),
         ToOwned::to_owned,
     );
+    let mut manual_jog_occurred = false;
+    let mut reentry_verified = false;
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = false;
         guard.job_phase = LiveJobPhase::Paused;
+        guard.pause_manual_jog_occurred = false;
+        guard.pause_reentry_verified = false;
+        guard.paused_pose_steps = Some(paused_steps);
         guard.active_operation = Some(op_text);
     }
     emit_job_event(controls, LiveJobEvent::PauseConfirmed { run_id });
 
-    // Idle poll 0xE0 at ~10 Hz until Resume or Stop.
+    let xy_reentry_speed =
+        bounded_auxiliary_speed_mm_s(25.0, job.max_xy_mm_s.min(MANUAL_MAX_SPEED_XY_MM_S));
+    let z_reentry_speed =
+        bounded_auxiliary_speed_mm_s(12.0, job.max_z_mm_s.min(MANUAL_MAX_SPEED_Z_MM_S));
+
+    // Idle poll 0xE0 at ~10 Hz until Resume, Stop, or a bounded pause-intervention action (`M14`).
     loop {
         if controls.stop_flag.load(Ordering::SeqCst) {
             return Ok(PauseWaitOutcome::Aborted);
         }
+
+        let next_action = controls
+            .pause_actions
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        if let Some(action) = next_action {
+            match action {
+                PauseAction::ManualJog {
+                    delta_steps,
+                    cruise_speed_mm_s,
+                } => {
+                    manual_jog_occurred = true;
+                    reentry_verified = false;
+                    let delta_mm = steps_to_mm(delta_steps);
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.moving = true;
+                        guard.pause_manual_jog_occurred = true;
+                        guard.pause_reentry_verified = false;
+                        guard.active_operation = Some("Pause — jog manuel en cours...".to_owned());
+                    }
+                    emit_job_event(
+                        controls,
+                        LiveJobEvent::ManualJogDuringPause { run_id, delta_mm },
+                    );
+                    execute_move_segments(
+                        link,
+                        &[ManualMoveSegment {
+                            delta_steps,
+                            cruise_speed_mm_s,
+                        }],
+                        controls.stop_flag,
+                        telemetry,
+                    )?;
+                    if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+                        return Ok(PauseWaitOutcome::In4Fault);
+                    }
+                    if controls.stop_flag.load(Ordering::SeqCst) {
+                        return Ok(PauseWaitOutcome::Aborted);
+                    }
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.moving = false;
+                        guard.active_operation = Some(
+                            "Pause — outil déplacé (préparer la ré-entrée SafeZ → XY avant reprise)"
+                                .to_owned(),
+                        );
+                    }
+                }
+                PauseAction::PrepareReentry => {
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.moving = true;
+                        guard.active_operation =
+                            Some("Pause — préparation ré-entrée (SafeZ → XY)...".to_owned());
+                    }
+                    safe_retract_z(
+                        link,
+                        job.safe_z_machine_steps,
+                        job.max_z_mm_s,
+                        controls.stop_flag,
+                        telemetry,
+                    )?;
+                    if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+                        return Ok(PauseWaitOutcome::In4Fault);
+                    }
+                    if controls.stop_flag.load(Ordering::SeqCst) {
+                        return Ok(PauseWaitOutcome::Aborted);
+                    }
+                    let cur = telemetry.lock().map_or(paused_steps, |g| g.axis_steps);
+                    let dx = paused_steps[0] - cur[0];
+                    let dy = paused_steps[1] - cur[1];
+                    if dx != 0 || dy != 0 {
+                        execute_move_segments(
+                            link,
+                            &[ManualMoveSegment {
+                                delta_steps: [dx, dy, 0],
+                                cruise_speed_mm_s: xy_reentry_speed,
+                            }],
+                            controls.stop_flag,
+                            telemetry,
+                        )?;
+                    }
+                    if telemetry.lock().is_ok_and(|g| g.in4_stop) {
+                        return Ok(PauseWaitOutcome::In4Fault);
+                    }
+                    if controls.stop_flag.load(Ordering::SeqCst) {
+                        return Ok(PauseWaitOutcome::Aborted);
+                    }
+                    let st_check = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
+                    if st_check.outputs_low != 0 {
+                        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                            "sorties non nulles après préparation ré-entrée : OUT=0x{:02X}",
+                            st_check.outputs_low
+                        )));
+                    }
+                    if st_check.axis_steps[0] != paused_steps[0]
+                        || st_check.axis_steps[1] != paused_steps[1]
+                    {
+                        return Err(ProtocolError::PreFlightSafetyBlocked(format!(
+                            "ré-entrée XY non confirmée par ST50 : attendu ({}, {}), observé ({}, {})",
+                            paused_steps[0],
+                            paused_steps[1],
+                            st_check.axis_steps[0],
+                            st_check.axis_steps[1]
+                        )));
+                    }
+                    reentry_verified = true;
+                    if let Ok(mut guard) = telemetry.lock() {
+                        guard.moving = false;
+                        guard.inputs_low = st_check.inputs_low;
+                        guard.inputs_high = st_check.inputs_high;
+                        guard.outputs_low = st_check.outputs_low;
+                        guard.in4_stop = st_check.in4_stop_triggered();
+                        guard.axis_steps = st_check.axis_steps;
+                        guard.last_st50_axis_steps = st_check.axis_steps;
+                        guard.position_mm = steps_to_mm(st_check.axis_steps);
+                        guard.position_provenance = PositionProvenance::ControllerSt50;
+                        guard.pause_reentry_verified = true;
+                        guard.active_operation = Some(
+                            "Pause — ré-entrée prête (XY vérifié à SafeZ, prêt à reprendre)"
+                                .to_owned(),
+                        );
+                    }
+                    emit_job_event(controls, LiveJobEvent::ReentryPrepared { run_id });
+                }
+            }
+            continue;
+        }
+
         if controls.resume_flag.load(Ordering::SeqCst) {
             controls.resume_flag.store(false, Ordering::SeqCst);
+            if manual_jog_occurred && !reentry_verified {
+                continue;
+            }
             break;
         }
         let st = exchange_st50(link, &V2xxControlCommand::PollStatus)?;
@@ -1571,6 +1749,9 @@ fn wait_while_paused(
     if let Ok(mut guard) = telemetry.lock() {
         guard.moving = true;
         guard.job_phase = LiveJobPhase::Running;
+        guard.pause_manual_jog_occurred = false;
+        guard.pause_reentry_verified = false;
+        guard.paused_pose_steps = None;
         guard.active_operation = Some("Reprise — retour à la position de pause...".to_owned());
     }
     emit_job_event(controls, LiveJobEvent::Resumed { run_id });
@@ -1578,10 +1759,6 @@ fn wait_while_paused(
     let mut reentry = Vec::new();
     let dx = paused_steps[0] - cur[0];
     let dy = paused_steps[1] - cur[1];
-    let xy_reentry_speed =
-        bounded_auxiliary_speed_mm_s(25.0, job.max_xy_mm_s.min(MANUAL_MAX_SPEED_XY_MM_S));
-    let z_reentry_speed =
-        bounded_auxiliary_speed_mm_s(12.0, job.max_z_mm_s.min(MANUAL_MAX_SPEED_Z_MM_S));
     if dx != 0 || dy != 0 {
         reentry.push(ManualMoveSegment {
             delta_steps: [dx, dy, 0],
@@ -2384,6 +2561,16 @@ mod contour_hold_tests {
             assert!(phase.request_resume(&signal).is_err());
             assert!(!signal.load(Ordering::SeqCst));
         }
+        // Manual jog during confirmed pause locks direct resume until re-entry is verified (`M14`).
+        assert!(LiveJobPhase::Paused
+            .request_resume_checked(true, false, &signal)
+            .is_err());
+        assert!(!signal.load(Ordering::SeqCst));
+        LiveJobPhase::Paused
+            .request_resume_checked(true, true, &signal)
+            .unwrap();
+        assert!(signal.load(Ordering::SeqCst));
+        signal.store(false, Ordering::SeqCst);
         LiveJobPhase::Paused.request_resume(&signal).unwrap();
         assert!(signal.load(Ordering::SeqCst));
     }

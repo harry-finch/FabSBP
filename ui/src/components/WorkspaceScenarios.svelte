@@ -95,81 +95,162 @@
 {:else if mock.scenario === 'recovery'}
   <div class="doc-stage">
     <div class="card">
-      <div class="rec-badge">
-        <ShieldAlert size={14} />
-        <span>{recoveryBadgeLabel}</span>
-      </div>
-      <h2>{t('recovery.title')}</h2>
-
-      <div class="grid2">
-        <div class="box">
-          <dl class="kv">
-            <dt>{t('recovery.lastEvent')}</dt>
-            <dd class="mono">
-              {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.last_confirmed_event) : 'E001890'}
-            </dd>
-            <dt>Reprendre à partir de</dt>
-            <dd class="mono">
-              {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.resume_event_id) : 'E001891'}
-            </dd>
-            <dt>{t('recovery.sourceLine')}</dt>
-            <dd class="tabular">
-              {mock.recoveryPlan?.resume_source_line ?? 1942} ({mock.loadedJob?.name ?? 'tr9.sbp'})
-            </dd>
-            <dt>{t('recovery.entryPoint')}</dt>
-            <dd class="ok-txt">
-              {mock.recoveryPlan
-                ? mock.recoveryPlan.strategy === 'fast_resume'
-                  ? 'Reprise rapide'
-                  : 'Reprise guidée'
-                : 'R017'}
-            </dd>
-          </dl>
-          {#if mock.recoveryPlan && mock.recoveryPlan.warnings.length > 0}
-            <ul class="reentry-list">
-              {#each mock.recoveryPlan.warnings as warning, wIdx (wIdx)}
-                <li>{warning}</li>
-              {/each}
-            </ul>
-          {/if}
-          {#if mock.recoveryPlan && mock.recoveryPlan.reentry_steps.length > 0}
-            <ol class="reentry-list">
-              {#each mock.recoveryPlan.reentry_steps as step, sIdx (sIdx)}
-                <li>{formatReentryStep(step)}</li>
-              {/each}
-            </ol>
-          {:else}
-            <p class="sub mt">{t('recovery.entryDetail')}</p>
-          {/if}
+      {#if mock.recoveryRefusalReason}
+        <div class="rec-badge refused">
+          <ShieldAlert size={14} />
+          <span>Reprise refusée · Journal incompatible</span>
         </div>
-
-        <div class="box">
-          <h3>{t('recovery.checksTitle')}</h3>
-          <div class="checks">
-            <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.tool} /><span>{t('recovery.checkTool')}</span></label>
-            <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.stock} /><span>{t('recovery.checkStock')}</span></label>
-            <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.rehome} /><span>{t('recovery.checkRehome')}</span></label>
-            <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.clearPath} /><span>{t('recovery.checkClear')}</span></label>
+        <h2>Reprise impossible — identité modifiée</h2>
+        <div class="refusal-box" role="alert">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>{mock.recoveryRefusalReason}</strong>
+            {#if mock.recoveryJournalFile}
+              <p class="sub">Journal inspecté : <span class="mono">{mock.recoveryJournalFile}</span></p>
+            {/if}
+            <p class="sub">
+              Par sécurité, aucun contournement n’est possible : restaurez le fichier .sbp, le profil et le mode de contour d’origine, ou ignorez ce journal pour repartir à zéro.
+            </p>
           </div>
         </div>
-      </div>
+        <div class="rec-actions">
+          <button class="btn" type="button" onclick={() => void mock.dismissInterruptedJournal()}>
+            Ignorer ce journal et repartir à zéro
+          </button>
+          <button class="btn primary" type="button" disabled>
+            <CheckCircle2 size={15} />
+            Reprise bloquée
+          </button>
+        </div>
+      {:else}
+        <div class="rec-badge">
+          <ShieldAlert size={14} />
+          <span>{recoveryBadgeLabel}</span>
+        </div>
+        <h2>{t('recovery.title')}</h2>
+        {#if mock.recoveryJournalFile}
+          <p class="sub">Journal durable : <span class="mono">{mock.recoveryJournalFile}</span></p>
+        {/if}
 
-      <div class="rec-actions">
-        <button
-          class="btn primary safety-start"
-          type="button"
-          disabled={!mock.recoveryReady}
-          onclick={() => mock.completeGuidedRecovery()}
-        >
-          <CheckCircle2 size={15} />
-          {t('recovery.submitBtn')}
-        </button>
-      </div>
+        <div class="grid2">
+          <div class="box">
+            <dl class="kv">
+              <dt>{t('recovery.lastEvent')}</dt>
+              <dd class="mono">
+                {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.last_confirmed_event) : 'E001890'}
+              </dd>
+              <dt>Reprendre à partir de</dt>
+              <dd class="mono">
+                {mock.recoveryPlan ? formatEventId(mock.recoveryPlan.resume_event_id) : 'E001891'}
+              </dd>
+              <dt>{t('recovery.sourceLine')}</dt>
+              <dd class="tabular">
+                {mock.recoveryPlan?.resume_source_line ?? 1942} ({mock.loadedJob?.name ?? 'tr9.sbp'})
+              </dd>
+              <dt>{t('recovery.entryPoint')}</dt>
+              <dd class="ok-txt">
+                {mock.recoveryPlan
+                  ? mock.recoveryPlan.strategy === 'fast_resume'
+                    ? 'Reprise rapide'
+                    : 'Reprise guidée'
+                  : 'R017'}
+              </dd>
+            </dl>
+            {#if mock.recoveryPlan && mock.recoveryPlan.warnings.length > 0}
+              <ul class="reentry-list">
+                {#each mock.recoveryPlan.warnings as warning, wIdx (wIdx)}
+                  <li>{warning}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if mock.recoveryPlan && mock.recoveryPlan.reentry_steps.length > 0}
+              <ol class="reentry-list">
+                {#each mock.recoveryPlan.reentry_steps as step, sIdx (sIdx)}
+                  <li>{formatReentryStep(step)}</li>
+                {/each}
+              </ol>
+            {:else}
+              <p class="sub mt">{t('recovery.entryDetail')}</p>
+            {/if}
+          </div>
+
+          <div class="box">
+            <h3>{t('recovery.checksTitle')}</h3>
+            {#if mock.liveMode}
+              <p class="sub">
+                Prérequis réels LEVEL 6 :
+                XY {mock.xyHomed ? 'OK' : 'à faire'} ·
+                X0/Y0 {mock.xOriginTrusted && mock.yOriginTrusted ? 'OK' : 'à faire'} ·
+                Z0 {mock.zRefTrusted ? 'OK' : 'à faire'} ·
+                {mock.liveDryRunUnlocked ? 'L6 déverrouillé' : 'L6 verrouillé'}
+              </p>
+            {/if}
+            <div class="checks">
+              <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.tool} /><span>{t('recovery.checkTool')}</span></label>
+              <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.stock} /><span>{t('recovery.checkStock')}</span></label>
+              <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.rehome} /><span>{t('recovery.checkRehome')}</span></label>
+              <label class="chk"><input type="checkbox" bind:checked={mock.recoveryChecks.clearPath} /><span>{t('recovery.checkClear')}</span></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="rec-actions">
+          {#if mock.liveMode}
+            <button class="btn" type="button" onclick={() => mock.selectScenario('setup')}>
+              Retour au poste (refaire XY / Z0)
+            </button>
+            <button class="btn" type="button" onclick={() => void mock.dismissInterruptedJournal()}>
+              Ignorer ce journal
+            </button>
+          {/if}
+          <button
+            class="btn primary safety-start"
+            type="button"
+            disabled={!mock.canCompleteGuidedRecovery}
+            onclick={() => void mock.completeGuidedRecovery()}
+          >
+            <CheckCircle2 size={15} />
+            {mock.liveMode ? 'Lancer la reprise guidée (à vide L6)' : t('recovery.submitBtn')}
+          </button>
+        </div>
+      {/if}
     </div>
   </div>
 {:else}
   <div class="canvas-col">
     <WorkflowChecklist {onOpenDiagram} />
+    {#if mock.situation !== 'running' && mock.situation !== 'paused'}
+      {#if mock.recoveryRefusalReason}
+        <div class="refusal-banner" role="alert">
+          <ShieldAlert size={16} />
+          <div class="ib-copy">
+            <strong>Reprise refusée ({mock.recoveryJournalFile ?? 'journal interrompu'})</strong>
+            <span>{mock.recoveryRefusalReason}</span>
+          </div>
+          <button class="btn" type="button" onclick={() => void mock.dismissInterruptedJournal()}>
+            Ignorer ce journal
+          </button>
+        </div>
+      {:else if mock.recoveryPlan}
+        <div class="intervention-banner" role="status">
+          <RotateCcw size={16} />
+          <div class="ib-copy">
+            <strong>
+              Tâche interrompue détectée ({mock.recoveryPlan.strategy === 'fast_resume' ? 'Reprise rapide' : 'Reprise guidée'})
+            </strong>
+            <span>
+              Dernier événement confirmé : {formatEventId(mock.recoveryPlan.last_confirmed_event)} · reprise à partir de {formatEventId(mock.recoveryPlan.resume_event_id)} (ligne {mock.recoveryPlan.resume_source_line})
+            </span>
+          </div>
+          <button class="btn" type="button" onclick={() => void mock.dismissInterruptedJournal()}>
+            Ignorer
+          </button>
+          <button class="btn primary" type="button" onclick={() => mock.selectScenario('recovery')}>
+            Ouvrir la reprise
+          </button>
+        </div>
+      {/if}
+    {/if}
     {#if mock.situation === 'paused'}
       {#if mock.joggedDuringPause}
         <div class="intervention-banner" role="alert">
@@ -221,6 +302,34 @@
     border: 1px solid var(--warning-border);
     border-radius: var(--radius-lg);
     color: var(--warning);
+  }
+
+  .refusal-banner {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s2) var(--s3);
+    background: var(--danger-tint);
+    border: 1px solid var(--danger-border);
+    border-radius: var(--radius-lg);
+    color: var(--danger-text);
+  }
+
+  .rec-badge.refused {
+    background: var(--danger-tint);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .refusal-box {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--s2);
+    padding: var(--s3);
+    background: var(--danger-tint);
+    border: 1px solid var(--danger-border);
+    border-radius: var(--radius);
+    color: var(--danger-text);
   }
 
   .pause-state-banner {

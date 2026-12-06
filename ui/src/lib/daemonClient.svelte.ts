@@ -198,6 +198,8 @@ export interface DaemonSnapshotDto {
   engine_telemetry: EngineTelemetryDto | null;
   preflight: PreflightReportDto | null;
   recovery_plan: RecoveryPlanDto | null;
+  recovery_refusal_reason?: string | null;
+  recovery_journal_file?: string | null;
 }
 
 export interface WorkshopFixtureInfo {

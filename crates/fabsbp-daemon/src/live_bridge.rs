@@ -10,8 +10,8 @@ use fabsbp_core::{
     Point3Mm, TrustLevel, ZEstablishmentMethod, ZReferenceSurface,
 };
 use fabsbp_journal::{
-    allocate_unique_journal_path, default_journal_dir, AppendJournal, JobIdentity,
-    JournalRecordKind,
+    allocate_unique_journal_path, default_journal_dir, load_journal, plan_recovery, AppendJournal,
+    FailureClass, JobIdentity, JournalError, JournalRecordKind, RecoveryPlan, RecoveryStrategy,
 };
 use fabsbp_profile::MachineProfile;
 use fabsbp_protocol::live_constrained_motion::ConstrainedAxis;
@@ -30,7 +30,7 @@ use fabsbp_sbp::{
     compute_runtime_eta, ExecutionEventKind, ExecutionPlan, JobTimeline, SpindleIntent,
 };
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -166,14 +166,18 @@ impl LiveJournalState {
     /// Because every run keeps its own open writer in `self.runs` until its terminal event is
     /// processed (`AUD-104`), a newly started job B never drops A's pending `Completed` flush,
     /// AND A's terminal event can never close or corrupt B!
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn apply_worker_event(&mut self, event: &LiveJobEvent) {
         let ev_run_id = match event {
             LiveJobEvent::Started { run_id }
             | LiveJobEvent::EventConfirmed { run_id, .. }
             | LiveJobEvent::PauseConfirmed { run_id }
+            | LiveJobEvent::ManualJogDuringPause { run_id, .. }
+            | LiveJobEvent::ReentryPrepared { run_id }
             | LiveJobEvent::Resumed { run_id }
             | LiveJobEvent::Completed { run_id, .. }
             | LiveJobEvent::Aborted { run_id, .. }
+            | LiveJobEvent::ControllerLost { run_id, .. }
             | LiveJobEvent::Faulted { run_id, .. } => *run_id,
         };
         if !self.runs.contains_key(&ev_run_id) {
@@ -211,6 +215,25 @@ impl LiveJournalState {
             }
             LiveJobEvent::PauseConfirmed { .. } => {
                 let _ = self.append_to_run(ev_run_id, JournalRecordKind::PauseConfirmed, true);
+            }
+            LiveJobEvent::ManualJogDuringPause { .. } => {
+                let _ = self.append_to_run(
+                    ev_run_id,
+                    JournalRecordKind::ManualInterventionDuringPause,
+                    true,
+                );
+            }
+            LiveJobEvent::ReentryPrepared { .. } => {
+                let _ = self.append_to_run(
+                    ev_run_id,
+                    JournalRecordKind::WorkflowStepExecuted {
+                        sequence: "pause_reentry".to_owned(),
+                        step_index: 0,
+                        action: "reentry_prepared".to_owned(),
+                        detail: "SafeZ -> XY de pause vérifié par ST50".to_owned(),
+                    },
+                    true,
+                );
             }
             LiveJobEvent::Resumed { .. } => {
                 let _ = self.append_to_run(ev_run_id, JournalRecordKind::Resumed, true);
@@ -257,7 +280,7 @@ impl LiveJournalState {
                     self.latest_run_id = self.runs.keys().next_back().copied();
                 }
             }
-            LiveJobEvent::Faulted { .. } => {
+            LiveJobEvent::ControllerLost { .. } | LiveJobEvent::Faulted { .. } => {
                 let _ = self.append_to_run(ev_run_id, JournalRecordKind::ControllerLost, true);
                 self.runs.remove(&ev_run_id);
                 if self.latest_run_id == Some(ev_run_id) {
@@ -500,6 +523,13 @@ impl LiveManualBridge {
                 "jog XY",
             )?
         };
+
+        if tel.job_phase == LiveJobPhase::Paused {
+            return self
+                .session
+                .enqueue_pause_manual_jog(delta_steps, cruise)
+                .map_err(|e| DaemonError::Ipc(e.to_string()));
+        }
 
         self.session
             .enqueue_move_segments(vec![ManualMoveSegment {
@@ -958,6 +988,199 @@ impl LiveManualBridge {
         self.session.pause_job();
     }
 
+    /// Prepares safe re-entry (`SafeZ -> paused XY`, `ST50` verified) after manual jog during pause (`M14`).
+    pub fn prepare_reentry(&self) -> Result<(), DaemonError> {
+        self.session
+            .enqueue_pause_prepare_reentry()
+            .map_err(|e| DaemonError::Ipc(e.to_string()))
+    }
+
+    /// Returns the durable journal directory used by live runs.
+    #[must_use]
+    pub fn journals_dir(&self) -> PathBuf {
+        self.journal
+            .lock()
+            .map_or_else(|_| default_journal_dir(), |g| g.journals_dir.clone())
+    }
+
+    /// Returns the live reconciled physical `MachineState` snapshot used for recovery planning (`M14`).
+    #[must_use]
+    pub fn current_machine_state(&self) -> MachineState {
+        let tel = self.session.telemetry();
+        let mut machine_state = self.machine_state.clone();
+        let faulted = !tel.connected || tel.in4_stop || tel.job_phase == LiveJobPhase::Faulted;
+        if faulted {
+            let reason = if !tel.connected {
+                "perte de liaison USB contrôleur V2xx".to_owned()
+            } else if tel.in4_stop {
+                "arrêt d'urgence Stop (IN4) déclenché".to_owned()
+            } else {
+                "défaut d'exécution live".to_owned()
+            };
+            let inv = TrustLevel::Invalidated { reason };
+            machine_state.homed_axes.insert(Axis::X, inv.clone());
+            machine_state.homed_axes.insert(Axis::Y, inv.clone());
+            machine_state.xy_work_origin_trust = inv.clone();
+            machine_state.x_work_origin_trust = inv.clone();
+            machine_state.y_work_origin_trust = inv.clone();
+            machine_state.z_reference_trust = inv;
+        } else {
+            if tel.homing_xy_completed {
+                machine_state
+                    .homed_axes
+                    .insert(Axis::X, TrustLevel::Trusted);
+                machine_state
+                    .homed_axes
+                    .insert(Axis::Y, TrustLevel::Trusted);
+            }
+            let (z_trust, z_surface, z_method, _) = resolve_live_z_state(
+                &self.machine_state,
+                self.pending_z_probe,
+                tel.z_probe_completed,
+                tel.z_probe_completed_op_id,
+            );
+            machine_state.z_reference_trust = z_trust;
+            machine_state.z_reference_surface = z_surface;
+            machine_state.z_establishment_method = z_method;
+        }
+        machine_state.estop_active = Some(tel.in4_stop);
+        machine_state.spindle_physically_stopped_known = false;
+        machine_state
+    }
+
+    /// Starts a `LEVEL 6` guided recovery dry-run job from an inspected `RecoveryPlan` (`M14`).
+    ///
+    /// Strictly enforces:
+    /// - `LEVEL 6` unlocked (`OUT == 0x00`),
+    /// - `operator_checks_confirmed == true`,
+    /// - full physical trust (`XY homed`, `X0`, `Y0`, `Z0`) reconciled after fault/disconnect,
+    /// - plan bounds inside machine envelope,
+    /// - zero replay of setup hooks (`C2`/`C3`/`C9`) + controlled `SafeZ -> XY -> Z` re-entry.
+    #[allow(clippy::too_many_lines)]
+    pub fn start_recovery_dry_run_job(
+        &mut self,
+        plan: &ExecutionPlan,
+        timeline: Option<&JobTimeline>,
+        profile: &MachineProfile,
+        contour_config: ContourConfig,
+        recovery: &RecoveryPlan,
+        operator_checks_confirmed: bool,
+    ) -> Result<(), DaemonError> {
+        if !self.dry_run_unlocked {
+            return Err(DaemonError::Ipc(
+                "reprise guidée LEVEL 6 verrouillée — déverrouillez d'abord « Exécution à vide (LEVEL 6) »"
+                    .to_owned(),
+            ));
+        }
+        if !operator_checks_confirmed {
+            return Err(DaemonError::Ipc(
+                "toutes les vérifications opérateur de reprise doivent être confirmées avant de repartir"
+                    .to_owned(),
+            ));
+        }
+        let tel = self.session.telemetry();
+        if !tel.connected {
+            return Err(DaemonError::Ipc(
+                "contrôleur ShopBot V2xx déconnecté — reconnectez avant de lancer la reprise"
+                    .to_owned(),
+            ));
+        }
+        if tel.in4_stop {
+            return Err(DaemonError::Ipc(
+                "bouton Stop (IN4) actif — relâchez-le avant la reprise".to_owned(),
+            ));
+        }
+        if tel.outputs_low != 0 {
+            return Err(DaemonError::Ipc(format!(
+                "sorties contrôleur non nulles (OUT=0x{:02X}) — reprise LEVEL 6 refusée",
+                tel.outputs_low
+            )));
+        }
+        let ms = self.current_machine_state();
+        if recovery.strategy == RecoveryStrategy::GuidedRecovery {
+            if ms.homed_axes.get(&Axis::X) != Some(&TrustLevel::Trusted)
+                || ms.homed_axes.get(&Axis::Y) != Some(&TrustLevel::Trusted)
+            {
+                return Err(DaemonError::Ipc(
+                    "reprise guidée refusée : référencement XY (IN2/IN3) requis avant de repartir"
+                        .to_owned(),
+                ));
+            }
+            if ms.x_work_origin_trust != TrustLevel::Trusted
+                || ms.y_work_origin_trust != TrustLevel::Trusted
+            {
+                return Err(DaemonError::Ipc(
+                    "reprise guidée refusée : origine travail X0/Y0 requise avant de repartir"
+                        .to_owned(),
+                ));
+            }
+            if ms.z_reference_trust != TrustLevel::Trusted {
+                return Err(DaemonError::Ipc(
+                    "reprise guidée refusée : référence Z0 requise avant de repartir".to_owned(),
+                ));
+            }
+        }
+        let origin = self.effective_work_origin(&tel);
+        let env = &profile.capabilities.envelope_mm;
+        if let Some(bounds) = &plan.bounds_mm {
+            let min_x = origin.x + bounds.min.x;
+            let max_x = origin.x + bounds.max.x;
+            let min_y = origin.y + bounds.min.y;
+            let max_y = origin.y + bounds.max.y;
+            if min_x < -0.5
+                || max_x > env.x_max_mm.value() + 0.5
+                || min_y < -0.5
+                || max_y > env.y_max_mm.value() + 0.5
+            {
+                return Err(DaemonError::Ipc(format!(
+                    "reprise refusée : le trajet déborde du plateau (X=[{min_x:.1}..{max_x:.1}], Y=[{min_y:.1}..{max_y:.1}])"
+                )));
+            }
+        }
+
+        let token = self
+            .session
+            .reserve_dry_run_job(self.authority())
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        let run_id = token.op_id();
+
+        let job = build_live_dry_run_recovery_job(
+            run_id,
+            plan,
+            timeline,
+            profile,
+            origin,
+            tel.position_mm,
+            contour_config,
+            recovery,
+        )?;
+
+        {
+            let mut guard = self
+                .journal
+                .lock()
+                .map_err(|_| DaemonError::Ipc("verrou journal durable corrompu".to_owned()))?;
+            guard.start_job_with_contour(
+                run_id,
+                plan,
+                profile,
+                self.authority(),
+                contour_config,
+            )?;
+        }
+
+        if let Err(err) =
+            self.session
+                .launch_reserved_dry_run_job(token, job, self.journal_event_tx.clone())
+        {
+            if let Ok(mut guard) = self.journal.lock() {
+                guard.abort_and_close_run(run_id);
+            }
+            return Err(DaemonError::Ipc(err.to_string()));
+        }
+        Ok(())
+    }
+
     /// Resumes a `LEVEL 6` dry-run job ONLY once pause has been physically confirmed (`R-040`).
     pub fn resume_job(&self) -> Result<(), DaemonError> {
         self.session
@@ -1112,28 +1335,7 @@ impl LiveManualBridge {
             .reported_outputs
             .insert(4, (tel.outputs_low & 0x08) != 0);
 
-        let mut machine_state = self.machine_state.clone();
-        if tel.homing_xy_completed {
-            machine_state
-                .homed_axes
-                .insert(Axis::X, TrustLevel::Trusted);
-            machine_state
-                .homed_axes
-                .insert(Axis::Y, TrustLevel::Trusted);
-        }
-        let (z_trust, z_surface, z_method, _) = resolve_live_z_state(
-            &self.machine_state,
-            self.pending_z_probe,
-            tel.z_probe_completed,
-            tel.z_probe_completed_op_id,
-        );
-        machine_state.z_reference_trust = z_trust;
-        machine_state.z_reference_surface = z_surface;
-        machine_state.z_establishment_method = z_method;
-        machine_state.estop_active = Some(tel.in4_stop);
-        // Never infer physical spindle stillness solely from OUT1==0 without COM7 Modbus evidence (`AUD-007`).
-        machine_state.spindle_physically_stopped_known = false;
-        snap.machine_state = machine_state;
+        snap.machine_state = self.current_machine_state();
 
         let job_applies_to_loaded = live_job_matches_loaded_plan(
             tel.job_phase,
@@ -1155,6 +1357,16 @@ impl LiveManualBridge {
                     ExecutionLifecycle::PauseRequested
                 }
                 LiveJobPhase::Running => ExecutionLifecycle::Running,
+                LiveJobPhase::Paused
+                    if tel.pause_manual_jog_occurred && !tel.pause_reentry_verified =>
+                {
+                    ExecutionLifecycle::ManualIntervention
+                }
+                LiveJobPhase::Paused
+                    if tel.pause_manual_jog_occurred && tel.pause_reentry_verified =>
+                {
+                    ExecutionLifecycle::ResumePreparation
+                }
                 LiveJobPhase::Paused => ExecutionLifecycle::PauseConfirmed,
                 LiveJobPhase::Completed => ExecutionLifecycle::Completed,
                 LiveJobPhase::Aborted => ExecutionLifecycle::Aborted,
@@ -1226,6 +1438,8 @@ impl LiveManualBridge {
         if let Some(ref mut engine_tel) = snap.engine_telemetry {
             engine_tel.lifecycle = snap.execution_state.lifecycle;
             engine_tel.feed_override_pct = tel.feed_override_pct;
+            engine_tel.manual_jog_during_pause = tel.pause_manual_jog_occurred;
+            engine_tel.reentry_verified = tel.pause_reentry_verified;
             engine_tel.blocks_buffered_total = tel.blocks_buffered_total;
             engine_tel.blocks_confirmed_total = tel.blocks_confirmed_total;
             engine_tel.work_origin_machine_mm = effective_origin;
@@ -1414,6 +1628,255 @@ pub fn build_live_dry_run_job(
     })
 }
 
+/// Result of evaluating the latest interrupted durable journal against the active `.sbp`,
+/// machine profile, and contour settings (`M14` scenarios 4 & 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedJournalAssessment {
+    pub journal_path: PathBuf,
+    pub journal_file_name: String,
+    pub plan: Option<RecoveryPlan>,
+    pub refusal_reason: Option<String>,
+}
+
+/// Scans `journals_dir` for the most recent interrupted (non-completed) durable journal and
+/// evaluates it against `plan`, `profile`, `contour_config`, and `current_machine_state`.
+///
+/// - Returns `plan: Some(_)` when recovery is possible (`FastResume` or `GuidedRecovery`).
+/// - Returns `refusal_reason: Some(_)` when identity verification fails (`.sbp`, profile, or
+///   contour changed — `M14` scenario 5), so the UI can block bypass and display the exact cause.
+/// - Returns `None` when no unfinished journal exists or all candidates were dismissed.
+#[must_use]
+pub fn evaluate_latest_interrupted_journal(
+    journals_dir: &Path,
+    plan: &ExecutionPlan,
+    profile: &MachineProfile,
+    contour_config: ContourConfig,
+    current_machine_state: &MachineState,
+    failure_class: FailureClass,
+    dismissed_paths: &[PathBuf],
+) -> Option<InterruptedJournalAssessment> {
+    let entries = std::fs::read_dir(journals_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, path)
+        })
+        .filter(|(_, path)| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("ndjson")
+                && !dismissed_paths.iter().any(|d| d == path)
+        })
+        .collect();
+    // Sort strictly newest first (by modification time, then filename tie-breaker).
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let candidates: Vec<PathBuf> = candidates.into_iter().map(|(_, p)| p).collect();
+
+    let current_identity = JobIdentity {
+        job_id: plan.source_file.clone(),
+        source_sha256: plan.source_sha256.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        compiler_version: plan.compiler_version.clone(),
+        profile_id: profile.id.clone(),
+        profile_revision: profile.revision,
+        profile_sha256: Some(fabsbp_profile::profile_sha256(profile)),
+        contour_mode: Some(contour_config.mode.journal_tag()),
+        contour_tolerance_um: contour_config.mode.tolerance_um(),
+        arc_chord_tolerance_um: contour_config.chord_tolerance_um(),
+        authority_at_start: HardwareAuthorityLevel::Level6AutomatedNonCuttingJob,
+    };
+
+    for path in candidates {
+        let Ok(replay) = load_journal(&path) else {
+            continue;
+        };
+        if replay.completed {
+            continue;
+        }
+        // Skip empty / never-started journals that only contain a JobLoaded header.
+        let had_execution_activity = replay.last_confirmed_event.is_some()
+            || replay.paused_cleanly
+            || replay.jogged_during_pause
+            || replay.controller_lost
+            || replay.aborted;
+        if !had_execution_activity {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("journal.ndjson")
+            .to_owned();
+        match plan_recovery(
+            plan,
+            &current_identity,
+            &replay,
+            failure_class,
+            current_machine_state,
+            0.0,
+        ) {
+            Ok(recovery_plan) => {
+                return Some(InterruptedJournalAssessment {
+                    journal_path: path,
+                    journal_file_name: file_name,
+                    plan: Some(recovery_plan),
+                    refusal_reason: None,
+                });
+            }
+            Err(JournalError::IdentityMismatch(reason)) => {
+                return Some(InterruptedJournalAssessment {
+                    journal_path: path,
+                    journal_file_name: file_name,
+                    plan: None,
+                    refusal_reason: Some(reason),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// Pure builder constructing a `LEVEL 6` dry-run recovery job from an inspected `RecoveryPlan` (`M14`).
+///
+/// Guarantees:
+/// - Prepends controlled re-entry (`SafeZ` -> entry `XY` at `SafeZ` -> controlled `Z` plunge),
+/// - Never replays any event `< recovery.resume_from_event_index` (zero `C2`/`C3`/`C9` setup hooks),
+/// - Preserves exact modal `MS`/`JS` speeds and contour/dynamics settings.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+pub fn build_live_dry_run_recovery_job(
+    run_id: u64,
+    plan: &ExecutionPlan,
+    timeline: Option<&JobTimeline>,
+    profile: &MachineProfile,
+    origin: Point3Mm,
+    current_machine_mm: Point3Mm,
+    contour_config: ContourConfig,
+    recovery: &RecoveryPlan,
+) -> Result<LiveDryRunJob, DaemonError> {
+    if recovery.resume_from_event_index >= plan.events.len() {
+        return Err(DaemonError::Ipc(
+            "aucun événement restant à exécuter dans le plan de reprise".to_owned(),
+        ));
+    }
+    let env = &profile.capabilities.envelope_mm;
+    let (max_xy, max_z, axis_dynamics) = dry_run_kinematics(profile);
+    let _ = checked_profile_speed(max_xy, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy, "plafond XY")?;
+    let _ = checked_profile_speed(max_z, V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z, "plafond Z")?;
+    for cap in axis_dynamics.max_speed_mm_s {
+        checked_profile_speed(
+            cap,
+            V2XX_MIN_ENCODABLE_SPEED_MM_S,
+            cap,
+            "plafond de coupe par axe",
+        )?;
+    }
+    let contour_issues = validate_contour_config(&contour_config, None);
+    if !contour_issues.is_empty() {
+        return Err(DaemonError::Ipc(format!(
+            "configuration de contour invalide avant reprise : {}",
+            contour_issues.join(" ; ")
+        )));
+    }
+
+    let safe_z_work = plan
+        .metadata_hints
+        .declared_safe_z_mm
+        .unwrap_or(25.0)
+        .max(20.0);
+    let safe_z_machine = (origin.z + safe_z_work)
+        .max(current_machine_mm.z)
+        .min(env.z_travel_mm.value());
+    let safe_z_machine_steps = (safe_z_machine * STEPS_PER_MM_Z).round() as i32;
+
+    let entry_work = recovery.restored_program_state.logical_position_mm;
+    let entry_machine = Point3Mm {
+        x: origin.x + entry_work.x,
+        y: origin.y + entry_work.y,
+        z: origin.z + entry_work.z,
+    };
+    let entry_steps = [
+        (entry_machine.x * STEPS_PER_MM_XY).round() as i32,
+        (entry_machine.y * STEPS_PER_MM_XY).round() as i32,
+        (entry_machine.z * STEPS_PER_MM_Z).round() as i32,
+    ];
+    let cur_steps = [
+        (current_machine_mm.x * STEPS_PER_MM_XY).round() as i32,
+        (current_machine_mm.y * STEPS_PER_MM_XY).round() as i32,
+        (current_machine_mm.z * STEPS_PER_MM_Z).round() as i32,
+    ];
+
+    let xy_reentry_speed = 25.0_f64.clamp(V2XX_MIN_ENCODABLE_SPEED_MM_S, max_xy);
+    let z_reentry_speed = 12.0_f64.clamp(V2XX_MIN_ENCODABLE_SPEED_MM_S, max_z);
+
+    let mut steps = Vec::new();
+    let anchor_event = recovery.resume_from_event_index;
+    let anchor_line = recovery.resume_source_line;
+
+    // 1. Retract Z to SafeZ before any horizontal move.
+    if cur_steps[2] < safe_z_machine_steps {
+        steps.push(LiveDryRunStep::Linear {
+            event_index: anchor_event,
+            source_line: anchor_line,
+            target_steps: [cur_steps[0], cur_steps[1], safe_z_machine_steps],
+            feed_mm_s: z_reentry_speed,
+            is_rapid: true,
+        });
+    }
+    // 2. Position XY at SafeZ above the recovery entry pose.
+    steps.push(LiveDryRunStep::Linear {
+        event_index: anchor_event,
+        source_line: anchor_line,
+        target_steps: [entry_steps[0], entry_steps[1], safe_z_machine_steps],
+        feed_mm_s: xy_reentry_speed,
+        is_rapid: true,
+    });
+    // 3. Controlled Z descent to the exact entry Z pose.
+    if safe_z_machine_steps != entry_steps[2] {
+        steps.push(LiveDryRunStep::Linear {
+            event_index: anchor_event,
+            source_line: anchor_line,
+            target_steps: entry_steps,
+            feed_mm_s: z_reentry_speed,
+            is_rapid: true,
+        });
+    }
+
+    // 4. Append strictly the remaining plan events from `resume_from_event_index..`.
+    let remaining = compile_plan_slice_to_dry_run_steps(
+        plan,
+        recovery.resume_from_event_index,
+        origin,
+        entry_work,
+        max_xy,
+        max_z,
+    );
+    steps.extend(remaining);
+
+    let planned_duration_s = timeline.map_or(0.0, |tl| tl.total_planned_s);
+
+    Ok(LiveDryRunJob {
+        run_id,
+        source_file: plan.source_file.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        total_plan_events: plan.events.len(),
+        planned_duration_s,
+        safe_z_machine_steps,
+        max_xy_mm_s: max_xy,
+        max_z_mm_s: max_z,
+        contour_config,
+        axis_dynamics,
+        steps,
+    })
+}
+
 /// Converts a compiled `ExecutionPlan` into `LEVEL 6` dry-run steps exhaustively (`AUD-003`).
 ///
 /// Pure and testable without USB hardware:
@@ -1422,9 +1885,21 @@ pub fn build_live_dry_run_job(
 /// - All spindle & digital output intents -> `LiveDryRunStep::InhibitedOutput` (`OUT == 0x00`)
 /// - Exhaustive match on `ExecutionEventKind` (no silent `_ => {}` wildcard!).
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub fn compile_plan_to_dry_run_steps(
     plan: &ExecutionPlan,
+    origin: Point3Mm,
+    start_work: Point3Mm,
+    max_xy_mm_s: f64,
+    max_z_mm_s: f64,
+) -> Vec<LiveDryRunStep> {
+    compile_plan_slice_to_dry_run_steps(plan, 0, origin, start_work, max_xy_mm_s, max_z_mm_s)
+}
+
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+pub fn compile_plan_slice_to_dry_run_steps(
+    plan: &ExecutionPlan,
+    start_event_index: usize,
     origin: Point3Mm,
     start_work: Point3Mm,
     max_xy_mm_s: f64,
@@ -1435,7 +1910,7 @@ pub fn compile_plan_to_dry_run_steps(
         let lo = floor.min(hi);
         val.clamp(lo, hi)
     };
-    let mut steps = Vec::with_capacity(plan.events.len());
+    let mut steps = Vec::with_capacity(plan.events.len().saturating_sub(start_event_index));
     let mut modal_move_xy_s = clamp_speed(25.0, 3.5, max_xy_mm_s);
     let mut modal_move_z_s = clamp_speed(10.0, 3.5, max_z_mm_s);
     let mut modal_jog_xy_s = clamp_speed(45.0, 5.0, max_xy_mm_s);
@@ -1443,6 +1918,30 @@ pub fn compile_plan_to_dry_run_steps(
     let mut last_work = start_work;
 
     for (event_index, ev) in plan.events.iter().enumerate() {
+        // Replay modal speed commands prior to `start_event_index` without emitting motion or hooks.
+        if event_index < start_event_index {
+            if let ExecutionEventKind::SetSpeeds {
+                move_xy_mm_min,
+                move_z_mm_min,
+                jog_xy_mm_min,
+                jog_z_mm_min,
+            } = &ev.kind
+            {
+                if let Some(v) = move_xy_mm_min {
+                    modal_move_xy_s = clamp_speed(v / 60.0, 3.5, max_xy_mm_s);
+                }
+                if let Some(v) = move_z_mm_min {
+                    modal_move_z_s = clamp_speed(v / 60.0, 3.5, max_z_mm_s);
+                }
+                if let Some(v) = jog_xy_mm_min {
+                    modal_jog_xy_s = clamp_speed(v / 60.0, 5.0, max_xy_mm_s);
+                }
+                if let Some(v) = jog_z_mm_min {
+                    modal_jog_z_s = clamp_speed(v / 60.0, 5.0, max_z_mm_s);
+                }
+            }
+            continue;
+        }
         match &ev.kind {
             ExecutionEventKind::SetSpeeds {
                 move_xy_mm_min,
