@@ -65,6 +65,13 @@
       <input type="checkbox" bind:checked={prompt.emergencyStop} />
       {t('confirmMotion.emergencyStop')}
     </label>
+    {#if prompt.spindleKeyMode !== null}
+      <label class="check">
+        <input type="checkbox" bind:checked={prompt.spindleKey} />
+        {t(prompt.spindleKeyMode === 'off' ? 'confirmMotion.spindleKeyOff' : 'confirmMotion.spindleKeyOn')}
+      </label>
+      <p class="note">{t('confirmMotion.spindleKeyNote')}</p>
+    {/if}
   {/if}
 
   {#snippet footer()}
@@ -100,5 +107,6 @@
     background: var(--warning-tint);
   }
   .warning :global(svg) { align-self: flex-start; flex: none; color: var(--warning); }
+  .note { font-size: var(--fs-sm); color: var(--text-secondary); }
   .stop { margin-right: auto; }
 </style>

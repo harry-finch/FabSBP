@@ -36,7 +36,14 @@ export type PauseStatus = 'none' | 'requested' | 'confirmed';
 
 type SafetyChecks =
   | { kind: 'probe'; surface: ZSurface; expected: ZSurface | null; plateAndClip: boolean; observed: ZSurface | null }
-  | { kind: 'start'; file: string; protection: boolean; emergencyStop: boolean };
+  | {
+      kind: 'start';
+      file: string;
+      spindleKeyMode: 'off' | 'on' | null;
+      protection: boolean;
+      emergencyStop: boolean;
+      spindleKey: boolean;
+    };
 
 export type SafetyConfirmation = SafetyChecks & {
   isCurrent: () => boolean;
@@ -712,7 +719,13 @@ class MockMachine {
   confirmationReady = $derived.by(() => {
     const prompt = this.confirmation;
     if (!prompt || !prompt.isCurrent()) return false;
-    if (prompt.kind === 'start') return prompt.protection && prompt.emergencyStop;
+    if (prompt.kind === 'start') {
+      return (
+        prompt.protection &&
+        prompt.emergencyStop &&
+        (prompt.spindleKeyMode === null || prompt.spindleKey)
+      );
+    }
     return prompt.plateAndClip && prompt.observed === prompt.surface &&
       (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
   });
@@ -766,7 +779,15 @@ class MockMachine {
   private confirmStart(eligible: () => boolean) {
     if (!this.loadedJob) return false;
     return this.askForConfirmation(
-      { kind: 'start', file: this.loadedJob.name, protection: false, emergencyStop: false }, eligible,
+      {
+        kind: 'start',
+        file: this.loadedJob.name,
+        spindleKeyMode: this.liveMode ? 'off' : null,
+        protection: false,
+        emergencyStop: false,
+        spindleKey: false,
+      },
+      eligible,
     );
   }
 

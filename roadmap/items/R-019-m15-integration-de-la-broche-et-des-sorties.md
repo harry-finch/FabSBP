@@ -5,7 +5,7 @@ resume: "Activer sous supervision le pilotage natif de l’électrobroche HSD (O
 statut: specifiee
 jalon: M15
 cree: 2026-11-29
-maj: 2026-12-01
+maj: 2026-12-06
 livree:
 ---
 ## But
@@ -18,6 +18,7 @@ Donner à FabSBP la maîtrise complète et sûre de l’électrobroche HSD `AT/M
 - **Pilotage broche natif obligatoire (`COM6` + `COM7`)** :
   - Avant tout démarrage `OUT1` : envoi de la consigne RPM sur `COM7` (`FC 0x10`, reg `0x0280`, bornée à la plage sûre de la broche HSD du profil), **relecture de confirmation (`FC 0x03`, reg `0x0023`)**, et **refus de démarrer** si `COM7` ne répond pas ou si la vitesse relue diverge.
   - Démarrage broche via `0xF0` (`OUT1` + `OUT4`, miroir vérifié dans `ST50[49]`) avec temporisation de montée en régime (`spindle_warmup_s`) avant tout mouvement d’usinage.
+  - **Vérification Modbus de démarrage effectif / clé broche (`COM7`)** : vérifier en lecture seule si le variateur VFD expose un registre d’état `RUN` ou de fréquence/vitesse réelle de sortie. Si disponible, bloquer automatiquement l’avance avant tout mouvement si la broche reste à `0 Hz` après `C6` (clé de sécurité broche oubliée sur `OFF` ou défaut variateur), et basculer le rappel de clé broche de la modale de départ sur `ON` pour les modes broche active.
   - Changement de vitesse supervisé (`10 000` → `12 000 tr/min`), arrêt propre (`0xF0 00 00`), et coupure automatique garantie sur `Pause`, `Abort`, `IN4` Stop, perte USB ou fermeture du démon.
 - **Commande manuelle et séquencée d’aspiration (`OUT5`–`OUT12`) — qualification séparée et optionnelle** :
   - Si le relais/contacteur d’aspiration est câblé sur l’armoire : qualification dédiée ON/OFF + intégration dans les séquences avant/après tâche (`M9A`).
@@ -36,6 +37,7 @@ Donner à FabSBP la maîtrise complète et sûre de l’électrobroche HSD `AT/M
 
 - En l’absence de réponse valide sur `COM7` (ou si la consigne demandée sort de la plage du profil), FabSBP refuse d’activer `OUT1` et affiche la cause exacte.
 - Sur machine réelle (sans fraise) : `10 000 tr/min` puis `12 000 tr/min` commandés depuis l’app bureau macOS se confirment à la fois en relecture Modbus `0x0023`, sur l’afficheur du variateur et à l’oreille ; `ST50[49]` reflète exactement `OUT1`/`OUT4`.
+- La capacité du variateur `COM7` à exposer un registre d’état `RUN` / fréquence réelle (et donc à détecter une clé broche restée sur `OFF` lors d’un `C6`) est tranchée factuellement (`CONFIRMED` ou `NON_SUPPORTÉ`), et exploitée en garde avant mouvement si supportée.
 - Appuyer sur `Pause`, `Stop` ou simuler un défaut coupe immédiatement `OUT1`/`OUT4` (`ST50[49] == 0x00`) ; un essai en l’air complet avec broche active respecte la séquence montée en régime → parcours → arrêt broche.
 - Si l’aspiration est câblée, sa commande ON/OFF est vérifiée indépendamment ; sinon son état non qualifié est clairement affiché sans bloquer `M16`.
 

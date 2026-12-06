@@ -177,6 +177,7 @@ test('Changed position, file, IN4 or authority invalidates an open confirmation'
       const start = mock.requestStartOrResume();
       mock.confirmation.protection = true;
       mock.confirmation.emergencyStop = true;
+      mock.confirmation.spindleKey = true;
       if (change === 'position') mock.workX += 1;
       if (change === 'file') mock.loadedJob = { ...mock.loadedJob, name: 'changed.sbp' };
       if (change === 'in4') mock.in4Stop = true;
@@ -215,6 +216,7 @@ test('Stop cancels an open dry-run prompt; guided recovery cannot probe after ca
     const stopped = mock.requestStartOrResume();
     mock.confirmation.protection = true;
     mock.confirmation.emergencyStop = true;
+    mock.confirmation.spindleKey = true;
     mock.finishConfirmation(true);
     mock.requestStop();
     await stopped;
@@ -289,9 +291,14 @@ test('Desktop command transport receives a single probe or start only after expl
     desktop.finishConfirmation(false);
     await cancelled;
     const start = desktop.requestStartOrResume();
+    assert.equal(desktop.confirmation.spindleKeyMode, 'off');
     desktop.confirmation.protection = true;
     desktop.confirmation.emergencyStop = true;
+    assert.equal(desktop.confirmationReady, false);
+    desktop.finishConfirmation(true);
     assert.equal(commands.length, 1);
+    desktop.confirmation.spindleKey = true;
+    assert.equal(desktop.confirmationReady, true);
     desktop.finishConfirmation(true);
     await start;
     assert.deepEqual(commands.slice(1), [{ kind: 'sim_start_job' }]);
