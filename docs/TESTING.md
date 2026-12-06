@@ -28,6 +28,12 @@ FabSBP ne passe jamais directement d’un test logiciel à l’usinage. Chaque n
 
 `cargo test -p fabsbp-protocol contour_hold_tests` exerce deux pauses à l’intérieur de cercles superposés et les coupures au milieu d’une instruction répartie sur deux paquets. Pour un contour interrompu, le pilote conserve le rang de la corde en cours et exige les coordonnées ST50 attendues avant de reprendre. La position ST50 provient du contrôleur. La qualification physique du nouveau comportement reste à effectuer en atelier.
 
+### Déconnexion et aspiration (M15, hors ligne)
+
+- `cargo test -p fabsbp-protocol --test m15_spindle_offline` part d’une lecture à zéro et simule trois issues à la dernière demande de coupure. Seule une réponse `ST50[49] == 0x00` confirme la coupure. Une réponse `0x09` ou un échec de transmission laisse la coupure non confirmée. Un autre cas couvre la perte de liaison au repos avant la déconnexion.
+- `cargo test -p fabsbp-daemon --test m15_daemon_outputs` vérifie que le démon conserve l’alerte après la fermeture de session. Une tentative de reconnexion avec une sortie active la laisse en place. Une nouvelle session avec une lecture à zéro permet de la lever.
+- `npm test` dans `ui/` vérifie les messages visibles avec une passerelle Tauri simulée. La déconnexion affiche l’alerte du démon et un refus de mise en marche ou d’arrêt de l’aspiration affiche son motif. Le message de succès en mode réel porte sur l’état de la sortie du contrôleur.
+
 ## 2. Classification obligatoire des preuves
 
 Toute affirmation technique sur le matériel ShopBot, le protocole V2xx, la télémétrie ou la reprise doit indiquer sa source et son niveau de confiance :

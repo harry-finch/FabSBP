@@ -211,13 +211,15 @@ fn m15_p1_daemon_disconnect_preserves_unconfirmed_outputs_disarm_after_session_r
         bus_id: "0".to_owned(),
         device_address: 2,
     };
-    let session = LiveV2xxManualSession::connect_with_link(
-        HardwareAuthorityLevel::Level7SpindleOutputControl,
-        wire,
-        DummySpindle,
-        device,
-    )
-    .unwrap();
+    let connect = |wire| {
+        LiveV2xxManualSession::connect_with_link(
+            HardwareAuthorityLevel::Level7SpindleOutputControl,
+            wire,
+            DummySpindle,
+            device.clone(),
+        )
+    };
+    let session = connect(wire).unwrap();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -267,6 +269,39 @@ fn m15_p1_daemon_disconnect_preserves_unconfirmed_outputs_disarm_after_session_r
         snap2.live_outputs_disarm_state,
         OutputsDisarmState::UnconfirmedUnknown
     );
+    assert_eq!(snap2.live_last_error, snap.live_last_error);
+
+    // A reconnect still reading an active relay fails preflight and leaves the warning latched.
+    let (wire, active, _, _) = Wire::new();
+    *active.lock().unwrap() = 0x10;
+    assert!(matches!(
+        connect(wire),
+        Err(ProtocolError::PreFlightSafetyBlocked(_))
+    ));
+    assert_eq!(
+        daemon.snapshot().live_outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown
+    );
+
+    let (wire, _, _, _) = Wire::new();
+    let session = connect(wire).unwrap();
+    daemon.attach_live_bridge(LiveManualBridge::from_session(session, jdir.clone()).unwrap());
+    let fresh = daemon.snapshot();
+    assert!(fresh.live_mode);
+    assert_eq!(
+        fresh.live_outputs_disarm_state,
+        OutputsDisarmState::ConfirmedOff
+    );
+    assert!(fresh.live_last_error.is_none());
+    let DaemonResponse::Snapshot(clean) = daemon.handle_request(&env).unwrap() else {
+        panic!("expected disconnect snapshot");
+    };
+    assert!(!clean.live_mode);
+    assert_eq!(
+        clean.live_outputs_disarm_state,
+        OutputsDisarmState::ConfirmedOff
+    );
+    assert!(clean.live_last_error.is_none());
     let _ = std::fs::remove_dir_all(&jdir);
 }
 

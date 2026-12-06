@@ -430,9 +430,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
 
     /// Attaches a pre-built [`LiveManualBridge`] (used for end-to-end daemon tests on fake transports).
     pub fn attach_live_bridge(&mut self, bridge: LiveManualBridge) {
-        if bridge.telemetry().outputs_disarm_state
-            == fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff
-        {
+        if bridge.telemetry().outputs_confirmed_off() {
             self.latched_outputs_disarm_state =
                 fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff;
             self.latched_outputs_disarm_error = None;
@@ -746,9 +744,11 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                 if let Some(mut live) = self.live.take() {
                     live.stop_motion();
                     let final_tel = live.shutdown_and_telemetry();
-                    if final_tel.outputs_disarm_state
-                        == fabsbp_protocol::live_manual::OutputsDisarmState::UnconfirmedUnknown
-                    {
+                    if final_tel.outputs_confirmed_off() {
+                        self.latched_outputs_disarm_state =
+                            fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff;
+                        self.latched_outputs_disarm_error = None;
+                    } else {
                         self.latched_outputs_disarm_state =
                             fabsbp_protocol::live_manual::OutputsDisarmState::UnconfirmedUnknown;
                         self.latched_outputs_disarm_error = Some(final_tel.last_error.unwrap_or_else(
@@ -757,10 +757,6 @@ impl<T: ControllerTransport> MachineDaemon<T> {
                                     .to_owned()
                             },
                         ));
-                    } else {
-                        self.latched_outputs_disarm_state =
-                            fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff;
-                        self.latched_outputs_disarm_error = None;
                     }
                     drop(live);
                 }

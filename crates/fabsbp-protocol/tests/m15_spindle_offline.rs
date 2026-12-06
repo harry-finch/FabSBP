@@ -161,6 +161,7 @@ struct WireState {
     f0_history: Vec<u8>,
     fail_next_f9: bool,
     fail_all_f0_zero: bool,
+    stuck_outputs: u8,
     fail_next_poll: bool,
     /// When true, applies non-zero `0xF0` to `outputs_low` (controller turns ON!) then drops the 50 B reply (`Point 1`).
     drop_next_f0_nonzero_reply: bool,
@@ -248,7 +249,7 @@ impl V2xxByteLink for MockV2xxWire {
                             "panne USB injectée sur 0xF0 00 00".into(),
                         ));
                     }
-                    st.outputs_low = low;
+                    st.outputs_low = low | st.stuck_outputs;
                     if low != 0 && st.drop_next_f0_nonzero_reply {
                         st.drop_next_f0_nonzero_reply = false;
                         // Controller applied `low`, but reply frame is dropped (`Point 1`)!
@@ -1292,6 +1293,79 @@ fn m15_action10_l6_full_trace_never_emits_nonzero_f0_and_disarms_on_abort_and_di
         hist.iter().all(|&b| b == 0),
         "L6 abort & disconnect may ONLY emit defensive 0xF0 00 00, got: {hist:?}"
     );
+}
+
+#[test]
+fn disconnect_uses_the_final_clear_readback_even_after_a_confirmed_zero() {
+    for (stuck_outputs, fail_clear, expected) in [
+        (0, false, OutputsDisarmState::ConfirmedOff),
+        (
+            LEVEL7_SPINDLE_OUTPUT_MASK,
+            false,
+            OutputsDisarmState::UnconfirmedUnknown,
+        ),
+        (0, true, OutputsDisarmState::UnconfirmedUnknown),
+    ] {
+        let (wire, state) = MockV2xxWire::new();
+        let session = LiveV2xxManualSession::connect_with_link(
+            HardwareAuthorityLevel::Level5ManualMotion,
+            wire,
+            MockSpindlePort::new(14_000),
+            mock_device(),
+        )
+        .unwrap();
+        assert_eq!(
+            session.telemetry().outputs_disarm_state,
+            OutputsDisarmState::ConfirmedOff
+        );
+        {
+            let mut wire = state.lock().unwrap();
+            wire.stuck_outputs = stuck_outputs;
+            wire.fail_all_f0_zero = fail_clear;
+        }
+        let telemetry = session.disconnect_and_report();
+        assert_eq!(state.lock().unwrap().f0_history, [0]);
+        assert_eq!(telemetry.outputs_low, stuck_outputs);
+        assert_eq!(telemetry.outputs_disarm_state, expected);
+        if expected == OutputsDisarmState::UnconfirmedUnknown {
+            let error = telemetry.last_error.expect("disconnect warning");
+            assert!(error.contains("NON CONFIRMÉE"), "{error}");
+            if stuck_outputs != 0 {
+                assert!(error.contains("0x09"), "{error}");
+            }
+        } else {
+            assert!(telemetry.last_error.is_none());
+        }
+    }
+}
+
+#[test]
+fn idle_link_loss_after_a_zero_read_cannot_confirm_disarm_at_disconnect() {
+    let (wire, state) = MockV2xxWire::new();
+    let session = LiveV2xxManualSession::connect_with_link(
+        HardwareAuthorityLevel::Level5ManualMotion,
+        wire,
+        MockSpindlePort::new(14_000),
+        mock_device(),
+    )
+    .unwrap();
+    state.lock().unwrap().fail_next_poll = true;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while session.telemetry().connected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !session.telemetry().connected,
+        "worker should have detected link loss"
+    );
+    let telemetry = session.disconnect_and_report();
+    assert_eq!(telemetry.outputs_low, 0);
+    assert_eq!(
+        telemetry.outputs_disarm_state,
+        OutputsDisarmState::UnconfirmedUnknown
+    );
+    assert!(telemetry.last_error.unwrap().contains("NON CONFIRMÉE"));
+    assert!(state.lock().unwrap().f0_history.is_empty());
 }
 
 #[test]

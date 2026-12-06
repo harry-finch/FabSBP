@@ -307,6 +307,82 @@ test('Desktop command transport receives a single probe or start only after expl
   }
 });
 
+test('A rejected dust command shows the daemon error and preserves the last relay state', async () => {
+  const commands = [];
+  const refusal = 'Aspiration refusée : confirmation en attente.';
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, { payload }) => {
+    assert.equal(method, 'daemon_request');
+    commands.push(payload);
+    throw refusal;
+  } } };
+  try {
+    const { mock: desktop, ui } = await loadClientModule('tests/cockpit-client.ts', 'dust-refusal');
+    desktop.liveMode = true;
+    desktop.situation = 'ready';
+    for (const active of [false, true]) {
+      desktop.dustActive = active;
+      ui.toasts = [];
+      await desktop.toggleDust();
+      assert.deepEqual(ui.toasts.map(toast => toast.text), [refusal]);
+      assert.equal(desktop.dustActive, active);
+    }
+    assert.deepEqual(commands, [
+      { kind: 'sim_toggle_dust', active: true },
+      { kind: 'sim_toggle_dust', active: false },
+    ]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test('Disconnect reports the daemon warning until the controller confirms outputs off', async () => {
+  const warning = 'Coupure sorties non confirmée (ST50[49] = 0x09).';
+  const snapshot = { live_mode: false, live_outputs_disarm_state: 'unconfirmed_unknown', live_last_error: warning };
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, { payload }) => {
+    assert.equal(method, 'daemon_request');
+    assert.deepEqual(payload, { kind: 'live_disconnect' });
+    return { kind: 'snapshot', data: snapshot };
+  } } };
+  try {
+    const { mock: desktop, ui, t } = await loadClientModule('tests/cockpit-client.ts', 'disconnect');
+    await desktop.disconnectLive();
+    assert.deepEqual(ui.toasts.map(toast => toast.text), [warning]);
+    snapshot.live_last_error = null;
+    ui.toasts = [];
+    await desktop.disconnectLive();
+    assert.deepEqual(ui.toasts.map(toast => toast.text), [t('trust.spindleLiveUnconfirmedTip')]);
+    snapshot.live_outputs_disarm_state = 'confirmed_off';
+    ui.toasts = [];
+    await desktop.disconnectLive();
+    assert.deepEqual(ui.toasts.map(toast => toast.text), [t('trust.disconnectedToast')]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test('Dust confirmation identifies the relay in live mode and the simulation on desktop', async () => {
+  const snapshot = { live_mode: true };
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => ({ kind: 'snapshot', data: snapshot }) } };
+  try {
+    const { mock: desktop, ui, t } = await loadClientModule('tests/cockpit-client.ts', 'dust-success');
+    desktop.situation = 'ready';
+    for (const [live, wasActive, message] of [
+      [true, false, 'trust.dustRelayOnToast'],
+      [true, true, 'trust.dustRelayOffToast'],
+      [false, false, 'trust.dustOnToast'],
+      [false, true, 'trust.dustOffToast'],
+    ]) {
+      snapshot.live_mode = live;
+      desktop.dustActive = wasActive;
+      ui.toasts = [];
+      await desktop.toggleDust();
+      assert.deepEqual(ui.toasts.map(toast => toast.text), [t(message, { pin: 'OUT5' })]);
+    }
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test('Scenario change and explicit Z0 clear a pending Z surface selection', () => {
   mock.selectScenario('setup');
   try {

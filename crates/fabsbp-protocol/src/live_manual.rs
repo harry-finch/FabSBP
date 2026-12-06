@@ -157,6 +157,12 @@ pub struct LiveV2xxTelemetry {
 }
 
 impl LiveV2xxTelemetry {
+    /// True when the output mirror reads zero and the disarm is confirmed.
+    #[must_use]
+    pub fn outputs_confirmed_off(&self) -> bool {
+        self.outputs_disarm_state == OutputsDisarmState::ConfirmedOff && self.outputs_low == 0
+    }
+
     pub(crate) fn apply_st50(&mut self, st: &V2xxStatus50) {
         self.firmware_version = st.firmware_version;
         self.axis_steps = st.axis_steps;
@@ -1940,34 +1946,20 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
             }
         }
 
-        let poll_timeout = if telemetry.lock().is_ok_and(|g| {
-            g.outputs_low != 0 || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
-        }) {
+        let poll_timeout = if telemetry.lock().is_ok_and(|g| !g.outputs_confirmed_off()) {
             Duration::from_millis(25)
         } else {
             IDLE_POLL_INTERVAL
         };
         match rx.recv_timeout(poll_timeout) {
             Ok(WorkerCommand::Disconnect) | Err(RecvTimeoutError::Disconnected) => {
-                // Guaranteed safe output disarm (`0xF0 00 00`) before closing USB (`M15`, `Point 4`).
-                // Preserve `UnconfirmedUnknown` if outputs were active or uncertain and disarm fails.
-                let may_have_outputs = telemetry.lock().is_ok_and(|g| {
-                    g.outputs_low != 0 || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
-                });
                 if let Err(err) = disarm_outputs_on_link(&mut link, telemetry) {
-                    if may_have_outputs {
-                        if let Ok(mut guard) = telemetry.lock() {
-                            guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
-                        }
-                        record_error(
-                            telemetry,
-                            format!(
-                                "Déconnexion : COUPURE SORTIES NON CONFIRMÉE ({err}) — vérifiez physiquement la broche et le bouton E-Stop"
-                            ),
-                        );
-                    } else if let Ok(mut guard) = telemetry.lock() {
-                        guard.outputs_disarm_state = OutputsDisarmState::ConfirmedOff;
-                    }
+                    record_error(
+                        telemetry,
+                        format!(
+                            "Déconnexion : COUPURE SORTIES NON CONFIRMÉE ({err}) — vérifiez physiquement la broche et le bouton E-Stop"
+                        ),
+                    );
                 }
                 break;
             }
@@ -2490,10 +2482,8 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                         }
                     }
                     Err(err) => {
-                        let may_have_outputs = telemetry.lock().is_ok_and(|g| {
-                            g.outputs_low != 0
-                                || g.outputs_disarm_state != OutputsDisarmState::ConfirmedOff
-                        });
+                        let may_have_outputs =
+                            !telemetry.lock().is_ok_and(|g| g.outputs_confirmed_off());
                         let msg = if may_have_outputs {
                             // Always attempt `0xF0 00 00` disarm on idle read error whenever outputs were active or uncertain (`Action 5`, `Point 1`).
                             match disarm_outputs_on_link(&mut link, telemetry) {
@@ -2505,7 +2495,12 @@ fn run_worker_loop<L: V2xxByteLink, S: SpindleRpmPort>(
                                 ),
                             }
                         } else {
-                            format!("perte sondage 0xE0 : {err}")
+                            // The worker is exiting without a final ST50. Keep the last mirror
+                            // value for diagnostics, but do not confirm disarm from that old zero.
+                            if let Ok(mut guard) = telemetry.lock() {
+                                guard.outputs_disarm_state = OutputsDisarmState::UnconfirmedUnknown;
+                            }
+                            format!("perte sondage 0xE0 : {err} ; COUPURE SORTIES NON CONFIRMÉE")
                         };
                         record_error(telemetry, msg);
                         if let Ok(mut guard) = telemetry.lock() {

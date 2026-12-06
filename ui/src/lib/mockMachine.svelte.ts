@@ -1265,8 +1265,12 @@ class MockMachine {
     if (!daemon.isTauri) return;
     this.stopContinuousJog();
     try {
-      await daemon.disconnectLive();
-      ui.toast('ShopBot V2xx déconnectée proprement (IFC_ENABLE = 0) — retour en Simulation.');
+      const snap = await daemon.disconnectLive();
+      ui.toast(
+        snap.live_outputs_disarm_state === 'confirmed_off'
+          ? t('trust.disconnectedToast')
+          : snap.live_last_error || t('trust.spindleLiveUnconfirmedTip'),
+      );
     } catch (err) {
       ui.toast(String(err));
     }
@@ -1791,24 +1795,25 @@ class MockMachine {
     ui.toast(t('zero.z0ProbeToast', { surface: surfaceLabel }));
   }
 
-  toggleDust() {
+  async toggleDust() {
     if (this.situation === 'alarm') return;
     const next = !this.dustActive;
     if (daemon.isTauri) {
-      void daemon.sendAction({ kind: 'sim_toggle_dust', active: next }).then(() => {
-        ui.toast(
-          next
-            ? t('trust.dustOnToast', { pin: `OUT${this.dustOutputPin}` })
-            : t('trust.dustOffToast', { pin: `OUT${this.dustOutputPin}` }),
-        );
-      });
-      return;
+      try {
+        const snap = await daemon.sendAction({ kind: 'sim_toggle_dust', active: next });
+        if (snap.live_mode) {
+          ui.toast(t(next ? 'trust.dustRelayOnToast' : 'trust.dustRelayOffToast'));
+          return;
+        }
+      } catch (err) {
+        ui.toast(String(err));
+        return;
+      }
+    } else {
+      this.dustActive = next;
     }
-    this.dustActive = next;
     ui.toast(
-      this.dustActive
-        ? t('trust.dustOnToast', { pin: `OUT${this.dustOutputPin}` })
-        : t('trust.dustOffToast', { pin: `OUT${this.dustOutputPin}` }),
+      t(next ? 'trust.dustOnToast' : 'trust.dustOffToast', { pin: `OUT${this.dustOutputPin}` }),
     );
   }
 
