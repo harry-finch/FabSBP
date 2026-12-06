@@ -43,6 +43,13 @@ type SafetyChecks =
       protection: boolean;
       emergencyStop: boolean;
       spindleKey: boolean;
+    }
+  | {
+      kind: 'spindle';
+      rpm: number | null;
+      clearZone: boolean;
+      protection: boolean;
+      emergencyStop: boolean;
     };
 
 export type SafetyConfirmation = SafetyChecks & {
@@ -681,7 +688,8 @@ class MockMachine {
     ui.toast(t('zero.toolFixtureConfirmedToast'));
   }
 
-  spindleRunning = $derived(!this.liveMode && this.situation === 'running');
+  manualSpindleActive = $state(false);
+  spindleRunning = $derived(!this.liveMode && (this.situation === 'running' || this.manualSpindleActive));
   feedOverridePct = $state(100);
   jogStepMm = $state(10);
   jogSpeedMmS = $state(25);
@@ -706,13 +714,24 @@ class MockMachine {
   });
 
   canPause = $derived(this.situation === 'running' && this.pauseStatus !== 'requested');
-  canStop = $derived(this.liveMode || this.situation === 'running' || this.situation === 'paused');
+  canStop = $derived(
+    this.liveMode || this.situation === 'running' || this.situation === 'paused' || this.manualSpindleActive,
+  );
 
   confirmation = $state<SafetyConfirmation | null>(null);
   private stopGeneration = 0;
   private motionAvailable = $derived(
     (!daemon.isTauri || daemon.linkState === 'connected') &&
     !this.liveMoving && !this.jogActiveAxis && !(this.liveMode && this.in4Stop),
+  );
+  // En mode machine réelle LEVEL 5/6, la broche reste strictement verrouillée jusqu'à M15 (LEVEL 7).
+  // À l'arrêt manuel (si déjà active en simulation), la coupure reste toujours autorisée sans condition.
+  canToggleManualSpindle = $derived(
+    this.manualSpindleActive ||
+      (!this.liveMode &&
+        this.motionAvailable &&
+        this.situation !== 'running' &&
+        this.situation !== 'alarm'),
   );
   canProbeZ = $derived(this.motionAvailable && this.situation !== 'running' &&
     this.situation !== 'alarm' && (!this.liveMode || (this.in1ZPlateHigh && this.situation !== 'paused')));
@@ -725,6 +744,9 @@ class MockMachine {
         prompt.emergencyStop &&
         (prompt.spindleKeyMode === null || prompt.spindleKey)
       );
+    }
+    if (prompt.kind === 'spindle') {
+      return prompt.clearZone && prompt.protection && prompt.emergencyStop;
     }
     return prompt.plateAndClip && prompt.observed === prompt.surface &&
       (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
@@ -786,6 +808,19 @@ class MockMachine {
         protection: false,
         emergencyStop: false,
         spindleKey: false,
+      },
+      eligible,
+    );
+  }
+
+  private confirmSpindleStart(eligible: () => boolean) {
+    return this.askForConfirmation(
+      {
+        kind: 'spindle',
+        rpm: this.livePreview?.spindle_rpm_programmed ?? this.spindleRpmConfirmed ?? null,
+        clearZone: false,
+        protection: false,
+        emergencyStop: false,
       },
       eligible,
     );
@@ -889,6 +924,9 @@ class MockMachine {
     }
 
     const lc = snap.execution_state.lifecycle;
+    if (snap.live_mode || lc === 'Running' || lc === 'Faulted' || lc === 'Aborted') {
+      this.manualSpindleActive = false;
+    }
     this.executionLifecycle = lc;
     if (lc === 'Running') {
       this.situation = 'running';
@@ -1249,6 +1287,7 @@ class MockMachine {
     this.pauseRequestPending = false;
     this.joggedDuringPause = false;
     this.nextZSurface = null;
+    this.manualSpindleActive = false;
     if (next === 'empty') {
       this.loadedJob = null;
       this.situation = 'idle';
@@ -1475,6 +1514,28 @@ class MockMachine {
     );
   }
 
+  async toggleManualSpindle() {
+    // Coupure manuelle immédiate sans modale (priorité sécurité).
+    if (this.manualSpindleActive) {
+      this.manualSpindleActive = false;
+      ui.toast(t('trust.spindleOffToast'));
+      return;
+    }
+    if (!this.canToggleManualSpindle || this.liveMode) return;
+    if (
+      !(await this.confirmSpindleStart(
+        () => !this.liveMode && !this.manualSpindleActive && this.canToggleManualSpindle,
+      ))
+    ) {
+      return;
+    }
+    this.manualSpindleActive = true;
+    if (this.dustAutoWithSpindle && !this.dustActive) {
+      this.toggleDust();
+    }
+    ui.toast(t('trust.spindleOnToast'));
+  }
+
   goToCoordinates(frame: 'work' | 'machine', x: number, y: number, z: number, safeZFirst: boolean) {
     if (this.situation === 'running' || this.situation === 'alarm') return;
     if (daemon.isTauri) {
@@ -1697,7 +1758,13 @@ class MockMachine {
   requestStop() {
     this.stopGeneration++;
     this.finishConfirmation(false);
-    if (!this.canStop) return;
+    const hadManualSpindle = this.manualSpindleActive;
+    this.manualSpindleActive = false;
+    if (!this.canStop && !hadManualSpindle) return;
+    if (!this.liveMode && this.situation !== 'running' && this.situation !== 'paused') {
+      ui.toast(t('trust.spindleOffToast'));
+      return;
+    }
     if (daemon.isTauri && this.liveMode) {
       // Cancel local jog timers/lease WITHOUT sending a redundant `stopLiveMotion` (`AUD-101`):
       // one operator click must emit strictly ONE IPC stop command!

@@ -21,8 +21,17 @@
   });
 </script>
 
-<Dialog title={t(prompt.kind === 'probe' ? 'confirmMotion.probeTitle' : 'confirmMotion.startTitle')}
-  width={460} onclose={cancel}>
+<Dialog
+  title={t(
+    prompt.kind === 'probe'
+      ? 'confirmMotion.probeTitle'
+      : prompt.kind === 'spindle'
+        ? 'confirmMotion.spindleTitle'
+        : 'confirmMotion.startTitle',
+  )}
+  width={460}
+  onclose={cancel}
+>
   {#if prompt.kind === 'probe'}
     <p>{t('confirmMotion.surface')} · <strong>{surfaceName(prompt.surface)}</strong></p>
     {#if prompt.expected && prompt.expected !== prompt.surface}
@@ -55,6 +64,25 @@
         })}
       </p>
     {/if}
+  {:else if prompt.kind === 'spindle'}
+    <p>
+      {t('confirmMotion.spindleContext')}
+      {#if prompt.rpm}
+        · <strong>{prompt.rpm} tr/min</strong>
+      {/if}
+    </p>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.clearZone} />
+      {t('confirmMotion.spindleClearZone')}
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.protection} />
+      {t('confirmMotion.protection')}
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={prompt.emergencyStop} />
+      {t('confirmMotion.emergencyStop')}
+    </label>
   {:else}
     <p>{t(mock.liveMode ? 'confirmMotion.dryRun' : 'confirmMotion.simulation')} · <strong>{prompt.file}</strong></p>
     <label class="check">
@@ -83,8 +111,15 @@
     <button class="btn" type="button" onclick={cancel}>{t('common.cancel')}</button>
     <button class="btn primary" type="button" disabled={!mock.confirmationReady}
       onclick={() => mock.finishConfirmation(true)}>
-      {t(prompt.kind === 'probe' ? 'confirmMotion.probeAction' :
-        mock.liveMode ? 'confirmMotion.startDryRun' : 'confirmMotion.startSim')}
+      {t(
+        prompt.kind === 'probe'
+          ? 'confirmMotion.probeAction'
+          : prompt.kind === 'spindle'
+            ? 'confirmMotion.spindleAction'
+            : mock.liveMode
+              ? 'confirmMotion.startDryRun'
+              : 'confirmMotion.startSim',
+      )}
     </button>
   {/snippet}
 </Dialog>

@@ -72,26 +72,50 @@
     </span>
   </div>
 
-  <!-- Commande manuelle d'aspiration sur sortie contrôleur -->
-  <button
-    class="dust-btn"
-    class:active={mock.dustActive}
-    class:highlighted={panelPrefs.highlightTarget === 'dust'}
-    type="button"
-    bind:this={dustBtnEl}
-    disabled={mock.situation === 'alarm'}
-    aria-pressed={mock.dustActive}
-    use:tip={t('trust.dustTip', { pin: `OUT${mock.dustOutputPin}` })}
-    onclick={() => mock.toggleDust()}
-  >
-    <Wind size={14} />
-    <span class="dlabel">{t('trust.dustLabel')}</span>
-    <span class="dstate">
-      {mock.dustActive
-        ? t('trust.dustOn', { pin: `OUT${mock.dustOutputPin}` })
-        : t('trust.dustOffBtn', { pin: `OUT${mock.dustOutputPin}` })}
-    </span>
-  </button>
+  <!-- Commandes manuelles Aspiration (OUT5) et Broche (OUT1, confirmation obligatoire) -->
+  <div class="aux-controls">
+    <button
+      class="aux-btn"
+      class:active={mock.dustActive}
+      class:highlighted={panelPrefs.highlightTarget === 'dust'}
+      type="button"
+      bind:this={dustBtnEl}
+      disabled={mock.situation === 'alarm'}
+      aria-pressed={mock.dustActive}
+      use:tip={t('trust.dustTip', { pin: `OUT${mock.dustOutputPin}` })}
+      onclick={() => mock.toggleDust()}
+    >
+      <Wind size={14} />
+      <span class="dlabel">{t('trust.dustLabel')}</span>
+      <span class="dstate">
+        {mock.dustActive ? t('trust.stateOn') : t('trust.stateOff')}
+      </span>
+    </button>
+
+    <button
+      class="aux-btn spindle-btn"
+      class:spindle-active={mock.spindleRunning}
+      type="button"
+      disabled={!mock.canToggleManualSpindle}
+      aria-pressed={mock.spindleRunning}
+      use:tip={mock.liveMode
+        ? t('trust.spindleLockedLiveTip')
+        : mock.manualSpindleActive
+          ? t('trust.spindleStopTip')
+          : t('trust.spindleStartTip')}
+      onclick={() => void mock.toggleManualSpindle()}
+    >
+      {#if mock.spindleRunning}<Fan size={14} />{:else}<Power size={14} />{/if}
+      <span class="dlabel">{t('trust.spindleLabel')}</span>
+      <span class="dstate">
+        {mock.liveMode
+          ? t('trust.spindleLocked')
+          : mock.spindleRunning
+            ? t('trust.stateOn')
+            : t('trust.stateOff')}
+      </span>
+    </button>
+  </div>
 
   <!-- Résumé du profil actif : réduit en pause en mode Guidé (`R-038`). -->
   {#if compactProfileInPause}
@@ -187,10 +211,16 @@
     color: var(--info);
   }
 
-  .dust-btn {
+  .aux-controls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .aux-btn {
     display: flex;
     align-items: center;
-    gap: var(--s2);
+    gap: 6px;
     height: 32px;
     padding: 0 var(--s2);
     border-radius: var(--radius);
@@ -200,33 +230,45 @@
     font-size: var(--fs-sm);
     font-weight: 500;
     width: 100%;
+    min-width: 0;
     text-align: left;
   }
 
-  .dust-btn:hover:not(:disabled) {
+  .aux-btn:hover:not(:disabled) {
     background: var(--bg-hover);
   }
 
-  .dust-btn.active {
+  .aux-btn.active {
     background: var(--info-tint);
     border-color: var(--info);
     color: var(--info);
   }
 
-  .dust-btn.highlighted {
+  .aux-btn.spindle-active {
+    background: var(--warning-tint);
+    border-color: var(--warning-border);
+    color: var(--warning);
+  }
+
+  .aux-btn.highlighted {
     box-shadow: 0 0 0 2px var(--accent);
   }
 
-  .dust-btn:disabled {
+  .aux-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
   }
 
   .dlabel {
     flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .dstate {
+    flex: none;
     font-size: var(--fs-xs);
     font-weight: 600;
   }

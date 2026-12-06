@@ -329,3 +329,62 @@ test('Scenario change and explicit Z0 clear a pending Z surface selection', () =
     mock.selectScenario('empty');
   }
 });
+
+test('Manual spindle start requires confirmation, stops immediately, and stays locked in LEVEL 5/6 live mode', async () => {
+  mock.selectScenario('setup');
+  try {
+    assert.equal(mock.spindleRunning, false);
+    assert.equal(mock.canToggleManualSpindle, true);
+
+    const cancelled = mock.toggleManualSpindle();
+    assert.equal(mock.confirmation.kind, 'spindle');
+    assert.equal(mock.confirmation.clearZone, false);
+    assert.equal(mock.confirmation.protection, false);
+    assert.equal(mock.confirmation.emergencyStop, false);
+    assert.equal(mock.confirmationReady, false);
+    mock.confirmation.clearZone = true;
+    mock.confirmation.protection = true;
+    assert.equal(mock.confirmationReady, false);
+    mock.finishConfirmation(false);
+    await cancelled;
+    assert.equal(mock.spindleRunning, false);
+
+    const started = mock.toggleManualSpindle();
+    mock.confirmation.clearZone = true;
+    mock.confirmation.protection = true;
+    mock.confirmation.emergencyStop = true;
+    assert.equal(mock.confirmationReady, true);
+    mock.finishConfirmation(true);
+    await started;
+    assert.equal(mock.manualSpindleActive, true);
+    assert.equal(mock.spindleRunning, true);
+    assert.equal(mock.canStop, true);
+
+    // Manual stop is immediate with no modal.
+    await mock.toggleManualSpindle();
+    assert.equal(mock.confirmation, null);
+    assert.equal(mock.spindleRunning, false);
+
+    // Stop button also shuts down a manually started spindle.
+    const startedAgain = mock.toggleManualSpindle();
+    mock.confirmation.clearZone = true;
+    mock.confirmation.protection = true;
+    mock.confirmation.emergencyStop = true;
+    mock.finishConfirmation(true);
+    await startedAgain;
+    assert.equal(mock.spindleRunning, true);
+    mock.requestStop();
+    assert.equal(mock.spindleRunning, false);
+
+    // Live mode LEVEL 5/6 keeps spindle strictly locked until M15 (LEVEL 7).
+    mock.liveMode = true;
+    assert.equal(mock.canToggleManualSpindle, false);
+    await mock.toggleManualSpindle();
+    assert.equal(mock.confirmation, null);
+    assert.equal(mock.spindleRunning, false);
+  } finally {
+    mock.finishConfirmation(false);
+    mock.liveMode = false;
+    mock.selectScenario('empty');
+  }
+});
