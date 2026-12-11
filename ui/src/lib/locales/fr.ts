@@ -467,10 +467,19 @@ const fr = {
     title: 'Aide — Maquette M7B',
     shortcuts: 'Raccourcis de sécurité (neutralisés dans les champs de saisie)',
     keys: {
+      palette: 'Palette de commandes et diagnostic (⌘K / Ctrl+K)',
       help: 'Ouvrir cette aide',
       pause: 'Pause contrôlée (jamais Démarrer)',
       diagrams: 'Ouvrir les schémas techniques XY / Z',
     },
+  },
+  palette: {
+    buttonLabel: 'Palette de commandes (⌘K)',
+    title: 'Palette de commandes & diagnostic',
+  },
+  remote: {
+    buttonLabel: 'Télécommande mobile Wi-Fi',
+    activeBadge: 'Mobile actif',
   },
 };
 

@@ -14,6 +14,12 @@ FabSBP pilote une fraiseuse CNC réelle (ShopBot PRS ~2011 avec électrobroche V
 4. **Séparation des confiances** : une position logique (`ProgramState`) ou une étape cochée en interface ne prouve jamais la confiance physique (`MachineState`).
 5. **Arrêt prioritaire** : l’arrêt d’urgence matériel (E-Stop) reste toujours souverain et à portée de main lors de tout essai ; côté logiciel, `Pause` et `Stop / Abandon` ne doivent jamais être masqués ni retardés par une boîte de confirmation.
 
+### Arbitrage entre le poste et le téléphone
+
+Chaque nouveau jog ou palpage mobile doit correspondre à la dernière prise de commande observée. Le démon invalide les gestes antérieurs lors d’un Stop ou d’une reprise de main au poste. En mode réel, une lecture ST50 absente ou vieille de plus de 1,5 s bloque l’admission d’un mouvement et le renouvellement du maintien. Un échange HTTP réussi ne rajeunit pas cette lecture.
+
+Le maintien expire après 450 ms sans renouvellement. Le démon rattache le palpage au numéro d’opération du pilote, y compris entre deux phases de déplacement. Fermer ou révoquer la session interrompt le mouvement dont le téléphone a la charge. Un programme lancé au poste continue lorsqu’un téléphone qui le consulte se déconnecte. La commande explicite Stop peut, elle, arrêter ce programme. Ces délais sont ceux du logiciel. Le temps et la distance d’arrêt physiques restent à mesurer en atelier.
+
 ## 2. Échelle graduée d’autorité matérielle
 
 | Niveau | Désignation | Autorisé | Strictement interdit | Jalons concernés |
@@ -36,7 +42,7 @@ FabSBP pilote une fraiseuse CNC réelle (ShopBot PRS ~2011 avec électrobroche V
 
 ## 4. Garde-fous spécifiques aux capteurs et aux mouvements vers contact
 
-D’après le contexte matériel déclaré (à confirmer en `M1`), la machine dispose de **fins de course sur X et Y uniquement** et d’une **platine de palpage Z**, sans capteur d’origine haut sur Z :
+Les fins de course X/Y et la platine de palpage Z sur `IN1` sont distincts du fin de course mécanique Z installé sur `IN5`. Pour ce dernier, l’essai du 7 décembre 2026 confirme la lecture des appuis manuels sur machine immobile. Son emploi pour arrêter l’axe en mouvement ou établir une origine machine Z reste à qualifier. [Relevé atelier IN5](protocol/TEST_PROTOCOL_M4_1.md#6-relevé-atelier-du-7-décembre-2026--fin-de-course-mécanique-z-sur-in5)
 
 - Le référencement machine ne concerne que les axes explicitement dotés de capteurs dans le `MachineProfile`.
 - La pose **manuelle** d’une référence Z (cale/feuille, `M12.1`) et le **palpage Z motorisé** jusqu’au contact de la platine (`M12.2`) sont séparés : aucun mouvement motorisé vers contact n’est autorisé tant que la lecture, la polarité et la latence de l’entrée platine Z n’ont pas été qualifiées séparément.

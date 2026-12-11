@@ -163,6 +163,52 @@ export interface WorkOriginPresetDto {
   profile_revision?: number | null;
 }
 
+export interface V2xxDiagnosticSnapshotDto {
+  source_mode: string;
+  st50_raw_hex: string | null;
+  st50_observed_epoch_ms: number | null;
+  st50_firmware_version: number | null;
+  st50_inputs_low: number | null;
+  st50_inputs_high: number | null;
+  st50_outputs_low: number | null;
+  st50_axis_steps: [number, number, number] | null;
+  st50_stream_summary: [number, number, number] | null;
+  st50_analog_raw: [number, number] | null;
+  st50_total_steps_mod65536: number | null;
+  com7_rpm_setpoint: number | null;
+  com7_source: string | null;
+  com7_observed_epoch_ms: number | null;
+  buffer_capacity_slots: number;
+  buffer_free_slots: number | null;
+  buffer_occupied_slots: number | null;
+  buffer_source: string | null;
+  buffer_observed_epoch_ms: number | null;
+  blocks_buffered_total: number;
+  blocks_confirmed_total: number;
+}
+
+export interface RemoteConnectedClientDto {
+  client_id: string;
+  device_label: string;
+  connected_at_epoch_ms: number;
+  last_seen_epoch_ms: number;
+}
+
+export interface RemoteSessionStatusDto {
+  active: boolean;
+  listen_port: number | null;
+  listen_urls: string[];
+  started_at_epoch_ms: number | null;
+  expires_at_epoch_ms: number | null;
+  remaining_secs: number;
+  locale: string;
+  display_units: string;
+  tls_ca_fingerprint_sha256: string | null;
+  tls_leaf_fingerprint_sha256: string | null;
+  connected_client: RemoteConnectedClientDto | null;
+  active_controller: 'desktop' | 'mobile';
+}
+
 export interface DaemonSnapshotDto {
   protocol_version: number;
   daemon_pid: number;
@@ -229,6 +275,8 @@ export interface DaemonSnapshotDto {
   recovery_journal_file?: string | null;
   work_origin_presets?: WorkOriginPresetDto[];
   work_origin_store_error?: string | null;
+  v2xx_diagnostics?: V2xxDiagnosticSnapshotDto;
+  remote_control?: RemoteSessionStatusDto;
 }
 
 export interface WorkshopFixtureInfo {
@@ -569,6 +617,73 @@ class DaemonClientStore {
 
   async goToToolChange(): Promise<DaemonSnapshotDto> {
     return await this.sendAction({ kind: 'sim_go_to_tool_change' });
+  }
+
+  async listRemoteAddresses(): Promise<string[]> {
+    const reply = await invoke<DaemonResponseEnvelope>('daemon_request', { payload: { kind: 'remote_list_addresses' } });
+    if (reply.kind !== 'remote_addresses') throw new Error('Remote network addresses unavailable');
+    return (reply.data as { addresses: string[] }).addresses;
+  }
+
+  async startRemoteSession(
+    ttlSecs: number,
+    locale: string,
+    displayUnits: string,
+    address?: string,
+  ): Promise<{ status: RemoteSessionStatusDto; oneTimePassword: string; snapshot: DaemonSnapshotDto }> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: {
+        kind: 'remote_start_session',
+        ttl_secs: ttlSecs,
+        locale,
+        display_units: displayUnits,
+        bind_loopback_only: false,
+        bind_address: address,
+      },
+    });
+    if (resp.kind === 'remote_session_started' && resp.data && typeof resp.data === 'object') {
+      const data = resp.data as {
+        status: RemoteSessionStatusDto;
+        one_time_password: string;
+        snapshot: DaemonSnapshotDto;
+      };
+      this.snapshot = data.snapshot;
+      this.emitSync();
+      return {
+        status: data.status,
+        oneTimePassword: data.one_time_password,
+        snapshot: data.snapshot,
+      };
+    }
+    throw new Error('Réponse IPC inattendue à l’ouverture de la session mobile');
+  }
+
+  async stopRemoteSession(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'remote_stop_session' });
+  }
+
+  async revokeRemoteClient(): Promise<DaemonSnapshotDto> {
+    return await this.sendAction({ kind: 'remote_revoke_client' });
+  }
+
+  async exportRemoteCaCert(): Promise<{ pem: string; fingerprintSha256: string }> {
+    const resp = await invoke<DaemonResponseEnvelope>('daemon_request', {
+      payload: { kind: 'remote_export_ca_cert' },
+    });
+    if (resp.kind === 'remote_ca_certificate' && resp.data && typeof resp.data === 'object') {
+      const data = resp.data as { pem: string; fingerprint_sha256: string };
+      return { pem: data.pem, fingerprintSha256: data.fingerprint_sha256 };
+    }
+    throw new Error('Réponse IPC inattendue lors de l’export du certificat CA');
+  }
+
+  async updateRemotePreferences(locale: string, displayUnits: string): Promise<void> {
+    if (!this.isTauri) return;
+    await this.sendAction({
+      kind: 'remote_update_preferences',
+      locale,
+      display_units: displayUnits,
+    });
   }
 }
 

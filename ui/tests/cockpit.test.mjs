@@ -47,10 +47,15 @@ test('Z surface guidance and Start agree in simulation and in an unlocked air ru
     mock.liveDryRunUnlocked = true;
     assert.deepEqual(mock.blockingIssues.map(issue => issue.id), []);
     assert.equal(mock.canStart, true);
+    mock.liveSpindleUnlocked = true;
+    assert.ok(mock.blockingIssues.some(issue => issue.id === 'z_surface_mismatch'));
+    assert.equal(mock.canStart, false);
+    mock.liveSpindleUnlocked = false;
     mock.zRefTrusted = false;
     assert.equal(mock.canStart, false);
     assert.ok(mock.blockingIssues.some(issue => issue.id === 'z_ref_missing'));
   } finally {
+    mock.liveSpindleUnlocked = false;
     mock.liveMode = false;
     mock.liveDryRunUnlocked = false;
     mock.selectScenario('empty');

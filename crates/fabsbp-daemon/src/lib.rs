@@ -8,6 +8,7 @@ pub mod live_bridge;
 pub mod preflight;
 pub mod preview;
 pub mod profile_store;
+pub mod remote_web;
 pub mod sim_bridge;
 pub mod work_origins;
 pub mod workflow;
@@ -22,6 +23,10 @@ use crate::preview::JobPreviewDto;
 use crate::profile_store::{
     lifecycle_stage_label, ProfileDocumentDto, ProfileSummaryDto, ProfileValidationDto,
     SaveProfileOutcome,
+};
+use crate::remote_web::{
+    RemoteActiveController, RemoteDaemonTarget, RemoteMobileStateDto, RemoteSessionStatusDto,
+    RemoteWebController,
 };
 use crate::sim_bridge::SimSession;
 use crate::work_origins::{
@@ -62,6 +67,36 @@ pub enum DaemonError {
     AuthorityDenied { active: HardwareAuthorityLevel },
     #[error("erreur canal IPC local : {0}")]
     Ipc(String),
+}
+
+/// Passive diagnostic observations for the Expert V2xx inspector (`R-028`).
+///
+/// Strictly built from already-collected frames — NEVER triggers any extra USB read/write,
+/// and NEVER fabricates values when unavailable (`None` in simulation or before observation).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct V2xxDiagnosticSnapshotDto {
+    pub source_mode: String,
+    pub st50_raw_hex: Option<String>,
+    pub st50_observed_epoch_ms: Option<u64>,
+    pub st50_firmware_version: Option<u8>,
+    pub st50_inputs_low: Option<u8>,
+    pub st50_inputs_high: Option<u8>,
+    pub st50_outputs_low: Option<u8>,
+    pub st50_axis_steps: Option<[i32; 3]>,
+    pub st50_stream_summary: Option<[u8; 3]>,
+    pub st50_analog_raw: Option<[u16; 2]>,
+    pub st50_total_steps_mod65536: Option<u16>,
+    /// Readback RPM setpoint on `COM7` (`0x0023`) — NEVER presented as measured rotation!
+    pub com7_rpm_setpoint: Option<u16>,
+    pub com7_source: Option<String>,
+    pub com7_observed_epoch_ms: Option<u64>,
+    pub buffer_capacity_slots: u8,
+    pub buffer_free_slots: Option<u8>,
+    pub buffer_occupied_slots: Option<u8>,
+    pub buffer_source: Option<String>,
+    pub buffer_observed_epoch_ms: Option<u64>,
+    pub blocks_buffered_total: u64,
+    pub blocks_confirmed_total: u64,
 }
 
 /// Complete, read-only state snapshot emitted by `fabsbp-daemon` to clients.
@@ -126,6 +161,12 @@ pub struct DaemonSnapshot {
     /// Explicit error surfaced when `work-origins.json` on disk is unreadable or corrupt (`AUD-009`).
     #[serde(default)]
     pub work_origin_store_error: Option<String>,
+    /// Passive V2xx/COM7/buffer observations for Expert diagnostics (`R-028`, zero extra USB I/O).
+    #[serde(default)]
+    pub v2xx_diagnostics: V2xxDiagnosticSnapshotDto,
+    /// Public status of the optional Wi-Fi mobile remote session (`R-031`, contains ZERO secrets).
+    #[serde(default)]
+    pub remote_control: RemoteSessionStatusDto,
 }
 
 /// Versioned request envelope sent by CLI or UI clients over local IPC.
@@ -291,6 +332,43 @@ pub enum DaemonRequest {
     DeleteWorkOriginPreset {
         id: String,
     },
+    /// Opens an encrypted, password-protected local Wi-Fi remote session (`R-031`).
+    RemoteStartSession {
+        #[serde(default = "default_remote_ttl_secs")]
+        ttl_secs: u64,
+        #[serde(default = "default_remote_locale")]
+        locale: String,
+        #[serde(default = "default_remote_units")]
+        display_units: String,
+        #[serde(default)]
+        bind_loopback_only: bool,
+        #[serde(default)]
+        bind_address: Option<std::net::Ipv4Addr>,
+    },
+    /// Closes the active Wi-Fi remote session and invalidates all credentials (`R-031`).
+    RemoteStopSession,
+    RemoteListAddresses,
+    /// Immediately revokes the connected mobile device and restores desktop control (`R-031`).
+    RemoteRevokeClient,
+    /// Exports the public Workshop Root CA certificate PEM + SHA-256 fingerprint (`R-031`).
+    RemoteExportCaCert,
+    /// Synchronizes active desktop locale and display units to an open mobile remote session (`R-031`).
+    RemoteUpdatePreferences {
+        locale: String,
+        display_units: String,
+    },
+}
+
+fn default_remote_ttl_secs() -> u64 {
+    1800
+}
+
+fn default_remote_locale() -> String {
+    "fr".to_owned()
+}
+
+fn default_remote_units() -> String {
+    "mm".to_owned()
 }
 
 /// Typed responses returned by the daemon over local IPC.
@@ -336,6 +414,21 @@ pub enum DaemonResponse {
     ShutdownAck {
         accepted: bool,
     },
+    /// Returned exclusively on the local `0600` desktop socket when starting `R-031`
+    /// (`one_time_password` NEVER enters `DaemonSnapshot`, URLs, logs, or exports).
+    RemoteAddresses {
+        addresses: Vec<std::net::Ipv4Addr>,
+    },
+    RemoteSessionStarted {
+        status: RemoteSessionStatusDto,
+        one_time_password: String,
+        snapshot: Box<DaemonSnapshot>,
+    },
+    /// Public PEM & SHA-256 fingerprint of the Workshop Root CA for browser verification (`R-031`).
+    RemoteCaCertificate {
+        pem: String,
+        fingerprint_sha256: String,
+    },
     Error {
         code: String,
         message: String,
@@ -364,6 +457,8 @@ pub struct MachineDaemon<T: ControllerTransport = OfflineNullTransport> {
     /// Sticky latch preserving `UnconfirmedUnknown` after disconnect if final output disarm failed (`Point 4`).
     latched_outputs_disarm_state: fabsbp_protocol::live_manual::OutputsDisarmState,
     latched_outputs_disarm_error: Option<String>,
+    /// Optional on-demand encrypted Wi-Fi remote-control session (`R-031`, closed by default).
+    remote: RemoteWebController,
 }
 
 impl Default for MachineDaemon<OfflineNullTransport> {
@@ -400,6 +495,7 @@ impl MachineDaemon<OfflineNullTransport> {
             latched_outputs_disarm_state:
                 fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
             latched_outputs_disarm_error: None,
+            remote: RemoteWebController::default(),
         }
     }
 }
@@ -425,7 +521,32 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             latched_outputs_disarm_state:
                 fabsbp_protocol::live_manual::OutputsDisarmState::ConfirmedOff,
             latched_outputs_disarm_error: None,
+            remote: RemoteWebController::default(),
         }
+    }
+
+    /// Wraps this daemon in `Arc<Mutex<Self>>` and binds the weak self-reference required by
+    /// the on-demand `R-031` HTTPS remote server.
+    pub fn into_shared(self) -> Arc<Mutex<Self>>
+    where
+        T: Send + 'static,
+    {
+        let shared = Arc::new(Mutex::new(self));
+        let weak: std::sync::Weak<Mutex<dyn RemoteDaemonTarget>> = Arc::downgrade(&shared) as _;
+        if let Ok(mut guard) = shared.lock() {
+            guard.bind_remote_self(weak);
+        }
+        shared
+    }
+
+    /// Binds the weak shared reference used by the on-demand `R-031` HTTPS listener.
+    pub fn bind_remote_self(&mut self, weak: std::sync::Weak<Mutex<dyn RemoteDaemonTarget>>) {
+        self.remote.bind_daemon(weak, self.live_stop_registry());
+    }
+
+    /// Overrides the directory storing the `R-031` Workshop Root CA (for isolated tests).
+    pub fn set_remote_tls_dir(&mut self, dir: PathBuf) {
+        self.remote.set_tls_dir(dir);
     }
 
     /// Attaches a pre-built [`LiveManualBridge`] (used for end-to-end daemon tests on fake transports).
@@ -588,6 +709,10 @@ impl<T: ControllerTransport> MachineDaemon<T> {
     /// Performs only passive `LEVEL 0` USB presence enumeration (cached at 1 Hz; never opens
     /// any device and never blocks or fails when the ShopBot is powered off or unplugged).
     pub fn snapshot(&self) -> DaemonSnapshot {
+        self.snapshot_with_remote(self.remote.status())
+    }
+
+    fn snapshot_with_remote(&self, remote_control: RemoteSessionStatusDto) -> DaemonSnapshot {
         let (v2xx_usb_present, spindle_usb_present) = self.cached_usb_presence();
 
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -595,6 +720,23 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         let active_profile = self.sim.engine.profile();
         let active_profile_placeholder_count =
             self.cached_profile_placeholder_count(active_profile);
+        let sim_buf =
+            u8::try_from(tel.controller_state.buffer_depth.unwrap_or(0).min(8)).unwrap_or(0);
+        let sim_diagnostics = V2xxDiagnosticSnapshotDto {
+            source_mode: "simulated".to_owned(),
+            buffer_capacity_slots: 8,
+            buffer_free_slots: Some(8_u8.saturating_sub(sim_buf)),
+            buffer_occupied_slots: Some(sim_buf),
+            buffer_source: Some("simulated_controller".to_owned()),
+            buffer_observed_epoch_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            ),
+            blocks_buffered_total: tel.blocks_buffered_total,
+            blocks_confirmed_total: tel.blocks_confirmed_total,
+            ..V2xxDiagnosticSnapshotDto::default()
+        };
         let mut snap = DaemonSnapshot {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
@@ -607,7 +749,7 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             live_outputs_disarm_state: self.latched_outputs_disarm_state,
             live_inhibited_outputs: 0,
             position_provenance: fabsbp_protocol::live_manual::PositionProvenance::Simulated,
-            live_moving: false,
+            live_moving: self.sim.has_active_async_motion(),
             live_last_error: self.latched_outputs_disarm_error.clone(),
             live_active_operation: None,
             live_plate_reminder: false,
@@ -642,6 +784,8 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             recovery_journal_file: None,
             work_origin_presets: self.work_origins.presets().to_vec(),
             work_origin_store_error: self.work_origins.load_error().map(ToOwned::to_owned),
+            v2xx_diagnostics: sim_diagnostics,
+            remote_control,
         };
         if let Some(ref live) = self.live {
             live.overlay_snapshot(
@@ -690,6 +834,75 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             "handling daemon IPC request"
         );
 
+        // Desktop commands that move, zero, pause, or stop always preempt active mobile motion (`R-031`).
+        if matches!(
+            envelope.payload,
+            DaemonRequest::SimManualJog { .. }
+                | DaemonRequest::SimGoTo { .. }
+                | DaemonRequest::SimHomeXy
+                | DaemonRequest::SimSetWorkOrigin { .. }
+                | DaemonRequest::SimSetWorkOriginAxis { .. }
+                | DaemonRequest::SimSetZReference { .. }
+                | DaemonRequest::SimStartJob
+                | DaemonRequest::SimRequestPause
+                | DaemonRequest::SimAbortJob
+                | DaemonRequest::SimPrepareReentry
+                | DaemonRequest::SimResumeJob
+                | DaemonRequest::LiveStartContinuousJog { .. }
+                | DaemonRequest::LiveStopMotion
+                | DaemonRequest::RunWorkflowStep { .. }
+                | DaemonRequest::RunPostJobSequence
+                | DaemonRequest::SimGoToToolChange
+                | DaemonRequest::TriggerToolChange
+                | DaemonRequest::ApplyWorkOriginPreset { .. }
+                | DaemonRequest::LiveStartGuidedRecovery { .. }
+                | DaemonRequest::LiveSetSpindle { .. }
+                | DaemonRequest::SimToggleDust { .. }
+                | DaemonRequest::LiveDisconnect
+                | DaemonRequest::LiveConnectManual
+                | DaemonRequest::LiveSetDryRunUnlocked { .. }
+                | DaemonRequest::LiveSetSpindleUnlocked { .. }
+        ) {
+            if self.remote.job_stop_pending()
+                && !matches!(
+                    envelope.payload,
+                    DaemonRequest::LiveStopMotion
+                        | DaemonRequest::SimAbortJob
+                        | DaemonRequest::SimRequestPause
+                        | DaemonRequest::LiveDisconnect
+                        | DaemonRequest::LiveSetSpindle { active: false, .. }
+                        | DaemonRequest::SimToggleDust { active: false }
+                        | DaemonRequest::LiveSetDryRunUnlocked { unlocked: false }
+                        | DaemonRequest::LiveSetSpindleUnlocked {
+                            unlocked: false,
+                            ..
+                        }
+                )
+            {
+                return Err(DaemonError::Ipc("arrêt mobile en cours".into()));
+            }
+            if let Some(already) = self.remote.on_desktop_takeover() {
+                let explicit_stop = matches!(
+                    envelope.payload,
+                    DaemonRequest::LiveStopMotion | DaemonRequest::SimAbortJob
+                );
+                if explicit_stop {
+                    self.sim.stop_motion();
+                } else {
+                    self.stop_owned_motion(already || stop_already_triggered);
+                }
+            }
+        }
+
+        if !matches!(
+            envelope.payload,
+            DaemonRequest::RemoteStartSession { .. }
+                | DaemonRequest::RemoteStopSession
+                | DaemonRequest::RemoteRevokeClient
+        ) {
+            self.sim.advance_async_motion();
+        }
+
         match &envelope.payload {
             DaemonRequest::Ping => Ok(DaemonResponse::Pong {
                 protocol_version: IPC_PROTOCOL_VERSION,
@@ -706,7 +919,9 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             }
             DaemonRequest::WindowBlurStopJog => {
                 self.blur_stop_count = self.blur_stop_count.saturating_add(1);
-                if let Some(ref live) = self.live {
+                if let Some(live) = self.live.as_ref().filter(|_| {
+                    self.remote.status().active_controller == RemoteActiveController::Desktop
+                }) {
                     live.stop_manual_jog_on_blur();
                 }
                 Ok(DaemonResponse::JogStoppedOnBlur {
@@ -1022,6 +1237,61 @@ impl<T: ControllerTransport> MachineDaemon<T> {
             }
             DaemonRequest::DeleteWorkOriginPreset { id } => {
                 let _ = self.work_origins.delete(id)?;
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::RemoteListAddresses => Ok(DaemonResponse::RemoteAddresses {
+                addresses: remote_web::detect_lan_ipv4s(),
+            }),
+            DaemonRequest::RemoteStartSession {
+                ttl_secs,
+                locale,
+                display_units,
+                bind_loopback_only,
+                bind_address,
+            } => {
+                let address = if *bind_loopback_only {
+                    std::net::Ipv4Addr::LOCALHOST
+                } else {
+                    let available = remote_web::detect_lan_ipv4s();
+                    match (bind_address, available.as_slice()) {
+                        (Some(ip), _) if available.contains(ip) => *ip,
+                        (None, [ip]) => *ip,
+                        _ => {
+                            return Err(DaemonError::Ipc(
+                                "sélectionnez l’adresse réseau de l’atelier".into(),
+                            ))
+                        }
+                    }
+                };
+                self.close_remote_session();
+                let (status, one_time_password) = self.remote.start_session(
+                    *ttl_secs,
+                    locale.clone(),
+                    display_units.clone(),
+                    address,
+                )?;
+                Ok(DaemonResponse::RemoteSessionStarted {
+                    status,
+                    one_time_password,
+                    snapshot: Box::new(self.snapshot()),
+                })
+            }
+            DaemonRequest::RemoteStopSession | DaemonRequest::RemoteRevokeClient => {
+                self.close_remote_session();
+                Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
+            }
+            DaemonRequest::RemoteExportCaCert => {
+                let (pem, fingerprint_sha256) = self.remote.export_ca_certificate()?;
+                Ok(DaemonResponse::RemoteCaCertificate {
+                    pem,
+                    fingerprint_sha256,
+                })
+            }
+            DaemonRequest::RemoteUpdatePreferences {
+                locale,
+                display_units,
+            } => {
+                self.remote.update_preferences(locale, display_units);
                 Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
             }
             DaemonRequest::ListProfiles
@@ -1363,11 +1633,397 @@ impl<T: ControllerTransport> MachineDaemon<T> {
         }
         Ok(DaemonResponse::Snapshot(Box::new(self.snapshot())))
     }
+
+    fn current_machine_and_work_poses_mm(&self) -> (fabsbp_core::Point3Mm, fabsbp_core::Point3Mm) {
+        if let Some(ref live) = self.live {
+            live.current_poses_mm()
+        } else {
+            let machine = self.sim.engine.current_machine_pose_mm();
+            let origin = self.sim.telemetry().work_origin_machine_mm;
+            let work = fabsbp_core::Point3Mm {
+                x: machine.x - origin.x,
+                y: machine.y - origin.y,
+                z: machine.z - origin.z,
+            };
+            (machine, work)
+        }
+    }
+
+    fn remote_telemetry_age_ms(&self, now_ms: u64) -> Option<u64> {
+        match &self.live {
+            Some(live) => now_ms.checked_sub(live.telemetry().last_st50_observed_epoch_ms?),
+            None => Some(0),
+        }
+    }
+
+    fn stop_owned_motion(&mut self, already_signaled: bool) {
+        self.sim.stop_motion();
+        if !already_signaled {
+            if let Some(ref live) = self.live {
+                live.stop_motion();
+            }
+        }
+    }
+
+    fn close_remote_session(&mut self) {
+        if let Some(already) = self.remote.stop_session() {
+            self.stop_owned_motion(already);
+        }
+    }
+
+    fn compute_probe_context_hash(&self, snap: &DaemonSnapshot) -> String {
+        use sha2::{Digest, Sha256};
+        let (mp, _) = self.current_machine_and_work_poses_mm();
+        let plan_sha = self
+            .sim
+            .engine
+            .plan()
+            .map_or("", |p| p.plan_sha256.as_str());
+        let in4 = snap
+            .controller_state
+            .reported_inputs
+            .get(&4)
+            .copied()
+            .unwrap_or(false);
+        let raw = format!(
+            "live={}|auth={}|pos={:x},{:x},{:x}|prof={}:{}|plan={}:{}|surface={:?}|in4={}|lc={:?}",
+            snap.live_mode,
+            snap.authority.as_u8(),
+            mp.x.to_bits(),
+            mp.y.to_bits(),
+            mp.z.to_bits(),
+            snap.active_profile_id,
+            snap.active_profile_revision,
+            plan_sha,
+            snap.preview_revision,
+            snap.resolved_requirements.required_z_surface,
+            in4,
+            snap.execution_state.lifecycle
+        );
+        let digest = Sha256::digest(raw.as_bytes());
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl<T: ControllerTransport + Send + 'static> RemoteDaemonTarget for MachineDaemon<T> {
+    #[allow(clippy::too_many_lines)]
+    fn remote_mobile_state(
+        &mut self,
+        locale: &str,
+        display_units: &str,
+        active_controller: RemoteActiveController,
+    ) -> RemoteMobileStateDto {
+        self.sim.advance_async_motion();
+        let snap = self.snapshot_with_remote(RemoteSessionStatusDto::default());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let (machine_pos_mm, work_pos_mm) = self.current_machine_and_work_poses_mm();
+        let xy_homed = snap.machine_state.homed_axes.get(&fabsbp_core::Axis::X)
+            == Some(&fabsbp_core::TrustLevel::Trusted)
+            && snap.machine_state.homed_axes.get(&fabsbp_core::Axis::Y)
+                == Some(&fabsbp_core::TrustLevel::Trusted);
+        let xy_origin_trusted =
+            snap.machine_state.xy_work_origin_trust == fabsbp_core::TrustLevel::Trusted;
+        let z_reference_trusted =
+            snap.machine_state.z_reference_trust == fabsbp_core::TrustLevel::Trusted;
+        let expected_job_z_surface = snap.resolved_requirements.required_z_surface;
+        let target_z_surface = snap
+            .machine_state
+            .z_reference_surface
+            .unwrap_or(expected_job_z_surface);
+        let profile = self.sim.engine.profile();
+        let z_plate_enabled = profile
+            .workshop
+            .z_plate
+            .as_ref()
+            .is_some_and(|zp| zp.enabled);
+        let z_plate_thickness_mm = profile
+            .workshop
+            .z_plate
+            .as_ref()
+            .filter(|zp| zp.enabled)
+            .map(|zp| zp.thickness_mm.value());
+        let in4 = snap
+            .controller_state
+            .reported_inputs
+            .get(&4)
+            .copied()
+            .unwrap_or(false);
+        let has_alarm = snap.execution_state.lifecycle == ExecutionLifecycle::Faulted
+            || snap.controller_state.connection == fabsbp_core::ControllerConnection::Faulted
+            || in4
+            || snap.live_outputs_disarm_state
+                == fabsbp_protocol::live_manual::OutputsDisarmState::UnconfirmedUnknown;
+        let alarm_message = if has_alarm {
+            snap.live_last_error.clone().or_else(|| {
+                if in4 {
+                    Some("Arrêt matériel IN4 actif".to_owned())
+                } else {
+                    Some("Alarme machine active".to_owned())
+                }
+            })
+        } else {
+            None
+        };
+        let loaded_job_name = self.sim.engine.plan().map(|p| {
+            std::path::Path::new(&p.source_file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&p.source_file)
+                .to_owned()
+        });
+        let connected = if snap.live_mode {
+            snap.controller_state.connection == fabsbp_core::ControllerConnection::ConnectedActive
+        } else {
+            true
+        };
+        let prov = match snap.position_provenance {
+            fabsbp_protocol::live_manual::PositionProvenance::ControllerSt50 => "controller_st50",
+            fabsbp_protocol::live_manual::PositionProvenance::QueueProjected => "queue_projected",
+            fabsbp_protocol::live_manual::PositionProvenance::Simulated => "simulated",
+            fabsbp_protocol::live_manual::PositionProvenance::Unknown => "unknown",
+        };
+        let probe_context_hash = self.compute_probe_context_hash(&snap);
+        RemoteMobileStateDto {
+            server_epoch_ms: now_ms,
+            telemetry_age_ms: self.remote_telemetry_age_ms(now_ms),
+            control_epoch: 0,
+            active_probe_id: None,
+            live_mode: snap.live_mode,
+            connected,
+            authority_level: snap.authority.as_u8(),
+            locale: locale.to_owned(),
+            display_units: display_units.to_owned(),
+            machine_pos_mm,
+            work_pos_mm,
+            position_provenance: prov.to_owned(),
+            xy_homed,
+            xy_origin_trusted,
+            z_reference_trusted,
+            z_reference_surface: snap.machine_state.z_reference_surface,
+            target_z_surface,
+            expected_job_z_surface,
+            z_plate_enabled,
+            z_plate_thickness_mm,
+            lifecycle: snap.execution_state.lifecycle,
+            moving: snap.live_moving,
+            pause_requested: snap.execution_state.lifecycle == ExecutionLifecycle::PauseRequested,
+            has_alarm,
+            alarm_message,
+            loaded_job_name,
+            probe_context_hash,
+            active_controller,
+        }
+    }
+
+    fn remote_step_jog(&mut self, axis: fabsbp_core::Axis, step_mm: f64) -> Result<(), String> {
+        self.sim.advance_async_motion();
+        if !step_mm.is_finite() || step_mm.abs() < 1e-6 || step_mm.abs() > 50.0 {
+            return Err("incrément de jog mobile hors limites autorisées (<= 50 mm)".to_owned());
+        }
+        if self.has_active_job() {
+            return Err(
+                "jog mobile interdit pendant un programme actif ou en pause (repositionnement réservé au poste)"
+                    .to_owned(),
+            );
+        }
+        let delta = match axis {
+            fabsbp_core::Axis::X => fabsbp_core::Point3Mm {
+                x: step_mm,
+                y: 0.0,
+                z: 0.0,
+            },
+            fabsbp_core::Axis::Y => fabsbp_core::Point3Mm {
+                x: 0.0,
+                y: step_mm,
+                z: 0.0,
+            },
+            fabsbp_core::Axis::Z => fabsbp_core::Point3Mm {
+                x: 0.0,
+                y: 0.0,
+                z: step_mm,
+            },
+        };
+        if let Some(ref live) = self.live {
+            let profile = self.sim.engine.profile().clone();
+            live.manual_jog(delta, None, &profile)
+                .map_err(|e| e.to_string())
+        } else {
+            self.sim.manual_jog(delta).map_err(|e| e.to_string())
+        }
+    }
+
+    fn remote_start_hold_jog(&mut self, axis: fabsbp_core::Axis, dir: i8) -> Result<u64, String> {
+        self.sim.advance_async_motion();
+        if self.has_active_job() {
+            return Err("jog maintenu interdit pendant un programme actif ou en pause".to_owned());
+        }
+        if let Some(ref live) = self.live {
+            let profile = self.sim.engine.profile().clone();
+            let c_axis = match axis {
+                fabsbp_core::Axis::X => {
+                    fabsbp_protocol::live_constrained_motion::ConstrainedAxis::X
+                }
+                fabsbp_core::Axis::Y => {
+                    fabsbp_protocol::live_constrained_motion::ConstrainedAxis::Y
+                }
+                fabsbp_core::Axis::Z => {
+                    fabsbp_protocol::live_constrained_motion::ConstrainedAxis::Z
+                }
+            };
+            live.start_continuous_jog(c_axis, dir, None, &profile)
+                .map_err(|e| e.to_string())
+        } else {
+            self.sim
+                .start_continuous_jog(axis, dir, None)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn remote_renew_hold_jog(&mut self, lease_id: u64) -> Result<bool, String> {
+        if let Some(ref live) = self.live {
+            Ok(live.renew_continuous_jog(lease_id))
+        } else {
+            Ok(self.sim.renew_continuous_jog(lease_id))
+        }
+    }
+
+    fn remote_operation_id(&mut self) -> Option<u64> {
+        if let Some(live) = &self.live {
+            live.operation_id()
+        } else {
+            self.sim.active_probe_id()
+        }
+    }
+
+    fn remote_observation_age_ms(&self) -> Option<u64> {
+        self.remote_telemetry_age_ms(remote_web::current_epoch_ms())
+    }
+
+    fn remote_stop_motion(&mut self, already_signaled: bool) {
+        self.stop_owned_motion(already_signaled);
+    }
+
+    fn remote_start_z_probe(
+        &mut self,
+        target_surface: ZReferenceSurface,
+        observed_surface: ZReferenceSurface,
+        plate_confirmed: bool,
+        clip_confirmed: bool,
+        expected_context_hash: &str,
+    ) -> Result<u64, String> {
+        self.sim.advance_async_motion();
+        if !plate_confirmed || !clip_confirmed {
+            return Err(
+                "palpage Z refusé : confirmez la mise en place de la cale ET de la pince crocodile"
+                    .to_owned(),
+            );
+        }
+        if observed_surface != target_surface {
+            return Err(
+                "palpage Z refusé : discordance entre la surface visée et la surface observée sous la fraise"
+                    .to_owned(),
+            );
+        }
+        if self.has_active_job() {
+            return Err("palpage Z interdit pendant un programme actif ou en pause".to_owned());
+        }
+        let snap = self.snapshot_with_remote(RemoteSessionStatusDto::default());
+        let expected_job_surface = snap.resolved_requirements.required_z_surface;
+        if self.sim.engine.plan().is_some()
+            && target_surface != expected_job_surface
+            && snap.authority != HardwareAuthorityLevel::Level6AutomatedNonCuttingJob
+        {
+            return Err(format!(
+                "palpage Z refusé : la surface demandée ({target_surface:?}) ne correspond pas à la surface exigée par le programme ({expected_job_surface:?})"
+            ));
+        }
+        let actual_hash = self.compute_probe_context_hash(&snap);
+        if expected_context_hash.is_empty() || expected_context_hash != actual_hash {
+            return Err(
+                "palpage Z refusé : contexte machine/programme modifié depuis l'ouverture de la confirmation"
+                    .to_owned(),
+            );
+        }
+        if let Some(ref mut live) = self.live {
+            let profile = self.sim.engine.profile().clone();
+            live.start_z_probe(target_surface, &profile)
+                .map_err(|e| e.to_string())
+        } else {
+            self.sim
+                .start_interruptible_z_probe(target_surface, Duration::from_millis(280))
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn remote_request_pause(&mut self) -> Result<(), String> {
+        if let Some(ref live) = self.live {
+            live.pause_job();
+            Ok(())
+        } else {
+            self.sim.request_pause().map_err(|e| e.to_string())
+        }
+    }
+
+    fn remote_request_stop(&mut self, already_signaled: bool) {
+        self.sim.stop_motion();
+        if let Some(ref live) = self.live {
+            let already_signaled = already_signaled && live.stop_handle().covers_active_operation();
+            if live.has_active_job() {
+                live.abort_job_with_signal(already_signaled);
+            } else if !already_signaled {
+                live.stop_motion();
+            }
+        } else {
+            let lc = self.sim.telemetry().lifecycle;
+            if matches!(
+                lc,
+                ExecutionLifecycle::Running
+                    | ExecutionLifecycle::PauseRequested
+                    | ExecutionLifecycle::PauseConfirmed
+                    | ExecutionLifecycle::ManualIntervention
+                    | ExecutionLifecycle::ResumePreparation
+            ) {
+                let _ = self.sim.abort_job();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_remote_password_excluded_from_actual_ipc_snapshot() {
+        let directory =
+            std::env::temp_dir().join(format!("fabsbp-secret-test-{}", std::process::id()));
+        let mut daemon = MachineDaemon::new_offline();
+        daemon.set_remote_tls_dir(directory.clone());
+        let (_, password) = daemon
+            .remote
+            .start_session_in_memory_for_test(60, "fr", "mm")
+            .unwrap();
+        let response = daemon
+            .handle_request(&DaemonRequestEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                request_id: 1,
+                payload: DaemonRequest::GetSnapshot,
+            })
+            .unwrap();
+        assert!(matches!(&response, DaemonResponse::Snapshot(s) if s.remote_control.active));
+        assert!(!serde_json::to_string(&response)
+            .unwrap()
+            .contains(&password));
+        drop(daemon);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn offline_daemon_caps_authority_and_roundtrips_ipc_snapshot() {

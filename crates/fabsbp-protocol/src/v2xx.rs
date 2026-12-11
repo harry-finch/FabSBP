@@ -145,6 +145,21 @@ pub struct V2xxStatus50 {
     pub total_steps_mod65536: u16,
     /// Exact mirror of digital outputs `OUT1..OUT8` in byte `49`.
     pub outputs_low: u8,
+    /// Exact 50-byte raw wire frame in uppercase hex when decoded from USB (`None` in pure simulation, `R-028`).
+    #[serde(default)]
+    pub raw_hex: Option<String>,
+}
+
+fn encode_hex_50(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    out
 }
 
 impl V2xxStatus50 {
@@ -173,6 +188,7 @@ impl V2xxStatus50 {
             axis_steps: [x, y, z],
             total_steps_mod65536: total,
             outputs_low: bytes[49],
+            raw_hex: Some(encode_hex_50(bytes)),
         })
     }
 

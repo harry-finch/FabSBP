@@ -10,6 +10,8 @@
   import Alerts from './components/Alerts.svelte';
   import Dialog from './components/Dialog.svelte';
   import MotionConfirmation from './components/MotionConfirmation.svelte';
+  import CommandPalette from './components/CommandPalette.svelte';
+  import RemoteControlModal from './components/RemoteControlModal.svelte';
   import SafetyCluster from './components/SafetyCluster.svelte';
   import CoordinatesReadout from './components/CoordinatesReadout.svelte';
   import TrustStrip from './components/TrustStrip.svelte';
@@ -21,7 +23,8 @@
   import { onMount } from 'svelte';
   import { BookOpen, FlaskConical, FolderOpen, RotateCcw, ShieldAlert, ZapOff } from '@lucide/svelte';
   import { ui } from './lib/ui.svelte';
-  import { t } from './lib/i18n.svelte';
+  import { theme } from './lib/theme.svelte';
+  import { i18n, t } from './lib/i18n.svelte';
   import { tip } from './lib/tip';
   import { mock, type ScenarioId } from './lib/mockMachine.svelte';
   import { panelPrefs } from './lib/panelPrefs.svelte';
@@ -31,6 +34,70 @@
   const diagramKinds: DiagramKind[] = ['axes', 'xy_origin', 'z_reference', 'z_plate'];
 
   let openDiagram = $state<DiagramKind | null>(null);
+  let paletteOpen = $state(false);
+  let remoteModalOpen = $state(false);
+
+  function openCommandPalette() {
+    // Une confirmation opérateur ou une fenêtre modale `<dialog>` déjà ouverte garde la priorité (`R-028`).
+    if (mock.confirmation || remoteModalOpen || openDiagram !== null || ui.help) return;
+    paletteOpen = true;
+  }
+
+  const remoteSessionId = $derived(mock.remoteSession.active ? mock.remoteSession.started_at_epoch_ms : null);
+  let preferenceSync = Promise.resolve();
+  $effect(() => {
+    const sessionId = remoteSessionId;
+    const locale = i18n.locale;
+    const units = ui.units;
+    if (sessionId === null) return;
+    preferenceSync = preferenceSync.then(async () => {
+      if (remoteSessionId !== sessionId || i18n.locale !== locale || ui.units !== units) return;
+      if (mock.remoteSession.locale === locale && mock.remoteSession.display_units === units) return;
+      if (daemon.isTauri) await daemon.updateRemotePreferences(locale, units);
+      else mock.remoteSession = { ...mock.remoteSession, locale, display_units: units };
+    }).catch((err) => ui.toast(String(err)));
+  });
+
+  const palettePauseStatus = $derived<'none' | 'requested' | 'confirmed'>(
+    mock.pauseStatus === 'requested'
+      ? 'requested'
+      : mock.situation === 'paused' || mock.pauseStatus === 'confirmed'
+        ? 'confirmed'
+        : 'none',
+  );
+
+  const paletteAlarms = $derived.by(() => {
+    const out: { id?: string; code?: string | null; title: string; reason: string; severity?: string }[] = [];
+    if (mock.hasActiveAlarm) {
+      out.push({
+        id: 'alarm',
+        code: 'FAULT',
+        title: i18n.locale === 'fr' ? 'Alarme machine active' : 'Active machine alarm',
+        reason: mock.activeAlarmMessage ?? t('panels.alarmMsg'),
+        severity: 'alarm',
+      });
+    }
+    if (mock.liveOutputsDisarmState === 'unconfirmed_unknown') {
+      out.push({
+        id: 'outputs_unconfirmed',
+        code: 'OUTPUTS_UNCONFIRMED',
+        title: t('trust.spindleUnconfirmed'),
+        reason: t('trust.spindleLiveUnconfirmedTip'),
+        severity: 'alarm',
+      });
+    }
+    for (const issue of mock.blockingIssues) {
+      if (issue.id === 'alarm') continue;
+      out.push({
+        id: issue.id,
+        code: `BLOCK_${issue.id.toUpperCase()}`,
+        title: issue.shortLabel,
+        reason: issue.fullExplanation,
+        severity: 'blocked',
+      });
+    }
+    return out;
+  });
 
   onMount(() => daemon.startPolling((snap, prev) => mock.syncFromDaemon(snap, prev)));
 
@@ -120,9 +187,26 @@
   });
 
   function onKeydown(e: KeyboardEvent) {
+    // Raccourci global ⌘K (macOS) / Ctrl+K (autres plateformes) (`R-028`).
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      if (mock.confirmation || remoteModalOpen || openDiagram !== null || ui.help) {
+        return;
+      }
+      e.preventDefault();
+      if (paletteOpen) {
+        paletteOpen = false;
+      } else {
+        openCommandPalette();
+      }
+      return;
+    }
+
     const el = e.target as HTMLElement | null;
     if (
-      mock.confirmation || ui.help ||
+      mock.confirmation ||
+      paletteOpen ||
+      remoteModalOpen ||
+      ui.help ||
       openDiagram !== null ||
       (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable))
     ) {
@@ -152,7 +236,13 @@
 />
 
 <div class="app">
-  <AppBar />
+  <AppBar
+    onOpenPalette={openCommandPalette}
+    onOpenRemote={() => {
+      mock.stopJogOnBlur();
+      remoteModalOpen = true;
+    }}
+  />
 
   <!-- Barre d'outils d'atelier (scénarios masqués en mode machine réelle) -->
   <div class="sim-bar">
@@ -305,7 +395,7 @@
         expertMode={mock.expertMode}
         pinnable={true}
       >
-        <JogPad />
+        <JogPad keyboardBlocked={paletteOpen || remoteModalOpen} />
       </Section>
     </aside>
 
@@ -470,6 +560,87 @@
   <MotionConfirmation prompt={mock.confirmation} />
 {/if}
 
+<CommandPalette
+  open={paletteOpen && !mock.confirmation}
+  expertMode={mock.expertMode}
+  situation={mock.situation}
+  cockpitPhase={mock.cockpitPhase}
+  units={ui.units}
+  theme={theme.applied}
+  liveMode={mock.liveMode}
+  controllerConnection={mock.controllerConnection}
+  daemonLink={daemon.linkState}
+  authority={mock.liveMode
+    ? mock.liveSpindleUnlocked
+      ? 'LEVEL 7'
+      : mock.liveDryRunUnlocked
+        ? 'LEVEL 6'
+        : 'LEVEL 5'
+    : 'LEVEL 0'}
+  v2xxUsbPresent={daemon.isTauri ? daemon.v2xxOnline : null}
+  spindleUsbPresent={daemon.isTauri ? daemon.spindleOnline : null}
+  coordinates={{
+    units: ui.units,
+    provenance: mock.positionProvenance,
+    work: { x: mock.workX, y: mock.workY, z: mock.workZ },
+    machine: { x: mock.machineX, y: mock.machineY, z: mock.machineZ },
+  }}
+  activeAlarms={paletteAlarms}
+  canPause={mock.canPause}
+  pauseStatus={palettePauseStatus}
+  v2xxDiagnostics={mock.v2xxDiagnostics}
+  onclose={() => (paletteOpen = false)}
+  onstopjog={() => mock.stopJogOnBlur()}
+  onrevealpanel={(_sectionId, target) => {
+    if (target === 'load_file' && !mock.loadedJob) {
+      // Reveal program / workspace load zone when no file is loaded yet.
+      panelPrefs.guideExpanded = true;
+    }
+  }}
+  onopenremotemodal={() => {
+    remoteModalOpen = true;
+  }}
+  ontoggleunits={(next) => (ui.units = next)}
+  ontoggletheme={(next) => theme.set(next)}
+  ontogglelocale={(next) => i18n.set(next)}
+  ontogglemode={(next) => mock.setExpertMode(next)}
+  onrequestpause={() => mock.requestPause()}
+/>
+
+{#if remoteModalOpen}
+  <RemoteControlModal
+    status={mock.remoteSession}
+    displayUnits={ui.units}
+    oneTimePassword={mock.remoteOneTimePassword}
+    onclose={() => (remoteModalOpen = false)}
+    onstartsession={async (ttlSecs, locale, _units, address) => {
+      await mock.startRemoteSession(ttlSecs, locale === 'en' ? 'en' : 'fr', address);
+      if (mock.remoteError) throw new Error(mock.remoteError);
+      return {
+        status: mock.remoteSession,
+        oneTimePassword: mock.remoteOneTimePassword ?? '',
+      };
+    }}
+    onstopsession={async () => {
+      await mock.stopRemoteSession(i18n.locale);
+      if (mock.remoteError) throw new Error(mock.remoteError);
+    }}
+    onrevokeclient={async () => {
+      await mock.revokeRemoteClient(i18n.locale);
+      if (mock.remoteError) throw new Error(mock.remoteError);
+    }}
+    onexportca={async () => {
+      if (daemon.isTauri) {
+        return await daemon.exportRemoteCaCert();
+      }
+      return {
+        pem: '-----BEGIN CERTIFICATE-----\nMOCK-FABSBP-WORKSHOP-CA\n-----END CERTIFICATE-----\n',
+        fingerprintSha256: mock.remoteSession.tls_ca_fingerprint_sha256 ?? 'A1:B2:C3:D4',
+      };
+    }}
+  />
+{/if}
+
 {#if openDiagram !== null}
   <Dialog title={t('diagrams.title')} onclose={() => (openDiagram = null)}>
     <div class="diag-tabs" role="tablist" aria-label={t('diagrams.title')}>
@@ -497,6 +668,7 @@
   <Dialog title={t('help.title')} onclose={() => (ui.help = false)}>
     <h3>{t('help.shortcuts')}</h3>
     <dl class="keys">
+      <dt><kbd>⌘K</kbd></dt><dd>{t('help.keys.palette')}</dd>
       <dt><kbd>?</kbd></dt><dd>{t('help.keys.help')}</dd>
       <dt><kbd>Espace</kbd></dt><dd>{t('help.keys.pause')}</dd>
       <dt><kbd>D</kbd></dt><dd>{t('help.keys.diagrams')}</dd>

@@ -11,7 +11,9 @@
     Moon,
     Plug,
     PlugZap,
+    Search,
     SlidersHorizontal,
+    Smartphone,
     Sun,
     Unplug,
   } from '@lucide/svelte';
@@ -23,6 +25,14 @@
   import { APP_NAME } from '../lib/app';
   import { daemon } from '../lib/daemonClient.svelte';
   import { mock, WORKSHOP_JOBS } from '../lib/mockMachine.svelte';
+
+  let {
+    onOpenPalette,
+    onOpenRemote,
+  }: {
+    onOpenPalette?: () => void;
+    onOpenRemote?: () => void;
+  } = $props();
 </script>
 
 <header class="bar">
@@ -105,6 +115,34 @@
   {/if}
 
   <div class="right">
+    <button
+      class="file-chip cmd-chip"
+      type="button"
+      aria-label={t('palette.buttonLabel')}
+      use:tip={t('palette.buttonLabel')}
+      onclick={() => onOpenPalette?.()}
+    >
+      <Search size={13} />
+      <kbd class="cmd-kbd">⌘K</kbd>
+    </button>
+
+    <button
+      class="file-chip remote-chip"
+      class:remote-on={mock.remoteSession.active}
+      class:remote-mobile={mock.remoteSession.active_controller === 'mobile'}
+      type="button"
+      aria-label={t('remote.buttonLabel')}
+      use:tip={t('remote.buttonLabel')}
+      onclick={() => onOpenRemote?.()}
+    >
+      <Smartphone size={13} />
+      {#if mock.remoteSession.active}
+        <span class="fname">
+          {mock.remoteSession.connected_client ? t('remote.activeBadge') : 'Wi-Fi'}
+        </span>
+      {/if}
+    </button>
+
     {#if daemon.isTauri}
       <Popover label="Connexion ShopBot V2xx (LEVEL 5 / 6)" width={320}>
         {#snippet trigger({ open, toggle })}
@@ -550,5 +588,24 @@
   .live-desc code {
     font-family: var(--font-mono);
     font-size: 11px;
+  }
+
+  .cmd-kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    background: none;
+    border: 0;
+    padding: 0;
+  }
+
+  .remote-chip.remote-on {
+    border-color: var(--info);
+    color: var(--info);
+  }
+
+  .remote-chip.remote-mobile {
+    border-color: var(--ok);
+    color: var(--ok);
   }
 </style>

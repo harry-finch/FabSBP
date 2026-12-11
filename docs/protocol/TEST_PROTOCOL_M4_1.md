@@ -105,3 +105,19 @@ Copier-coller simplement dans la discussion :
 1. La sortie terminal de `probe list` et `probe read-only` (le bilan + les lignes où `<<< BASCULEMENT ENTRÉE` est apparu).
 2. La confirmation : **« aucun mouvement / aucun clic relais / retour nominal SB3 OK »**.
 3. Si `IN5` a été testé, la valeur hexadécimale observée sur `IN_lo` / `IN_hi` lors de l’appui.
+
+## 6. Relevé atelier du 7 décembre 2026 — fin de course mécanique Z sur IN5
+
+L’opérateur identifie le microcontact comme un **KW11-SZ**, marqué **5 A / 250 V AC**, raccordé à l’entrée **IN5** par les bornes **COM–NC**. Le contact est normalement fermé au repos et s’ouvre à l’appui.
+
+La trace fournie par l’opérateur débute à 10 h 26 UTC (sonde M4.1, V2xx, firmware `222`). Il confirme que le contact était relâché au départ et qu’il a effectué trois appuis et relâchements manuels sans solliciter d’autre entrée.
+
+| Cycle | Première lecture après appui | Première lecture après relâchement |
+| --- | --- | --- |
+| 1 | #09 à +2 049 ms | #17 à +4 086 ms |
+| 2 | #29 à +7 155 ms | #42 à +10 473 ms |
+| 3 | #59 à +14 811 ms | #75 à +18 884 ms |
+
+**`CONFIRMED` sur cette machine, en lecture ST50.** À chaque appui, `IN_lo` passe de `0x1E` à `0x1F`, puis revient à `0x1E` au relâchement. La différence porte exclusivement sur le bit 0 de `ST50[1]` (masque `0x01`) : relâché = 0, appuyé = 1. Sur les 80 lectures, `IN_hi = 0x0F`, les compteurs XYZ valent zéro et le miroir des sorties reste à `0x00`. La platine de palpage Z conserve son entrée distincte `IN1` (masque `0x10`).
+
+**`UNKNOWN` à l’issue de ce relevé.** L’état lu par le contrôleur en cas de fil coupé et la position exacte de déclenchement dans la course Z restent à vérifier. Avec environ 255 ms entre lectures et un axe immobile, le test laisse ouverts le rebond, le délai et la distance d’arrêt en mouvement, la répétabilité d’une origine machine et le comportement du bit dans les acquittements de mouvement `ACK6`.

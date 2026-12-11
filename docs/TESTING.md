@@ -34,6 +34,14 @@ FabSBP ne passe jamais directement d’un test logiciel à l’usinage. Chaque n
 - `cargo test -p fabsbp-daemon --test m15_daemon_outputs` vérifie que le démon conserve l’alerte après la fermeture de session. Une tentative de reconnexion avec une sortie active la laisse en place. Une nouvelle session avec une lecture à zéro permet de la lever.
 - `npm test` dans `ui/` vérifie les messages visibles avec une passerelle Tauri simulée. La déconnexion affiche l’alerte du démon et un refus de mise en marche ou d’arrêt de l’aspiration affiche son motif. Le message de succès en mode réel porte sur l’état de la sortie du contrôleur.
 
+### Palette clavier et télécommande mobile (R-028 et R-031)
+
+- `cargo test --locked --offline -p fabsbp-daemon --test r031_remote_web -- --skip loopback_` exerce les routes HTTP en mémoire, avec le simulateur et un faux pilote. Les cas couvrent le premier Stop, les requêtes retardées après reprise de main, le palpage interrompu, la révocation et la fermeture pendant un programme observé.
+- `cargo test --locked --offline -p fabsbp-daemon --lib remote_web::tests` vérifie la négociation TLS en mémoire avec la racine d’atelier et l’exclusion d’un nouveau jog pendant le traitement d’un Stop, même si la session a déjà été fermée. `cargo test --locked --offline -p fabsbp-daemon --test r028_diagnostics_snapshot` contrôle les valeurs de diagnostic sur faux transport.
+- `cargo test --locked --offline -p fabsbp-daemon --test r031_remote_web loopback_` teste l’authentification HTTPS, la lecture de l’état et la fermeture du port sur la boucle locale. Ces deux tests échouent explicitement si le système interdit l’ouverture du socket.
+- `npm test` dans `ui/` exerce notamment le premier maintien sur téléphone, les réponses arrivant dans le désordre, la perte de fraîcheur et l’annulation du palpage par son identifiant de requête. Le script servi au téléphone s’exécute avec une horloge, un DOM et un transport HTTP simulés.
+- Les essais opérateur en simulateur couvrent le focus de la palette après Tab, Pause et Stop pendant l’ouverture de la fenêtre Wi-Fi, ainsi que l’appui maintenu, le relâchement et le verrouillage d’écran sur téléphone. [A-036](../roadmap/actions/A-036-essayer-la-palette-clavier-k-et-l-export.md) · [A-037](../roadmap/actions/A-037-essayer-le-jog-mobile-par-pas-maintien-et-la.md) · [A-038](../roadmap/actions/A-038-tester-le-palpage-z-mobile-et-pause-stop-sur-un.md)
+
 ## 2. Classification obligatoire des preuves
 
 Toute affirmation technique sur le matériel ShopBot, le protocole V2xx, la télémétrie ou la reprise doit indiquer sa source et son niveau de confiance :

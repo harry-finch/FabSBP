@@ -26,18 +26,18 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
    Mémoriser le décalage d’origine travail en coordonnées machine absolues (par fichier .sbp ou repère nommé) afin de le restaurer explicitement après un référencement machine, avec prise en charge future d’un fin de course Z.
 8. **[R-019 M15 — Intégration de la broche et des sorties](roadmap/items/R-019-m15-integration-de-la-broche-et-des-sorties.md)** · À tester · jalon M15
    Activer sous supervision le pilotage natif de l’électrobroche HSD (OUT1/OUT4 sur COM6 + vitesse RPM Modbus RTU sur COM7) et la commande d’aspiration si câblée.
-9. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
-   Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
-10. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
-   Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
-11. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
-   Réutiliser l’éprouvette M16, puis comparer en M17 les cotes, les marques et la durée sur au moins trois pièces par logiciel dans les mêmes conditions.
-12. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
-   Évaluer hors ligne l’effet d’un défaut de planéité sur une gravure de surface, puis décider sur mesures si une compensation Z mérite une qualification atelier.
-13. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · Idée · jalon M9
+9. **[R-028 Palette de commandes clavier (⌘K) et outils de debug](roadmap/items/R-028-palette-de-commandes-clavier-k-et-outils-de.md)** · À tester · jalon M9
    Ajouter une palette clavier (⌘K) pour la navigation rapide, le diagnostic temps réel (ST50, COM7, tampon, export) et l’accès sécurisé aux panneaux machine sans exécution physique aveugle.
-14. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · Idée · jalon M9
+10. **[R-031 Télécommande web mobile (téléphone / tablette) protégée par mot de passe de session](roadmap/items/R-031-telecommande-web-mobile-telephone-tablette.md)** · À tester · jalon M9
    Exposer sur demande une interface web locale (API + page mobile dans le démon) protégée par mot de passe temporaire de session pour déplacer la fraise, lancer un palpage Z et mettre en pause ou arrêter un usinage depuis un téléphone ou une tablette sur le Wi-Fi atelier.
+11. **[R-020 M16 — Premier usinage sur matériau sacrifiable](roadmap/items/R-020-m16-premier-usinage-sur-materiau-sacrifiable.md)** · Spécifiée · jalon M16
+   Réaliser depuis macOS la première coupe supervisée dans du MDF ou contreplaqué de chute (carré 40 × 40 mm + cercle/poche 2–3 mm) avec contrôle dimensionnel et pause/reprise maîtrisée.
+12. **[R-021 M17 — Campagne de validation pour l’atelier](roadmap/items/R-021-m17-campagne-de-validation-pour-l-atelier.md)** · Spécifiée · jalon M17
+   Exécuter la campagne représentative de qualification sur le Mac d’atelier (vrais .sbp VCarve, tâches longues, multi-outils, reprises, sauvegardes) et documenter les risques résiduels.
+13. **[R-036 Comparer la qualité des pièces FabSBP et SB3](roadmap/items/R-036-comparer-la-qualite-des-pieces-fabsbp-et-sb3.md)** · Spécifiée · jalon M17
+   Réutiliser l’éprouvette M16, puis comparer en M17 les cotes, les marques et la durée sur au moins trois pièces par logiciel dans les mêmes conditions.
+14. **[R-037 Étudier la carte de hauteur pour la gravure en V](roadmap/items/R-037-etudier-la-carte-de-hauteur-pour-la-gravure-en-v.md)** · Spécifiée
+   Évaluer hors ligne l’effet d’un défaut de planéité sur une gravure de surface, puis décider sur mesures si une compensation Z mérite une qualification atelier.
 
 ## Actions à faire
 
@@ -49,6 +49,9 @@ Pour évaluer la qualité d’usinage, [R-032](roadmap/items/R-032-cercles-opens
 - [ ] [A-033](roadmap/actions/A-033-executer-la-campagne-m14-de-reprise-en-air.md) Exécuter la campagne M14 de reprise en l’air (5 scénarios) sur la ShopBot (tester, R-018)
 - [ ] [A-034](roadmap/actions/A-034-tester-les-origines-de-travail-memorisees-r-029.md) Essayer la mémorisation et la restauration des repères XY (R-029) (tester, R-029)
 - [ ] [A-035](roadmap/actions/A-035-executer-la-qualification-m15-broche-hsd.md) Exécuter la qualification M15 broche HSD & sorties (LEVEL 7, après validation M14) (tester, R-019)
+- [ ] [A-036](roadmap/actions/A-036-essayer-la-palette-clavier-k-et-l-export.md) Essayer la palette clavier (⌘K) et l’export diagnostic en simulation (R-028) (tester, R-028)
+- [ ] [A-037](roadmap/actions/A-037-essayer-le-jog-mobile-par-pas-maintien-et-la.md) Essayer le jog mobile par pas/maintien et la reprise de main au poste (R-031) (tester, R-031)
+- [ ] [A-038](roadmap/actions/A-038-tester-le-palpage-z-mobile-et-pause-stop-sur-un.md) Tester le palpage Z mobile et Pause/Stop sur un programme simulé (R-031) (tester, R-031)
 
 ## Livré
 

@@ -47,26 +47,34 @@ const GUIDED_PHASE_DEFAULTS: Record<CockpitPhase, Record<string, boolean>> = {
   },
 };
 
+const memFallback = new Map<string, string>();
+
 function readBool(key: string): boolean | null {
   try {
     const v = localStorage.getItem(key);
     if (v === '1') return true;
     if (v === '0') return false;
-    return null;
   } catch {
-    return null;
+    /* stockage indisponible : repli mémoire */
   }
+  const m = memFallback.get(key);
+  if (m === '1') return true;
+  if (m === '0') return false;
+  return null;
 }
 
 function writeBool(key: string, value: boolean) {
+  const encoded = value ? '1' : '0';
+  memFallback.set(key, encoded);
   try {
-    localStorage.setItem(key, value ? '1' : '0');
+    localStorage.setItem(key, encoded);
   } catch {
     /* stockage indisponible */
   }
 }
 
 function removeKey(key: string) {
+  memFallback.delete(key);
   try {
     localStorage.removeItem(key);
   } catch {

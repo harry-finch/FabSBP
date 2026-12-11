@@ -90,7 +90,12 @@
   {/if}
 
   <!-- 1. Référencement machine XY + Origines manuelles X0 / Y0 -->
-  <div class="focus-group" class:highlighted={panelPrefs.highlightTarget === 'homing_xy'} bind:this={homeEl}>
+  <div
+    class="focus-group"
+    data-reveal-target="homing_xy"
+    class:highlighted={panelPrefs.highlightTarget === 'homing_xy'}
+    bind:this={homeEl}
+  >
     <button
       class="btn full"
       type="button"
@@ -104,7 +109,12 @@
     </button>
   </div>
 
-  <div class="focus-group xy-btns" class:highlighted={panelPrefs.highlightTarget === 'xy_origin'} bind:this={xyEl}>
+  <div
+    class="focus-group xy-btns"
+    data-reveal-target="xy_origin"
+    class:highlighted={panelPrefs.highlightTarget === 'xy_origin'}
+    bind:this={xyEl}
+  >
     <button class="btn" type="button" {disabled} onclick={() => mock.setManualZero('x')} use:tip={t('zero.x0Tip')}>
       <Crosshair size={13} />{t('zero.setX0')}
     </button>
@@ -229,6 +239,7 @@
   <!-- 2. Référence Z0 : choix surface Brut / Plateau + Z0 manuel / Palper Z -->
   <div
     class="focus-group z-group"
+    data-reveal-target="z_reference"
     class:highlighted={panelPrefs.highlightTarget === 'z_reference'}
     class:z-warn={mock.zSurfaceMismatch || !mock.zRefTrusted}
     bind:this={zEl}

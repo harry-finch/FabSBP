@@ -470,10 +470,19 @@ const en: Shape<typeof fr> = {
     title: 'Help — M7B Mockup',
     shortcuts: 'Safety shortcuts (disabled inside text inputs)',
     keys: {
+      palette: 'Command palette and diagnostics (⌘K / Ctrl+K)',
       help: 'Open this help',
       pause: 'Controlled pause (never Start)',
       diagrams: 'Open XY / Z technical diagrams',
     },
+  },
+  palette: {
+    buttonLabel: 'Command palette (⌘K)',
+    title: 'Command palette & diagnostics',
+  },
+  remote: {
+    buttonLabel: 'Wi-Fi mobile remote',
+    activeBadge: 'Mobile active',
   },
 };
 

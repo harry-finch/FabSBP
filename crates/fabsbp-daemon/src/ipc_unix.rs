@@ -204,10 +204,15 @@ pub fn serve_unix_socket<T: ControllerTransport + Send + 'static>(
 
     tracing::info!(path = %socket_path.display(), "fabsbp-daemon IPC Unix prêt (mode 0600, v{IPC_PROTOCOL_VERSION})");
 
-    let stop_registry = daemon
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .live_stop_registry();
+    let stop_registry = {
+        let mut guard = daemon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weak: std::sync::Weak<Mutex<dyn crate::remote_web::RemoteDaemonTarget>> =
+            Arc::downgrade(daemon) as _;
+        guard.bind_remote_self(weak);
+        guard.live_stop_registry()
+    };
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     while !stop_flag.load(Ordering::Relaxed) {

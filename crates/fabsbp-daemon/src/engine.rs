@@ -386,6 +386,13 @@ impl SimulationEngine {
         self.machine_state.z_reference_trust = TrustLevel::Trusted;
     }
 
+    /// Explicitly invalidates Z reference trust while preserving XY work origin (`R-031`).
+    pub fn invalidate_z_reference(&mut self, reason: &str) {
+        self.machine_state.z_reference_trust = TrustLevel::Invalidated {
+            reason: reason.to_owned(),
+        };
+    }
+
     /// Marks tool and fixture checks explicitly confirmed by the operator.
     pub fn confirm_tool_and_fixture(&mut self) {
         self.machine_state.tool_confirmed = true;

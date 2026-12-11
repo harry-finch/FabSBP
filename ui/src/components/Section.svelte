@@ -45,7 +45,7 @@
   }
 </script>
 
-<section class="section" class:open class:pinned>
+<section class="section" data-section-id={id} class:open class:pinned>
   <header>
     <button class="toggle" type="button" aria-expanded={open} onclick={toggle}>
       <ChevronRight size={14} class="chev" />

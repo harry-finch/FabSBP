@@ -1167,44 +1167,55 @@ impl LiveManualBridge {
                 Ok(())
             }
             ZEstablishmentMethod::MotorizedZPlate => {
-                let Some(ref z_plate) = profile.workshop.z_plate else {
-                    return Err(DaemonError::Ipc(
-                        "palpage Z refusé : aucune platine Z configurée dans le profil machine"
-                            .to_owned(),
-                    ));
-                };
-                if !z_plate.enabled {
-                    return Err(DaemonError::Ipc(
-                        "palpage Z refusé : platine Z désactivée dans le profil machine".to_owned(),
-                    ));
-                }
-                let approach_mm_s = (z_plate.approach_feed_mm_min.value() / 60.0).clamp(3.5, 8.0);
-                let cfg = ProbeZConfig {
-                    plate_thickness_mm: z_plate.thickness_mm.value(),
-                    fast_speed_mm_s: approach_mm_s,
-                    slow_speed_mm_s: 3.5,
-                    max_travel_mm: profile
-                        .capabilities
-                        .envelope_mm
-                        .z_travel_mm
-                        .value()
-                        .min(130.0),
-                    ..ProbeZConfig::default()
-                };
-                // Admit the worker operation FIRST; only if accepted do we bind `(op_id, surface)`
-                // and invalidate prior Z trust so a rejected start never misattributes an old probe!
-                let op_id = self
-                    .session
-                    .start_probe_z(cfg)
-                    .map_err(|e| DaemonError::Ipc(e.to_string()))?;
-                self.work_origin_machine_mm.z = 0.0;
-                self.machine_state.z_reference_trust = TrustLevel::Invalidated {
-                    reason: "palpage Z en cours (attente confirmation fin de cycle)".to_owned(),
-                };
-                self.pending_z_probe = Some((op_id, surface));
-                Ok(())
+                self.start_z_probe(surface, profile).map(|_| ())
             }
         }
+    }
+
+    pub(crate) fn operation_id(&self) -> Option<u64> {
+        self.session.active_operation_id()
+    }
+
+    pub(crate) fn start_z_probe(
+        &mut self,
+        surface: ZReferenceSurface,
+        profile: &MachineProfile,
+    ) -> Result<u64, DaemonError> {
+        let Some(ref z_plate) = profile.workshop.z_plate else {
+            return Err(DaemonError::Ipc(
+                "palpage Z refusé : aucune platine Z configurée dans le profil machine".to_owned(),
+            ));
+        };
+        if !z_plate.enabled {
+            return Err(DaemonError::Ipc(
+                "palpage Z refusé : platine Z désactivée dans le profil machine".to_owned(),
+            ));
+        }
+        let approach_mm_s = (z_plate.approach_feed_mm_min.value() / 60.0).clamp(3.5, 8.0);
+        let cfg = ProbeZConfig {
+            plate_thickness_mm: z_plate.thickness_mm.value(),
+            fast_speed_mm_s: approach_mm_s,
+            slow_speed_mm_s: 3.5,
+            max_travel_mm: profile
+                .capabilities
+                .envelope_mm
+                .z_travel_mm
+                .value()
+                .min(130.0),
+            ..ProbeZConfig::default()
+        };
+        // Admit the worker operation FIRST; only if accepted do we bind `(op_id, surface)`
+        // and invalidate prior Z trust so a rejected start never misattributes an old probe!
+        let op_id = self
+            .session
+            .start_probe_z(cfg)
+            .map_err(|e| DaemonError::Ipc(e.to_string()))?;
+        self.work_origin_machine_mm.z = 0.0;
+        self.machine_state.z_reference_trust = TrustLevel::Invalidated {
+            reason: "palpage Z en cours (attente confirmation fin de cycle)".to_owned(),
+        };
+        self.pending_z_probe = Some((op_id, surface));
+        Ok(op_id)
     }
 
     /// Confirms tool & fixture readiness on live `MachineState`.
@@ -1363,6 +1374,20 @@ impl LiveManualBridge {
     #[must_use]
     pub const fn current_work_origin_xy(&self) -> (f64, f64) {
         (self.work_origin_machine_mm.x, self.work_origin_machine_mm.y)
+    }
+
+    /// Returns `(machine_position_mm, work_position_mm)` from the live V2xx controller and active live work origin (`R-031`).
+    #[must_use]
+    pub fn current_poses_mm(&self) -> (Point3Mm, Point3Mm) {
+        let tel = self.session.telemetry();
+        let origin = self.effective_work_origin(&tel);
+        let machine = tel.position_mm;
+        let work = Point3Mm {
+            x: machine.x - origin.x,
+            y: machine.y - origin.y,
+            z: machine.z - origin.z,
+        };
+        (machine, work)
     }
 
     /// Returns the live reconciled physical `MachineState` snapshot used for recovery planning (`M14`).
@@ -1660,6 +1685,34 @@ impl LiveManualBridge {
         snap.live_plate_reminder = tel.z_probe_plate_reminder;
         snap.live_homing_repeatability_mm = tel.homing_xy_repeatability_mm;
         snap.live_z_probe_repeatability_mm = tel.z_probe_repeatability_mm;
+        snap.v2xx_diagnostics = crate::V2xxDiagnosticSnapshotDto {
+            source_mode: "live_usb".to_owned(),
+            st50_raw_hex: tel.last_st50_raw_hex.clone(),
+            st50_observed_epoch_ms: tel.last_st50_observed_epoch_ms,
+            st50_firmware_version: tel.last_st50_raw_hex.as_ref().map(|_| tel.firmware_version),
+            st50_inputs_low: tel.last_st50_raw_hex.as_ref().map(|_| tel.inputs_low),
+            st50_inputs_high: tel.last_st50_raw_hex.as_ref().map(|_| tel.inputs_high),
+            st50_outputs_low: tel.last_st50_raw_hex.as_ref().map(|_| tel.outputs_low),
+            st50_axis_steps: tel
+                .last_st50_raw_hex
+                .as_ref()
+                .map(|_| tel.last_st50_axis_steps),
+            st50_stream_summary: tel.last_st50_stream_summary,
+            st50_analog_raw: tel.last_st50_analog_raw,
+            st50_total_steps_mod65536: tel.last_st50_total_steps_mod65536,
+            com7_rpm_setpoint: tel.spindle_rpm_confirmed,
+            com7_source: tel
+                .spindle_rpm_confirmed
+                .map(|_| "com7_modbus_0x0023".to_owned()),
+            com7_observed_epoch_ms: tel.spindle_rpm_observed_epoch_ms,
+            buffer_capacity_slots: 8,
+            buffer_free_slots: tel.last_buffer_free_slots,
+            buffer_occupied_slots: tel.last_buffer_free_slots.map(|f| 8_u8.saturating_sub(f)),
+            buffer_source: tel.last_buffer_source.clone(),
+            buffer_observed_epoch_ms: tel.last_buffer_observed_epoch_ms,
+            blocks_buffered_total: tel.blocks_buffered_total,
+            blocks_confirmed_total: tel.blocks_confirmed_total,
+        };
         snap.authority = self.authority();
         LiveManualV2xxTransport
             .transport_name()

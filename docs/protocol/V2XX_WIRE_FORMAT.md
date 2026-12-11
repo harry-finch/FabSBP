@@ -158,6 +158,8 @@ Le flux concaténé (en retirant le dernier octet de checksum de chaque bloc) es
 
 ## 8. Questions résiduelles pour `M3.2` et `M4.1`
 
+**Complément du 7 décembre 2026 au point 1.** Sur la ShopBot de l’atelier, `IN5` correspond au bit 0 de `ST50[1]` (`0x01`). Le contact mécanique Z installé donne 0 au repos et 1 à l’appui (`CONFIRMED`, trois cycles manuels). Pour cette entrée, la correspondance dans `ACK6` reste à vérifier. [Relevé et limites de l’essai](TEST_PROTOCOL_M4_1.md#6-relevé-atelier-du-7-décembre-2026--fin-de-course-mécanique-z-sur-in5)
+
 1. Cartographie bit-à-borne des entrées secondaires **`IN5`–`IN12`** (notamment le fil rouge câblé sur `IN5`) — `IN1`–`IN4` sont `CONFIRMED` (`0x10`, `0x20`, `0x40`, `0x80` dans `ST50[1]`).
 2. Rôle exact des octets `0x90 04`, `0xDC 00 00 00`, `0xFB ff ff 15 f0 00` et `ST50[3..4]`.
 3. Plancher RPM minimal sécuritaire du variateur VFD / broche HSD (à confirmer avant `M15`).

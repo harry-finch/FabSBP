@@ -13,7 +13,9 @@ use crate::workflow::{
     WorkflowSnapshotDto, WorkflowStepStatus, WorkflowTracker,
 };
 use crate::DaemonError;
-use fabsbp_core::{ExecutionLifecycle, Point3Mm, ZEstablishmentMethod, ZReferenceSurface};
+use fabsbp_core::{
+    Axis, ExecutionLifecycle, Point3Mm, TrustLevel, ZEstablishmentMethod, ZReferenceSurface,
+};
 use fabsbp_journal::{
     allocate_unique_journal_path, default_journal_dir, FailureClass, RecoveryPlan,
 };
@@ -26,9 +28,28 @@ use fabsbp_profile::{
     XyOriginStrategy, ZPlateConfig, PROFILE_FORMAT_VERSION,
 };
 use fabsbp_protocol::fake::InjectedFault;
+use fabsbp_protocol::live_manual::{JogLeaseState, CONTINUOUS_JOG_LEASE_TTL};
 use fabsbp_protocol::motion_planner::{ContourConfig, ContourMode};
 use fabsbp_sbp::compile_sbp;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+struct SimContinuousJog {
+    lease_id: u64,
+    axis: Axis,
+    dir: i8,
+    speed_mm_s: f64,
+    last_step_at: Instant,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SimPendingProbe {
+    probe_id: u64,
+    surface: ZReferenceSurface,
+    completes_at: Instant,
+}
 
 /// Active offline simulation session owned by `MachineDaemon` (`LEVEL 0 — OFFLINE ONLY`).
 pub struct SimSession {
@@ -47,6 +68,10 @@ pub struct SimSession {
     pub journals_dir: PathBuf,
     pub journal_path: PathBuf,
     pub dust_active: bool,
+    sim_jog_lease: JogLeaseState,
+    sim_active_jog: Option<SimContinuousJog>,
+    sim_pending_probe: Option<SimPendingProbe>,
+    next_sim_probe_id: u64,
 }
 
 impl SimSession {
@@ -77,6 +102,10 @@ impl SimSession {
             journals_dir,
             journal_path,
             dust_active: false,
+            sim_jog_lease: JogLeaseState::default(),
+            sim_active_jog: None,
+            sim_pending_probe: None,
+            next_sim_probe_id: 0,
         }
     }
 
@@ -658,10 +687,265 @@ impl SimSession {
     }
 
     pub fn manual_jog(&mut self, delta_mm: Point3Mm) -> Result<(), DaemonError> {
+        self.advance_async_motion();
+        if self.sim_active_jog.is_some() || self.sim_pending_probe.is_some() {
+            return Err(DaemonError::Ipc(
+                "mouvement simulé déjà en cours — attendez la fin ou appuyez sur Stop".to_owned(),
+            ));
+        }
         self.engine
             .manual_jog(delta_mm)
             .map(|_| ())
             .map_err(|e| DaemonError::Ipc(e.to_string()))
+    }
+
+    /// Advances any active lease-bound simulated hold jog or in-flight simulated Z-probe (`R-031`).
+    pub fn advance_async_motion(&mut self) {
+        let now = Instant::now();
+        if let Some(mut jog) = self.sim_active_jog {
+            let effective_end = now.min(jog.expires_at);
+            let dt = effective_end
+                .saturating_duration_since(jog.last_step_at)
+                .as_secs_f64();
+            if dt > 0.0 {
+                let dist = jog.speed_mm_s * dt * f64::from(jog.dir);
+                let cur = self.engine.current_machine_pose_mm();
+                let env = &self.engine.profile().capabilities.envelope_mm;
+                let clamped_delta = match jog.axis {
+                    Axis::X => {
+                        let target = (cur.x + dist).clamp(0.0, env.x_max_mm.value());
+                        Point3Mm {
+                            x: target - cur.x,
+                            y: 0.0,
+                            z: 0.0,
+                        }
+                    }
+                    Axis::Y => {
+                        let target = (cur.y + dist).clamp(0.0, env.y_max_mm.value());
+                        Point3Mm {
+                            x: 0.0,
+                            y: target - cur.y,
+                            z: 0.0,
+                        }
+                    }
+                    Axis::Z => {
+                        let z_min = if self.engine.telemetry().machine_state.z_reference_surface
+                            == Some(ZReferenceSurface::Spoilboard)
+                            && self.engine.telemetry().machine_state.z_reference_trust
+                                == TrustLevel::Trusted
+                        {
+                            self.engine.telemetry().work_origin_machine_mm.z
+                        } else {
+                            0.0
+                        };
+                        let target = (cur.z + dist).clamp(z_min, env.z_travel_mm.value());
+                        Point3Mm {
+                            x: 0.0,
+                            y: 0.0,
+                            z: target - cur.z,
+                        }
+                    }
+                };
+                if (clamped_delta.x.abs() > 1e-6
+                    || clamped_delta.y.abs() > 1e-6
+                    || clamped_delta.z.abs() > 1e-6)
+                    && self.engine.manual_jog(clamped_delta).is_err()
+                {
+                    self.sim_jog_lease.revoke(Some(jog.lease_id));
+                    self.sim_active_jog = None;
+                    return;
+                }
+                jog.last_step_at = effective_end;
+            }
+            if !self.sim_jog_lease.is_valid(jog.lease_id, now) || now >= jog.expires_at {
+                self.sim_jog_lease.revoke(Some(jog.lease_id));
+                self.sim_active_jog = None;
+            } else {
+                self.sim_active_jog = Some(jog);
+            }
+        }
+
+        if let Some(probe) = self.sim_pending_probe {
+            if now >= probe.completes_at {
+                self.sim_pending_probe = None;
+                self.engine
+                    .set_z_reference(probe.surface, ZEstablishmentMethod::MotorizedZPlate);
+                let safe_z = self
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.declared_safe_z_mm)
+                    .unwrap_or(25.0)
+                    .min(
+                        self.engine
+                            .profile()
+                            .capabilities
+                            .envelope_mm
+                            .z_travel_mm
+                            .value(),
+                    );
+                let cur = self.engine.current_machine_pose_mm();
+                let _ = self.engine.move_to_machine_pose(Point3Mm {
+                    x: cur.x,
+                    y: cur.y,
+                    z: safe_z,
+                });
+                self.refresh_preflight();
+            }
+        }
+    }
+
+    /// Returns `true` when simulated continuous jog or simulated Z-probe is currently moving (`R-031`).
+    #[must_use]
+    pub fn has_active_async_motion(&self) -> bool {
+        self.sim_active_jog.is_some() || self.sim_pending_probe.is_some()
+    }
+
+    /// Returns the currently active simulated Z-probe ID if still in flight (`R-031`).
+    #[must_use]
+    pub fn active_probe_id(&self) -> Option<u64> {
+        self.sim_pending_probe.map(|p| p.probe_id)
+    }
+
+    /// Starts a simulated hold-to-move continuous jog bound to `CONTINUOUS_JOG_LEASE_TTL` (`450 ms`, `R-031`).
+    pub fn start_continuous_jog(
+        &mut self,
+        axis: Axis,
+        dir: i8,
+        speed_mm_s: Option<f64>,
+    ) -> Result<u64, DaemonError> {
+        self.advance_async_motion();
+        if dir != 1 && dir != -1 {
+            return Err(DaemonError::Ipc(
+                "direction de jog invalide (attendu +1 ou -1)".to_owned(),
+            ));
+        }
+        if self.sim_active_jog.is_some() || self.sim_pending_probe.is_some() {
+            return Err(DaemonError::Ipc(
+                "mouvement simulé déjà en cours — relâchez ou arrêtez avant un nouvel axe"
+                    .to_owned(),
+            ));
+        }
+        let lc = self.engine.telemetry().lifecycle;
+        if matches!(
+            lc,
+            ExecutionLifecycle::Running
+                | ExecutionLifecycle::PauseRequested
+                | ExecutionLifecycle::PauseConfirmed
+                | ExecutionLifecycle::ManualIntervention
+                | ExecutionLifecycle::ResumePreparation
+                | ExecutionLifecycle::Faulted
+        ) {
+            return Err(DaemonError::Ipc(format!(
+                "jog continu refusé dans l'état {lc:?}"
+            )));
+        }
+        let limits = &self.engine.profile().capabilities.motion_limits;
+        let ceiling_mm_s = match axis {
+            Axis::X | Axis::Y => (limits.max_jog_xy.value() / 60.0).clamp(3.5, 60.0),
+            Axis::Z => (limits.max_jog_z.value() / 60.0).clamp(3.5, 30.0),
+        };
+        let default_mm_s = match axis {
+            Axis::X | Axis::Y => 25.0_f64.min(ceiling_mm_s),
+            Axis::Z => 12.0_f64.min(ceiling_mm_s),
+        };
+        let eff_speed = speed_mm_s.unwrap_or(default_mm_s).clamp(3.5, ceiling_mm_s);
+        let now = Instant::now();
+        let lease_id = self.sim_jog_lease.start(now, CONTINUOUS_JOG_LEASE_TTL);
+        self.sim_active_jog = Some(SimContinuousJog {
+            lease_id,
+            axis,
+            dir,
+            speed_mm_s: eff_speed,
+            last_step_at: now,
+            expires_at: now + CONTINUOUS_JOG_LEASE_TTL,
+        });
+        Ok(lease_id)
+    }
+
+    /// Renews a simulated continuous-jog lease (`450 ms`); never revives an expired or revoked lease (`R-031`).
+    pub fn renew_continuous_jog(&mut self, lease_id: u64) -> bool {
+        self.advance_async_motion();
+        let now = Instant::now();
+        if !self
+            .sim_jog_lease
+            .renew(lease_id, now, CONTINUOUS_JOG_LEASE_TTL)
+        {
+            return false;
+        }
+        if let Some(ref mut jog) = self.sim_active_jog {
+            if jog.lease_id == lease_id {
+                jog.expires_at = now + CONTINUOUS_JOG_LEASE_TTL;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Starts an interruptible simulated Z-plate probe cycle (`R-031`): invalidates Z0 immediately
+    /// and publishes `Z0 = Trusted` ONLY after `duration` completes without Stop or session loss.
+    pub fn start_interruptible_z_probe(
+        &mut self,
+        surface: ZReferenceSurface,
+        duration: Duration,
+    ) -> Result<u64, DaemonError> {
+        self.advance_async_motion();
+        if self.sim_active_jog.is_some() || self.sim_pending_probe.is_some() {
+            return Err(DaemonError::Ipc(
+                "mouvement ou palpage déjà en cours".to_owned(),
+            ));
+        }
+        let lc = self.engine.telemetry().lifecycle;
+        if matches!(
+            lc,
+            ExecutionLifecycle::Running
+                | ExecutionLifecycle::PauseRequested
+                | ExecutionLifecycle::PauseConfirmed
+                | ExecutionLifecycle::ManualIntervention
+                | ExecutionLifecycle::ResumePreparation
+                | ExecutionLifecycle::Faulted
+        ) {
+            return Err(DaemonError::Ipc(format!(
+                "palpage Z refusé dans l'état {lc:?}"
+            )));
+        }
+        if !self
+            .engine
+            .profile()
+            .workshop
+            .z_plate
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+        {
+            return Err(DaemonError::Ipc(
+                "palpage Z refusé : platine Z absente ou désactivée dans le profil".to_owned(),
+            ));
+        }
+        self.engine.invalidate_z_reference(
+            "palpage Z mobile en cours (attente confirmation fin de cycle)",
+        );
+        self.refresh_preflight();
+        self.next_sim_probe_id = self.next_sim_probe_id.saturating_add(1).max(1);
+        let probe_id = self.next_sim_probe_id;
+        self.sim_pending_probe = Some(SimPendingProbe {
+            probe_id,
+            surface,
+            completes_at: Instant::now() + duration,
+        });
+        Ok(probe_id)
+    }
+
+    /// Immediately stops any active simulated continuous jog or in-flight simulated Z-probe (`R-031`).
+    pub fn stop_motion(&mut self) {
+        let cancelled_probe = self.sim_pending_probe.take();
+        self.advance_async_motion();
+        if let Some(jog) = self.sim_active_jog.take() {
+            self.sim_jog_lease.revoke(Some(jog.lease_id));
+        }
+        if cancelled_probe.is_some() {
+            self.engine
+                .invalidate_z_reference("palpage Z interrompu avant confirmation");
+            self.refresh_preflight();
+        }
     }
 
     pub fn go_to(

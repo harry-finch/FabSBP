@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Gentle start/stop step rate (`mm/s`), gentler than SB3's own `10.3 mm/s` XY start.
 pub const MANUAL_START_SPEED_MM_S: f64 = 8.0;
@@ -148,12 +148,41 @@ pub struct LiveV2xxTelemetry {
     pub feed_override_pct: u16,
     /// Confirmed spindle RPM read back from `COM7` Modbus (`0x0023`, NEVER fabricated).
     pub spindle_rpm_confirmed: Option<u16>,
+    /// Epoch timestamp (`ms`) when `spindle_rpm_confirmed` was last read back on `COM7` (`R-028`).
+    #[serde(default)]
+    pub spindle_rpm_observed_epoch_ms: Option<u64>,
+    /// Last observed raw 50-byte `ST50` frame in uppercase hex (`R-028`, zero extra USB I/O).
+    #[serde(default)]
+    pub last_st50_raw_hex: Option<String>,
+    /// Epoch timestamp (`ms`) when `last_st50_raw_hex` was observed (`R-028`).
+    #[serde(default)]
+    pub last_st50_observed_epoch_ms: Option<u64>,
+    #[serde(default)]
+    pub last_st50_stream_summary: Option<[u8; 3]>,
+    #[serde(default)]
+    pub last_st50_analog_raw: Option<[u16; 2]>,
+    #[serde(default)]
+    pub last_st50_total_steps_mod65536: Option<u16>,
+    /// Last known free slot count (`0..=8`) of the 8-slot V2xx hardware ring buffer (`R-028`).
+    #[serde(default)]
+    pub last_buffer_free_slots: Option<u8>,
+    /// Source of the observed free slot count (`"controller_ack6"` when available).
+    #[serde(default)]
+    pub last_buffer_source: Option<String>,
+    #[serde(default)]
+    pub last_buffer_observed_epoch_ms: Option<u64>,
     pub blocks_buffered_total: u64,
     pub blocks_confirmed_total: u64,
     pub inhibited_outputs_count: u64,
     pub sleep_inhibitor_active: bool,
     pub poll_count: u64,
     pub last_error: Option<String>,
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl LiveV2xxTelemetry {
@@ -164,6 +193,7 @@ impl LiveV2xxTelemetry {
     }
 
     pub(crate) fn apply_st50(&mut self, st: &V2xxStatus50) {
+        let now_ms = now_epoch_ms();
         self.firmware_version = st.firmware_version;
         self.axis_steps = st.axis_steps;
         self.last_st50_axis_steps = st.axis_steps;
@@ -181,6 +211,21 @@ impl LiveV2xxTelemetry {
         self.in2_x_prox = st.in2_x_prox_triggered();
         self.in3_y_prox = st.in3_y_prox_triggered();
         self.in4_stop = st.in4_stop_triggered();
+        if let Some(ref hex) = st.raw_hex {
+            self.last_st50_raw_hex = Some(hex.clone());
+            self.last_st50_observed_epoch_ms = Some(now_ms);
+            self.last_st50_stream_summary = Some(st.stream_summary);
+            self.last_st50_analog_raw = Some(st.analog_raw);
+            self.last_st50_total_steps_mod65536 = Some(st.total_steps_mod65536);
+        }
+    }
+
+    pub(crate) fn record_ack6_buffer(&mut self, free_slots: u8) {
+        self.last_buffer_free_slots = (free_slots <= 8).then_some(free_slots);
+        self.last_buffer_source = self
+            .last_buffer_free_slots
+            .map(|_| "controller_ack6".to_owned());
+        self.last_buffer_observed_epoch_ms = self.last_buffer_free_slots.map(|_| now_epoch_ms());
     }
 }
 
@@ -536,6 +581,15 @@ impl LiveStopHandle {
         }
     }
 
+    /// Whether a previously delivered Stop still covers the worker under the daemon lock.
+    /// A desktop request already in progress may have admitted another operation in the meantime.
+    #[must_use]
+    pub fn covers_active_operation(&self) -> bool {
+        self.arbitration
+            .lock()
+            .is_ok_and(|arb| arb.active_op_id.is_none_or(|id| arb.is_cancelled(id)))
+    }
+
     /// Fires immediate deceleration stop (and second-Stop retract halt if already stopping),
     /// increments `stop_epoch` to invalidate any in-flight `COM7` / queued output activation,
     /// AND flags priority output disarm so a manual spindle at idle is cut immediately (`AUD-002`).
@@ -646,7 +700,7 @@ impl LiveV2xxManualSession {
             )));
         }
 
-        let initial_telemetry = LiveV2xxTelemetry {
+        let mut initial_telemetry = LiveV2xxTelemetry {
             connected: true,
             device: discovered,
             identity_ascii,
@@ -686,6 +740,15 @@ impl LiveV2xxManualSession {
             job_paused_s: 0.0,
             feed_override_pct: 100,
             spindle_rpm_confirmed: None,
+            spindle_rpm_observed_epoch_ms: None,
+            last_st50_raw_hex: None,
+            last_st50_observed_epoch_ms: None,
+            last_st50_stream_summary: None,
+            last_st50_analog_raw: None,
+            last_st50_total_steps_mod65536: None,
+            last_buffer_free_slots: None,
+            last_buffer_source: None,
+            last_buffer_observed_epoch_ms: None,
             blocks_buffered_total: 0,
             blocks_confirmed_total: 0,
             inhibited_outputs_count: 0,
@@ -693,6 +756,7 @@ impl LiveV2xxManualSession {
             poll_count: 1,
             last_error: None,
         };
+        initial_telemetry.apply_st50(&st_initial);
 
         let telemetry = Arc::new(Mutex::new(initial_telemetry));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -860,6 +924,15 @@ impl LiveV2xxManualSession {
             self.telemetry().job_phase,
             LiveJobPhase::Running | LiveJobPhase::Paused
         )
+    }
+
+    /// Includes operations admitted before worker pickup and between probe segments.
+    #[must_use]
+    pub fn active_operation_id(&self) -> Option<u64> {
+        self.arbitration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_op_id
     }
 
     /// Returns `true` when ANY manual or automated operation is admitted or actively moving.
@@ -1530,6 +1603,9 @@ impl LiveV2xxManualSession {
     pub fn set_confirmed_spindle_rpm(&self, rpm: Option<u16>) {
         if let Ok(mut guard) = self.telemetry.lock() {
             guard.spindle_rpm_confirmed = rpm;
+            if rpm.is_some() {
+                guard.spindle_rpm_observed_epoch_ms = Some(now_epoch_ms());
+            }
         }
     }
 
@@ -2635,6 +2711,8 @@ pub(crate) fn execute_move_segments_with_outputs<L: V2xxByteLink>(
                 guard.inputs_low = ack.inputs_low;
                 guard.inputs_high = ack.inputs_high;
                 guard.in4_stop = in4;
+                guard.record_ack6_buffer(ack.free_slots);
+                guard.blocks_buffered_total = guard.blocks_buffered_total.saturating_add(1);
             }
             if in4 {
                 stop_flag.store(true, Ordering::SeqCst);

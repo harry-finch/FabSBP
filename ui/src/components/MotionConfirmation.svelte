@@ -41,7 +41,7 @@
     {#if prompt.expected && prompt.expected !== prompt.surface}
       <p class="warning" role="alert">
         <AlertTriangle size={16} aria-hidden="true" />
-        {t(mock.liveMode && mock.liveDryRunUnlocked ? 'confirmMotion.dryMismatch' : 'confirmMotion.mismatch', {
+        {t(mock.isAirRun ? 'confirmMotion.dryMismatch' : 'confirmMotion.mismatch', {
           expected: surfaceName(prompt.expected),
         })}
       </p>

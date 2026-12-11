@@ -9,6 +9,8 @@
   import { t } from '../lib/i18n.svelte';
   import { tip } from '../lib/tip';
 
+  let { keyboardBlocked = false }: { keyboardBlocked?: boolean } = $props();
+
   const steps = [0.1, 1, 10, 50];
   const speeds = [10, 25, 50, 85];
   const disabled = $derived(
@@ -74,7 +76,7 @@
   }
 
   function onWindowKeydown(e: KeyboardEvent) {
-    if (!mock.jogContinuous || disabled || ui.help || mock.confirmation) return;
+    if (keyboardBlocked || !mock.jogContinuous || disabled || ui.help || mock.confirmation) return;
     const el = e.target as HTMLElement | null;
     if (
       el &&

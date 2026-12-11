@@ -15,7 +15,9 @@ import {
   type JobPreviewDto,
   type OutputsDisarmStateDto,
   type RecoveryPlanDto,
+  type RemoteSessionStatusDto,
   type RuntimeEtaSnapshotDto,
+  type V2xxDiagnosticSnapshotDto,
   type WorkOriginPresetDto,
 } from './daemonClient.svelte';
 import type {
@@ -303,10 +305,55 @@ class MockMachine {
   in3YProx = $state(false);
   in4Stop = $state(false);
 
+  // Diagnostic passif V2xx / COM7 / tampon 8 emplacements (`R-028`, zéro échange USB supplémentaire).
+  v2xxDiagnostics = $state<V2xxDiagnosticSnapshotDto>({
+    source_mode: 'simulated',
+    st50_raw_hex: null,
+    st50_observed_epoch_ms: null,
+    st50_firmware_version: null,
+    st50_inputs_low: null,
+    st50_inputs_high: null,
+    st50_outputs_low: null,
+    st50_axis_steps: null,
+    st50_stream_summary: null,
+    st50_analog_raw: null,
+    st50_total_steps_mod65536: null,
+    com7_rpm_setpoint: null,
+    com7_source: null,
+    com7_observed_epoch_ms: null,
+    buffer_capacity_slots: 8,
+    buffer_free_slots: 8,
+    buffer_occupied_slots: 0,
+    buffer_source: 'simulated_controller',
+    buffer_observed_epoch_ms: null,
+    blocks_buffered_total: 0,
+    blocks_confirmed_total: 0,
+  });
+
+  // État public de la télécommande mobile Wi-Fi (`R-031` — le mot de passe temporaire n'est jamais dans le snapshot).
+  remoteSession = $state<RemoteSessionStatusDto>({
+    active: false,
+    listen_port: null,
+    listen_urls: [],
+    started_at_epoch_ms: null,
+    expires_at_epoch_ms: null,
+    remaining_secs: 0,
+    locale: 'fr',
+    display_units: 'mm',
+    tls_ca_fingerprint_sha256: null,
+    tls_leaf_fingerprint_sha256: null,
+    connected_client: null,
+    active_controller: 'desktop',
+  });
+  remoteOneTimePassword = $state<string | null>(null);
+  remoteBusy = $state(false);
+  remoteError = $state<string | null>(null);
+
   // Vérification de cohérence Z0 établi vs Z déclaré par le fichier .sbp.
   // En LEVEL 6 (exécution à vide sans fraise, Z0 haut en l'air), la surface matière n'est pas bloquante.
+  isAirRun = $derived(this.liveMode && this.liveDryRunUnlocked && !this.liveSpindleUnlocked);
   zSurfaceMismatch = $derived(
-    !(this.liveMode && this.liveDryRunUnlocked) &&
+    !this.isAirRun &&
       this.loadedJob !== null &&
       this.zRefTrusted &&
       this.establishedZSurface !== this.loadedJob.declaredZSurface,
@@ -757,7 +804,7 @@ class MockMachine {
 
   canPause = $derived(this.situation === 'running' && this.pauseStatus !== 'requested');
   canStop = $derived(
-    this.liveMode || this.situation === 'running' || this.situation === 'paused' || this.manualSpindleActive,
+    this.liveMode || this.remoteSession.active || this.situation === 'running' || this.situation === 'paused' || this.manualSpindleActive,
   );
 
   confirmation = $state<SafetyConfirmation | null>(null);
@@ -840,7 +887,7 @@ class MockMachine {
       return prompt.confirmed;
     }
     return prompt.plateAndClip && prompt.observed === prompt.surface &&
-      (!prompt.expected || prompt.expected === prompt.surface || (this.liveMode && this.liveDryRunUnlocked));
+      (!prompt.expected || prompt.expected === prompt.surface || this.isAirRun);
   });
 
   private async askForConfirmation(checks: SafetyChecks, eligible: () => boolean): Promise<boolean> {
@@ -1022,6 +1069,15 @@ class MockMachine {
       this.workOriginPresets = snap.work_origin_presets;
     }
     this.workOriginStoreError = snap.work_origin_store_error ?? null;
+    if (snap.v2xx_diagnostics) {
+      this.v2xxDiagnostics = snap.v2xx_diagnostics;
+    }
+    if (snap.remote_control) {
+      this.remoteSession = snap.remote_control;
+      if (!snap.remote_control.active) {
+        this.remoteOneTimePassword = null;
+      }
+    }
 
     if (preview) {
       const sizeX = Math.max(0, Math.round(preview.bounds_max_mm[0] - preview.bounds_min_mm[0]));
@@ -2195,7 +2251,11 @@ class MockMachine {
     this.manualSpindleActive = false;
     if (!this.canStop && !hadManualSpindle) return;
     if (!this.liveMode && this.situation !== 'running' && this.situation !== 'paused') {
-      ui.toast(t('trust.spindleOffToast'));
+      if (daemon.isTauri && this.remoteSession.active) {
+        void daemon.stopLiveMotion().then(() => ui.toast(t('safety.stopToast'))).catch((err) => ui.toast(String(err)));
+      } else if (hadManualSpindle) {
+        ui.toast(t('trust.spindleOffToast'));
+      }
       return;
     }
     if (daemon.isTauri && this.liveMode) {
@@ -2258,7 +2318,7 @@ class MockMachine {
     if (this.situation === 'running' || this.situation === 'paused') {
       return;
     }
-    if (this.jogActiveAxis || this.continuousTimer !== null || (this.liveMode && this.liveMoving)) {
+    if (this.jogActiveAxis || this.continuousTimer !== null) {
       this.stopContinuousJog();
       ui.toast(t('safety.blurToast'));
     }
@@ -2275,6 +2335,128 @@ class MockMachine {
 
   unitLabel(): string {
     return ui.units === 'in' ? 'in' : 'mm';
+  }
+
+  async startRemoteSession(ttlSecs: number, locale: 'fr' | 'en', address?: string) {
+    this.remoteBusy = true;
+    this.remoteError = null;
+    try {
+      if (daemon.isTauri) {
+        const res = await daemon.startRemoteSession(ttlSecs, locale, ui.units, address);
+        this.remoteSession = res.status;
+        this.remoteOneTimePassword = res.oneTimePassword;
+        ui.toast(
+          locale === 'fr'
+            ? 'Session mobile Wi-Fi ouverte (liaison chiffrée TLS).'
+            : 'Wi-Fi mobile session started (encrypted TLS link).',
+        );
+        return;
+      }
+      const now = Date.now();
+      this.remoteOneTimePassword = 'MOCK-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, '0');
+      this.remoteSession = {
+        active: true,
+        listen_port: 8443,
+        listen_urls: ['https://192.168.1.42:8443'],
+        started_at_epoch_ms: now,
+        expires_at_epoch_ms: now + ttlSecs * 1000,
+        remaining_secs: ttlSecs,
+        locale,
+        display_units: ui.units,
+        tls_ca_fingerprint_sha256: 'A1:B2:C3:D4:E5:F6:07:18:29:3A:4B:5C:6D:7E:8F:90',
+        tls_leaf_fingerprint_sha256: '11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00',
+        connected_client: null,
+        active_controller: 'desktop',
+      };
+    } catch (err) {
+      this.remoteError = String(err);
+      ui.toast(String(err));
+    } finally {
+      this.remoteBusy = false;
+    }
+  }
+
+  async stopRemoteSession(locale: 'fr' | 'en') {
+    this.remoteBusy = true;
+    this.remoteError = null;
+    try {
+      if (daemon.isTauri) {
+        await daemon.stopRemoteSession();
+      } else {
+        this.remoteSession = {
+          ...this.remoteSession,
+          active: false,
+          listen_port: null,
+          listen_urls: [],
+          expires_at_epoch_ms: null,
+          remaining_secs: 0,
+          connected_client: null,
+          active_controller: 'desktop',
+        };
+      }
+      this.remoteOneTimePassword = null;
+      ui.toast(
+        locale === 'fr'
+          ? 'Session mobile fermée et identifiants invalidés.'
+          : 'Mobile session closed and credentials invalidated.',
+      );
+    } catch (err) {
+      this.remoteError = String(err);
+      ui.toast(String(err));
+    } finally {
+      this.remoteBusy = false;
+    }
+  }
+
+  async revokeRemoteClient(locale: 'fr' | 'en') {
+    this.remoteBusy = true;
+    this.remoteError = null;
+    try {
+      if (daemon.isTauri) {
+        await daemon.revokeRemoteClient();
+      } else {
+        this.remoteSession = {
+          ...this.remoteSession,
+          active: false, listen_port: null, listen_urls: [], expires_at_epoch_ms: null, remaining_secs: 0,
+          connected_client: null,
+          active_controller: 'desktop',
+        };
+      }
+      this.remoteOneTimePassword = null;
+      ui.toast(
+        locale === 'fr'
+          ? 'Appareil mobile révoqué — le poste principal a repris la main.'
+          : 'Mobile device revoked — desktop regained control.',
+      );
+    } catch (err) {
+      this.remoteError = String(err);
+      ui.toast(String(err));
+    } finally {
+      this.remoteBusy = false;
+    }
+  }
+
+  async downloadRemoteCaCert() {
+    this.remoteError = null;
+    try {
+      let pem = '-----BEGIN CERTIFICATE-----\nMOCK-FABSBP-WORKSHOP-CA\n-----END CERTIFICATE-----\n';
+      if (daemon.isTauri) {
+        const res = await daemon.exportRemoteCaCert();
+        pem = res.pem;
+      }
+      if (typeof document !== 'undefined') {
+        const blob = new Blob([pem], { type: 'application/x-pem-file' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'fabsbp-workshop-ca.pem';
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      this.remoteError = String(err);
+      ui.toast(String(err));
+    }
   }
 }
 

@@ -1576,6 +1576,7 @@ fn stream_blocks_interruptible<L: V2xxByteLink>(
             guard.inputs_low = ack.inputs_low;
             guard.inputs_high = ack.inputs_high;
             guard.in4_stop = in4;
+            guard.record_ack6_buffer(ack.free_slots);
             guard.axis_steps = live_steps;
             guard.position_mm = steps_to_mm(live_steps);
             guard.position_provenance = PositionProvenance::QueueProjected;
@@ -1761,6 +1762,7 @@ fn start_spindle_and_warmup<L: V2xxByteLink, S: SpindleRpmPort>(
     if let Ok(mut guard) = telemetry.lock() {
         guard.apply_st50(&st_pre_on);
         guard.spindle_rpm_confirmed = Some(confirmed_rpm);
+        guard.spindle_rpm_observed_epoch_ms = Some(crate::live_manual::now_epoch_ms());
     }
     if st_pre_on.in4_stop_triggered() {
         controls.stop_flag.store(true, Ordering::SeqCst);
@@ -2570,6 +2572,7 @@ pub(crate) fn execute_dry_run_job<L: V2xxByteLink, S: SpindleRpmPort>(
                 let confirmed = *event_index + 1;
                 if let Ok(mut guard) = telemetry.lock() {
                     guard.spindle_rpm_confirmed = Some(confirmed_rpm);
+                    guard.spindle_rpm_observed_epoch_ms = Some(crate::live_manual::now_epoch_ms());
                     guard.job_confirmed_events = guard.job_confirmed_events.max(confirmed);
                     guard.job_projected_events = guard.job_projected_events.max(confirmed);
                 }

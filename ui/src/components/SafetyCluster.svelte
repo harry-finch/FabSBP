@@ -70,6 +70,7 @@
     <button
       class="btn safety-pause"
       type="button"
+      data-safety-control="pause"
       disabled={!mock.canPause}
       use:tip={t('safety.pauseTip')}
       onclick={() => mock.requestPause()}
@@ -80,6 +81,7 @@
     <button
       class="btn safety-stop"
       type="button"
+      data-safety-control="stop"
       disabled={!mock.canStop}
       use:tip={t('safety.stopTip')}
       onclick={() => mock.requestStop()}

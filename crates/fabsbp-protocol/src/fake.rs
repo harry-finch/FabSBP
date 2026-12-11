@@ -111,6 +111,7 @@ impl FakeV2xxController {
             axis_steps: self.axis_steps,
             total_steps_mod65536: self.total_steps_mod65536,
             outputs_low: self.outputs_low,
+            raw_hex: None,
         }
     }
 
